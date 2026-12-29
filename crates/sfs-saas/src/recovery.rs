@@ -11,18 +11,18 @@
 //! 256 bits of entropy means the code is safe as a direct Argon2id input:
 //! an attacker would need to brute-force 2^256 possibilities regardless of
 //! the Argon2id parameters.  We nonetheless pass it through Argon2id (with a
-//! random per-blob salt) for uniformity with the T6 password-wrap path.
+//! random per-blob salt) for uniformity with the password-wrap path.
 //!
 //! ## Blob layout
 //!
-//! Both the password-wrap (T6) and recovery-wrap use the same layout:
+//! Both the password-wrap and recovery-wrap use the same layout:
 //!
 //! ```text
 //! salt (16 bytes) | nonce (12 bytes) | ciphertext+tag (32+16 = 48 bytes)
 //! ```
 //!
 //! Total: 76 bytes.  The salt is random and stored *inside* the blob so that
-//! the caller does not need to manage it separately (unlike T6 `wrap_root_key`,
+//! the caller does not need to manage it separately (unlike `wrap_root_key`,
 //! which receives an external salt from the SRP registration flow).
 //!
 //! ## Shamir k-of-n
@@ -42,7 +42,7 @@
 #![forbid(unsafe_code)]
 
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::Aes256Gcm;
 use rand::RngCore;
 
 use crate::srp::SrpError;
@@ -74,28 +74,6 @@ fn crockford_encode(bytes: &[u8]) -> String {
     }
 
     String::from_utf8(out).expect("Crockford alphabet is valid UTF-8")
-}
-
-/// Decode a Crockford Base32 string (case-insensitive) back to bytes.
-///
-/// Returns `None` if any character is not in the alphabet.
-#[allow(dead_code)]
-fn crockford_decode(s: &str) -> Option<Vec<u8>> {
-    let s_upper = s.to_uppercase();
-    let mut buf: u64 = 0;
-    let mut bits: u32 = 0;
-    let mut out = Vec::new();
-
-    for ch in s_upper.chars() {
-        let val = CROCKFORD.iter().position(|&c| c == ch as u8)? as u64;
-        buf = (buf << 5) | val;
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 // ── Recovery code generation ─────────────────────────────────────────────────
@@ -154,7 +132,7 @@ fn derive_kek(secret: &str, salt: &[u8]) -> Result<[u8; 32], SrpError> {
 /// **Blob layout:** `salt (16) | nonce (12) | ciphertext+tag (48)` = 76 bytes.
 ///
 /// This is the shared primitive used by both the recovery-code wrap and (via
-/// `srp::wrap_root_key`) the password wrap.  T6 callers pass their own salt;
+/// `srp::wrap_root_key`) the password wrap.  The password wrap passes its own salt;
 /// this function generates a fresh random salt so blobs are self-contained.
 fn wrap_with_secret(secret: &str, root_key: &[u8; 32]) -> Result<Vec<u8>, SrpError> {
     let mut salt = [0u8; BLOB_SALT_LEN];
@@ -165,10 +143,9 @@ fn wrap_with_secret(secret: &str, root_key: &[u8; 32]) -> Result<Vec<u8>, SrpErr
 
     let mut nonce_bytes = [0u8; BLOB_NONCE_LEN];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ct = cipher
-        .encrypt(nonce, root_key.as_ref())
+        .encrypt((&nonce_bytes).into(), root_key.as_ref())
         .map_err(|_| SrpError::AesGcm)?;
 
     let mut blob = Vec::with_capacity(BLOB_SALT_LEN + BLOB_NONCE_LEN + ct.len());
@@ -187,14 +164,13 @@ fn unwrap_with_secret(secret: &str, blob: &[u8]) -> Result<[u8; 32], SrpError> {
         return Err(SrpError::AesGcm);
     }
     let (salt, rest) = blob.split_at(BLOB_SALT_LEN);
-    let (nonce_bytes, ct) = rest.split_at(BLOB_NONCE_LEN);
+    let (nonce, ct) = rest.split_first_chunk::<BLOB_NONCE_LEN>().ok_or(SrpError::AesGcm)?;
 
     let kek = derive_kek(secret, salt)?;
     let cipher = Aes256Gcm::new_from_slice(&kek).map_err(|_| SrpError::AesGcm)?;
-    let nonce = Nonce::from_slice(nonce_bytes);
 
     // `decrypt` returns Err on AEAD tag mismatch — wrong key → Err, never garbage.
-    let plaintext = cipher.decrypt(nonce, ct).map_err(|_| SrpError::AesGcm)?;
+    let plaintext = cipher.decrypt(nonce.into(), ct).map_err(|_| SrpError::AesGcm)?;
 
     if plaintext.len() != 32 {
         return Err(SrpError::AesGcm);
@@ -209,7 +185,7 @@ fn unwrap_with_secret(secret: &str, blob: &[u8]) -> Result<[u8; 32], SrpError> {
 /// Wrap a 32-byte root key using a `recovery_code` string.
 ///
 /// The blob is self-contained (includes a random salt); store it server-side
-/// via `ServerStore::put_recovery_blob`.  The recovery code never leaves the
+/// via `AccountStore::put_recovery_blob`.  The recovery code never leaves the
 /// client.
 ///
 /// **Blob layout:** `salt (16) | nonce (12) | ciphertext+tag (48)` = 76 bytes.

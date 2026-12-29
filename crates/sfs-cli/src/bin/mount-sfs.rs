@@ -11,8 +11,9 @@
 //!
 //! # Key handoff decision (security tradeoff — documented)
 //!
-//! The kernel module today sources its root key from the `key=<hex64>` mount
-//! option (and `sign_key=<hex64>` for signing).  `mount.sfs` therefore
+//! The kernel module takes its root key from the `key=<hex64>` mount option (and
+//! `sign_key=<hex64>` for signing), or from a kernel key of type `user` that
+//! `keyid=`/`sign_keyid=` names.  This helper uses the first way: it
 //! **derives** `root_key` in userspace — from a `key-file=` (raw 32 bytes / 64
 //! hex) or from a `password` via Argon2id + the salt embedded in the container
 //! header (v12, D8c), the
@@ -22,23 +23,19 @@
 //!
 //! Passing the key via `mount(2)` `data` (rather than `execve` argv) keeps it out
 //! of `/proc/<pid>/cmdline` and `ps`.  It also does **not** appear in
-//! `/proc/mounts`: the sfs module defines no `->show_options`, so the kernel
-//! never re-emits `key=`/`sign_key=` there (verified: `grep key /proc/mounts`
-//! is empty after mount).  The residual exposure is the in-kernel mount `data`
+//! `/proc/mounts`: the module shows no key there, only `insecure_test_key`,
+//! which is the public one.  The residual exposure is the in-kernel mount `data`
 //! page, readable only by the kernel, and the derived key living briefly in this
 //! helper's memory.
-//!
-//! A stronger future design would use the kernel keyring so the module pulls a
-//! key by name and raw bytes never cross as mount data. Module-side
-//! `add_key`/`request_key` support does not exist yet, so derive-and-pass is the
-//! documented current boundary; the historical design record remains in git.
 //!
 //! # FUSE fallback (12.8)
 //!
 //! `-o fuse`, or the `sfs` module being unavailable (not built / not loadable),
-//! makes the helper exec `sfs-mount` (FUSE) on the same device — the macOS /
-//! Windows / no-DKMS path, mounting the *same* container bytes.
+//! makes the helper start `sfs-mount` (FUSE) on the same device — the macOS /
+//! Windows / no-DKMS path, mounting the *same* container bytes.  It returns when
+//! the mount is there, or with the reason why there is none.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -84,9 +81,8 @@ struct Opts {
     device: PathBuf,
     mountpoint: PathBuf,
     read_only: bool,
-    // parsed from mount options (ro/rw/noatime/nosuid …); application to the
-    // mount(2) flag word is pending, so the field is not yet read.
-    #[allow(dead_code)]
+    /// For mount(2), which only Linux has.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     vfs_flags: u64,
     key_source: Option<KeySource>,
     sign_key_file: Option<PathBuf>,
@@ -194,52 +190,135 @@ fn sfs_module_available() -> bool {
             return true;
         }
     }
-    // Try to autoload it (MODULE_ALIAS_FS("sfs") makes this work).
-    let _ = std::process::Command::new("modprobe").arg("sfs").status();
+    // By its path: `mount` may have been called without /sbin on PATH.
+    for modprobe in ["/sbin/modprobe", "/usr/sbin/modprobe", "modprobe"] {
+        if std::process::Command::new(modprobe).args(["-q", "sfs"]).status().is_ok() {
+            break;
+        }
+    }
     std::fs::read_to_string("/proc/filesystems")
         .map(|fs| fs.lines().any(|l| l.split_whitespace().last() == Some("sfs")))
         .unwrap_or(false)
 }
 
-/// Exec `sfs-mount` (FUSE) on the same device, detached, and return.
-fn fuse_fallback(opts: &Opts) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-    let bin = find_sfs_mount().ok_or("FUSE fallback needs `sfs-mount` on PATH or in /sbin")?;
-    let mut cmd = std::process::Command::new(bin);
-    cmd.arg(&opts.device).arg(&opts.mountpoint);
+/// The arguments of `sfs-mount` for `opts`.
+fn fuse_args(opts: &Opts) -> Result<Vec<OsString>, String> {
+    // It runs in `/`, to hold no other file system.
+    let abs = |p: &Path| std::path::absolute(p).map(PathBuf::into_os_string).map_err(|e| format!("{}: {e}", p.display()));
+    let mut args = vec![abs(&opts.device)?, abs(&opts.mountpoint)?];
     if opts.read_only {
-        cmd.arg("--readonly");
+        args.push("--readonly".into());
     }
     match &opts.key_source {
-        Some(KeySource::File(p)) => { cmd.arg("--key-file").arg(p); }
-        Some(KeySource::Password) => { cmd.arg("--password"); }
-        Some(KeySource::InsecureTest) => { cmd.arg("--insecure-test-key"); }
+        Some(KeySource::File(p)) => args.extend(["--key-file".into(), abs(p)?]),
+        Some(KeySource::Password) => args.push("--password".into()),
+        Some(KeySource::InsecureTest) => args.push("--insecure-test-key".into()),
         // F-01: unreachable — a missing key source is rejected in main() before
         // we get here. Kept explicit so a future refactor cannot reintroduce a
         // silent fallback to the public constant.
         None => return Err(NO_KEY_SOURCE.into()),
     }
-    // Detach into its own session so the FUSE server survives mount(8) returning.
+    if let Some(p) = &opts.sign_key_file {
+        args.extend(["--sign-key-file".into(), abs(p)?]);
+    }
+    // As with the module, the modes of the files say who may do what.  Anyone
+    // but root would need `user_allow_other` in /etc/fuse.conf.
+    if unsafe { libc::geteuid() } == 0 {
+        args.push("--allow-other".into());
+    }
+    Ok(args)
+}
+
+/// Start `sfs-mount` (FUSE) on the same device and return when the mount is
+/// there; the process stays behind it.
+fn fuse_mount(opts: &Opts) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let bin = find_sfs_mount().ok_or("FUSE needs `sfs-mount` on PATH or in /sbin")?;
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(fuse_args(opts)?).current_dir("/");
+    if matches!(opts.key_source, Some(KeySource::Password)) {
+        // It has no terminal to ask on.
+        cmd.env("SFS_PASSWORD", keysrc::read_password()?);
+    }
+    // Its messages go to a file without a name: a pipe would end with this
+    // process, and the terminal belongs to the caller.
+    let log = tempfile::tempfile().map_err(|e| format!("a temporary file: {e}"))?;
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(log.try_clone().map_err(|e| e.to_string())?);
     unsafe {
+        // Its own session, so that it survives mount(8).
         cmd.pre_exec(|| {
             libc::setsid();
             Ok(())
         });
     }
-    let child = cmd.spawn().map_err(|e| format!("spawning sfs-mount: {e}"))?;
-    eprintln!(
-        "mount.sfs: FUSE fallback: sfs-mount pid {} mounting {} at {}",
-        child.id(),
-        opts.device.display(),
-        opts.mountpoint.display()
-    );
-    Ok(())
+    // Before it starts: it may be faster than this process.
+    let before = device_at(&opts.mountpoint);
+    let mut child = cmd.spawn().map_err(|e| format!("starting sfs-mount: {e}"))?;
+    wait_mounted(&mut child, &opts.mountpoint, before, log)?;
+    fuse_flags(opts).inspect_err(|_| {
+        // SIGTERM: it unmounts and ends.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let _ = child.wait();
+    })
+}
+
+/// The number of the file system at `path`.
+fn device_at(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).map(|m| std::os::unix::fs::MetadataExt::dev(&m)).ok()
+}
+
+/// Wait until `child` has mounted something at `mountpoint`, where the file
+/// system `before` was.  If it ends instead, the error is what it wrote to `log`.
+fn wait_mounted(child: &mut std::process::Child, mountpoint: &Path, before: Option<u64>, mut log: std::fs::File) -> Result<(), String> {
+    use std::io::{Read, Seek};
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            let mut said = String::new();
+            let _ = log.rewind().and_then(|()| log.read_to_string(&mut said));
+            let said = said.trim();
+            return Err(if said.is_empty() { format!("sfs-mount: {status}") } else { said.to_string() });
+        }
+        if device_at(mountpoint).is_some_and(|d| Some(d) != before) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The mount options that `sfs-mount` has no argument for.
+fn fuse_flags(opts: &Opts) -> Result<(), String> {
+    if opts.evict.is_some() || opts.vfs_flags & msflags::SYNCHRONOUS != 0 {
+        eprintln!("mount.sfs: warning: evict= and sync have no effect with FUSE");
+    }
+    let wanted = opts.vfs_flags & (msflags::NOEXEC | msflags::NOATIME | msflags::NODIRATIME);
+    if wanted == 0 {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let target = std::ffi::CString::new(opts.mountpoint.as_os_str().as_encoded_bytes()).map_err(|_| "mountpoint path has NUL")?;
+        // What FUSE has set has to be named again.
+        let flags = wanted | (opts.vfs_flags & msflags::RDONLY) | msflags::NOSUID | msflags::NODEV;
+        let none = std::ptr::null();
+        let rc = unsafe {
+            libc::mount(none, target.as_ptr(), none, flags as libc::c_ulong | libc::MS_REMOUNT | libc::MS_BIND, none.cast())
+        };
+        if rc != 0 {
+            return Err(format!("setting noexec, noatime or nodiratime: {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("noexec, noatime and nodiratime need Linux".into())
 }
 
 fn find_sfs_mount() -> Option<PathBuf> {
+    // The one that came with this program.
+    if let Some(beside) = std::env::current_exe().ok().map(|me| me.with_file_name("sfs-mount")).filter(|p| p.exists()) {
+        return Some(beside);
+    }
     for cand in [
         "/usr/local/sbin/sfs-mount", // install.sh default (PREFIX/sbin)
         "/sbin/sfs-mount",
@@ -290,6 +369,27 @@ fn build_mount_data(opts: &Opts) -> Result<String, String> {
     Ok(data)
 }
 
+/// What an error of the module means where the text of its number does not say
+/// it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn reason(err: &std::io::Error) -> String {
+    #[cfg(unix)]
+    match err.raw_os_error() {
+        Some(libc::EPROTONOSUPPORT) => {
+            return "the container has a format this kernel driver does not take; `sfs upgrade` converts one of v12 or v13"
+                .into()
+        }
+        Some(libc::EOPNOTSUPP) => {
+            return "a sealed archive cannot be mounted by the kernel; use sfs-mount or `sfs unpack`".into()
+        }
+        Some(libc::EINVAL) => {
+            return "no sfs container, a damaged header, the wrong key or a wrong option; the kernel log says which".into()
+        }
+        _ => {}
+    }
+    err.to_string()
+}
+
 /// Call mount(2) for the kernel module path, passing the derived key in `data`.
 #[cfg(target_os = "linux")]
 fn kernel_mount(opts: &Opts) -> Result<(), String> {
@@ -303,6 +403,10 @@ fn kernel_mount(opts: &Opts) -> Result<(), String> {
     let fstype = CString::new("sfs").unwrap();
     let data_c = CString::new(data).map_err(|_| "mount data has NUL")?;
 
+    // The driver does not see the lock of an engine that has the container
+    // open.  Held until the mount is there: an engine that opens the
+    // container then finds it.
+    let _hold = sfs_core::container::claim::hold_for_mount(&opts.device, opts.read_only).map_err(|e| e.to_string())?;
     let rc = unsafe {
         libc::mount(
             src.as_ptr(),
@@ -315,9 +419,10 @@ fn kernel_mount(opts: &Opts) -> Result<(), String> {
     if rc != 0 {
         let err = std::io::Error::last_os_error();
         return Err(format!(
-            "mount({}, {}, sfs): {err}",
+            "mount({}, {}, sfs): {}",
             opts.device.display(),
-            opts.mountpoint.display()
+            opts.mountpoint.display(),
+            reason(&err)
         ));
     }
     Ok(())
@@ -332,11 +437,11 @@ fn kernel_mount(opts: &Opts) -> Result<(), String> {
 
 fn run(opts: Opts) -> Result<(), String> {
     if opts.force_fuse {
-        return fuse_fallback(&opts);
+        return fuse_mount(&opts);
     }
     if !sfs_module_available() {
         eprintln!("mount.sfs: sfs kernel module unavailable — falling back to FUSE");
-        return fuse_fallback(&opts);
+        return fuse_mount(&opts);
     }
     kernel_mount(&opts)
 }
@@ -423,10 +528,57 @@ mod tests {
     }
 
     #[test]
+    fn fuse_gets_the_signing_key_and_absolute_paths() {
+        let o = parse_args(&[
+            "c.sfs".into(), "/mnt/x".into(), "-o".into(), "ro,key-file=/k,sign-key-file=s".into(),
+        ]).unwrap();
+        let args = fuse_args(&o).unwrap();
+        let here = std::env::current_dir().unwrap();
+        let wanted: Vec<OsString> = vec![
+            here.join("c.sfs").into(), "/mnt/x".into(), "--readonly".into(),
+            "--key-file".into(), "/k".into(), "--sign-key-file".into(), here.join("s").into(),
+        ];
+        assert_eq!(args[..wanted.len()], wanted[..]);
+    }
+
+    #[test]
+    fn an_end_of_sfs_mount_is_an_error_with_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = tempfile::tempfile().unwrap();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "echo wrong key >&2; exit 1"])
+            .stderr(log.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let before = device_at(dir.path());
+        assert_eq!(wait_mounted(&mut child, dir.path(), before, log).unwrap_err(), "wrong key");
+    }
+
+    #[test]
+    fn a_mount_that_is_there_at_once_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep").arg("20").spawn().unwrap();
+        // Another file system was there when the child started.
+        let before = device_at(dir.path()).map(|d| d ^ 1);
+        wait_mounted(&mut child, dir.path(), before, tempfile::tempfile().unwrap()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
     fn fuse_option_detected() {
         let o = parse_args(&["/dev/loop0".into(), "/mnt".into(), "-o".into(), "fuse,password".into()]).unwrap();
         assert!(o.force_fuse);
         assert_eq!(o.key_source, Some(KeySource::Password));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_old_format_and_a_sealed_archive_are_named() {
+        let of = |n| reason(&std::io::Error::from_raw_os_error(n));
+        assert!(of(libc::EPROTONOSUPPORT).contains("sfs upgrade"));
+        assert!(of(libc::EOPNOTSUPP).contains("sealed archive"));
+        assert_eq!(of(libc::ENOENT), std::io::Error::from_raw_os_error(libc::ENOENT).to_string());
     }
 
     #[test]

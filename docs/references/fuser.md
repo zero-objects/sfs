@@ -68,7 +68,7 @@ The binding code lives in `crates/sfs-mount/src/fuse_unix.rs` behind
 `#[cfg(all(unix, feature = "fuse"))]`. The OS-agnostic `FsAdapter` has no
 dependency on `fuser` at all.
 
-## Trait to implement (Task 6)
+## Trait to implement
 
 ```rust
 impl fuser::Filesystem for FuseFs {

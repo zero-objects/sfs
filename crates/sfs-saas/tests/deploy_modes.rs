@@ -1,22 +1,24 @@
-//! Phase 6 Stage 1 Task 8 — deploy-mode integration tests.
+//! Deploy-mode integration tests.
 //!
 //! Tests cover:
 //! - `behind_proxy_http_roundtrip`: plain-HTTP service completes a full
-//!   register → login → PUT block → GET block roundtrip with correct auth and
-//!   isolation, and carries the HSTS header on every response.
+//!   register → login → PUT recovery blob → GET recovery blob roundtrip with
+//!   correct auth, and carries the HSTS header on every response.
 //! - `behind_proxy_enforces_auth`: a request without a valid token over plain
 //!   HTTP returns 401.
-//! - `behind_proxy_account_isolation`: a token for account A cannot read
-//!   account B's units over plain HTTP.
+//! - `behind_proxy_account_isolation`: a token for account B cannot read
+//!   account A's recovery blob over plain HTTP.
+//! - `altsvc_gating`: Alt-Svc only in in-server-tls mode, HSTS in both.
 //! - `in_server_tls_still_works`: the existing rustls TLS path still serves
-//!   requests (register + block roundtrip) — confirms the refactored binary
-//!   dispatch did not break the TLS path.
+//!   requests (register + recovery-blob roundtrip) — confirms the refactored
+//!   binary dispatch did not break the TLS path.
 
 #![forbid(unsafe_code)]
 
-use sfs_saas::server::{HttpHandle, ServerHandle};
+use sfs_saas::server::HttpHandle;
 use sfs_saas::srp::{self, SrpClientSession};
-use sfs_saas::store::EngineStore;
+use sfs_saas::account::AccountStore;
+use sfs_saas::config::{RateLimiterConfig, RuntimeOptions};
 use sfs_saas::wire;
 
 // ── Tokio runtime helper ─────────────────────────────────────────────────────
@@ -36,7 +38,7 @@ struct HttpService {
 }
 
 impl HttpService {
-    fn start(store: EngineStore) -> Self {
+    fn start(store: AccountStore) -> Self {
         let rt = rt();
         let bind: std::net::SocketAddr = "127.0.0.1:0".parse().expect("addr");
         let handle = rt
@@ -53,6 +55,8 @@ impl HttpService {
     }
 
     fn plain_client() -> reqwest::blocking::Client {
+        // This server has no TLS and sets no provider; reqwest wants one all the same.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         // Plain HTTP — no TLS, no cert trust needed.
         reqwest::blocking::Client::builder()
             .build()
@@ -133,11 +137,12 @@ fn http_login(client: &reqwest::blocking::Client, base: &str, account: &str) -> 
 // ── Test 1: behind_proxy_http_roundtrip ─────────────────────────────────────
 
 /// Start the service in BehindProxy mode (plain HTTP, ephemeral 127.0.0.1:0).
-/// With a plain http:// reqwest client, do a FULL register → login → PUT block
-/// → GET block roundtrip.  Assert auth + isolation work and HSTS is present.
+/// With a plain http:// reqwest client, do a FULL register → login → PUT
+/// recovery blob → GET recovery blob roundtrip.  Assert auth works and HSTS is
+/// present.
 #[test]
 fn behind_proxy_http_roundtrip() {
-    let svc = HttpService::start(EngineStore::new_in_memory_tmp());
+    let svc = HttpService::start(AccountStore::new_in_memory_tmp());
     let base = svc.base_url().to_string();
     assert!(
         base.starts_with("http://"),
@@ -150,17 +155,15 @@ fn behind_proxy_http_roundtrip() {
     http_register(&client, &base, "alice");
     let token = http_login(&client, &base, "alice");
 
-    // ── PUT block ────────────────────────────────────────────────────────────
-    let uuid = [0x42u8; 16];
-    let uuid_hex = hex::encode(uuid);
+    // ── PUT recovery blob ────────────────────────────────────────────────────
     let payload = b"hello-behind-proxy-world".to_vec();
     let resp = client
-        .put(format!("{base}/v1/block/{uuid_hex}/0/1"))
+        .put(format!("{base}/v1/recovery"))
         .bearer_auth(&token)
         .body(payload.clone())
         .send()
-        .expect("PUT block");
-    assert!(resp.status().is_success(), "PUT block failed: {}", resp.status());
+        .expect("PUT recovery");
+    assert!(resp.status().is_success(), "PUT recovery failed: {}", resp.status());
 
     // ── HSTS header on response ───────────────────────────────────────────────
     let hsts = resp
@@ -171,47 +174,43 @@ fn behind_proxy_http_roundtrip() {
         .unwrap();
     assert_eq!(hsts, "max-age=63072000; includeSubDomains");
 
-    // ── GET block ────────────────────────────────────────────────────────────
+    // ── GET recovery blob ────────────────────────────────────────────────────
     let resp = client
-        .get(format!("{base}/v1/block/{uuid_hex}/0/1"))
+        .get(format!("{base}/v1/recovery"))
         .bearer_auth(&token)
         .send()
-        .expect("GET block");
-    assert!(resp.status().is_success(), "GET block failed: {}", resp.status());
-    let got = resp.bytes().expect("GET block body").to_vec();
-    assert_eq!(got, payload, "block round-tripped byte-identically over plain HTTP");
+        .expect("GET recovery");
+    assert!(resp.status().is_success(), "GET recovery failed: {}", resp.status());
 
     // ── HSTS also on 200 GET ─────────────────────────────────────────────────
-    let resp2 = client
-        .get(format!("{base}/v1/units"))
-        .bearer_auth(&token)
-        .send()
-        .expect("GET units");
-    let hsts2 = resp2
+    let hsts2 = resp
         .headers()
         .get("strict-transport-security")
-        .expect("HSTS on GET units")
+        .expect("HSTS on GET recovery")
         .to_str()
-        .unwrap();
+        .unwrap()
+        .to_owned();
     assert_eq!(hsts2, "max-age=63072000; includeSubDomains");
+
+    let got = resp.bytes().expect("GET recovery body").to_vec();
+    assert_eq!(got, payload, "recovery blob round-tripped byte-identically over plain HTTP");
 }
 
 // ── Test 2: behind_proxy_enforces_auth ──────────────────────────────────────
 
-/// A transport request without a valid token over plain HTTP must return 401.
-/// Auth/isolation is unchanged in behind-proxy mode.
+/// An authenticated account request without a valid token over plain HTTP must
+/// return 401.  Auth/isolation is unchanged in behind-proxy mode.
 #[test]
 fn behind_proxy_enforces_auth() {
-    let svc = HttpService::start(EngineStore::new_in_memory_tmp());
+    let svc = HttpService::start(AccountStore::new_in_memory_tmp());
     let base = svc.base_url().to_string();
     let client = HttpService::plain_client();
 
     // No token → 401.
-    let uuid_hex = hex::encode([0u8; 16]);
     let resp = client
-        .get(format!("{base}/v1/have/{uuid_hex}"))
+        .get(format!("{base}/v1/wrapped"))
         .send()
-        .expect("GET have (no token)");
+        .expect("GET wrapped (no token)");
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::UNAUTHORIZED,
@@ -220,10 +219,10 @@ fn behind_proxy_enforces_auth() {
 
     // Bogus token → 401.
     let resp = client
-        .get(format!("{base}/v1/units"))
+        .get(format!("{base}/v1/recovery"))
         .bearer_auth("totally-invalid-token-deadbeef")
         .send()
-        .expect("GET units (bogus token)");
+        .expect("GET recovery (bogus token)");
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::UNAUTHORIZED,
@@ -233,11 +232,11 @@ fn behind_proxy_enforces_auth() {
 
 // ── Test 3: behind_proxy_account_isolation ───────────────────────────────────
 
-/// A token for account A must not see account B's units over plain HTTP.
-/// Per-account isolation is identical to the TLS path.
+/// A token for account B must not see account A's recovery blob over plain
+/// HTTP.  Per-account isolation is identical to the TLS path.
 #[test]
 fn behind_proxy_account_isolation() {
-    let svc = HttpService::start(EngineStore::new_in_memory_tmp());
+    let svc = HttpService::start(AccountStore::new_in_memory_tmp());
     let base = svc.base_url().to_string();
     let client = HttpService::plain_client();
 
@@ -247,58 +246,39 @@ fn behind_proxy_account_isolation() {
     let alice_token = http_login(&client, &base, "alice");
     let bob_token = http_login(&client, &base, "bob");
 
-    // Alice writes a block.
-    let uuid_hex = hex::encode([0xAAu8; 16]);
+    // Alice stores a recovery blob.
     let payload = b"alice-private-data".to_vec();
     let resp = client
-        .put(format!("{base}/v1/block/{uuid_hex}/0/1"))
+        .put(format!("{base}/v1/recovery"))
         .bearer_auth(&alice_token)
-        .body(payload)
+        .body(payload.clone())
         .send()
-        .expect("alice PUT block");
+        .expect("alice PUT recovery");
     assert!(resp.status().is_success());
 
-    // Bob's token must not let him list alice's units.
+    // Bob cannot GET alice's blob: the server maps bob's token to bob's
+    // account, under which no recovery blob exists → 404.
     let resp = client
-        .get(format!("{base}/v1/units"))
+        .get(format!("{base}/v1/recovery"))
         .bearer_auth(&bob_token)
         .send()
-        .expect("bob GET units");
-    assert!(resp.status().is_success());
-    let body = resp.bytes().expect("units body");
-    let units = wire::parse_units(&body).expect("parse units");
-    assert!(
-        units.is_empty(),
-        "bob's token must not expose alice's units; got {units:?}"
-    );
-
-    // Bob cannot GET alice's block (server maps token→account; alice's block
-    // lives under alice, not visible to bob).
-    let resp = client
-        .get(format!("{base}/v1/block/{uuid_hex}/0/1"))
-        .bearer_auth(&bob_token)
-        .send()
-        .expect("bob GET alice's block");
-    // Server maps bob's token to bob's account, so the block is simply not
-    // found under bob → 404.
+        .expect("bob GET recovery");
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::NOT_FOUND,
-        "bob must not see alice's block: expected 404, got {}",
+        "bob must not see alice's recovery blob: expected 404, got {}",
         resp.status()
     );
 
-    // Alice can still read her own block.
+    // Alice can still read her own blob.
     let resp = client
-        .get(format!("{base}/v1/units"))
+        .get(format!("{base}/v1/recovery"))
         .bearer_auth(&alice_token)
         .send()
-        .expect("alice GET units");
+        .expect("alice GET recovery");
     assert!(resp.status().is_success());
-    let body = resp.bytes().expect("units body");
-    // units endpoint may or may not return the block uuid depending on whether
-    // put_block creates a unit entry; at minimum the call must succeed.
-    let _ = wire::parse_units(&body);
+    let got = resp.bytes().expect("recovery body").to_vec();
+    assert_eq!(got, payload, "alice reads back her own recovery blob");
 }
 
 // ── Test 4: altsvc_gating ────────────────────────────────────────────────────
@@ -309,7 +289,7 @@ fn behind_proxy_account_isolation() {
 #[test]
 fn altsvc_gating() {
     // ── behind-proxy: Alt-Svc must be absent ─────────────────────────────────
-    let svc = HttpService::start(EngineStore::new_in_memory_tmp());
+    let svc = HttpService::start(AccountStore::new_in_memory_tmp());
     let base = svc.base_url().to_string();
     let client = HttpService::plain_client();
 
@@ -319,11 +299,12 @@ fn altsvc_gating() {
     let token = http_login(&client, &base, "carol");
 
     let resp = client
-        .get(format!("{base}/v1/units"))
+        .put(format!("{base}/v1/recovery"))
         .bearer_auth(&token)
+        .body(b"carol-recovery-blob".to_vec())
         .send()
-        .expect("GET units (behind-proxy)");
-    assert!(resp.status().is_success(), "GET units failed: {}", resp.status());
+        .expect("PUT recovery (behind-proxy)");
+    assert!(resp.status().is_success(), "PUT recovery failed: {}", resp.status());
 
     // HSTS must be present.
     assert!(
@@ -350,15 +331,17 @@ fn altsvc_gating() {
     let key_der = cert.key_pair.serialize_der();
 
     let bind: std::net::SocketAddr = "127.0.0.1:0".parse().expect("addr");
-    let handle: ServerHandle = rt
-        .block_on(sfs_saas::server::serve_tls_with_ttl(
-            EngineStore::new_in_memory_tmp(),
-            cert_der.clone(),
+    let handle = rt
+        .block_on(sfs_saas::server::serve_direct(
+            AccountStore::new_in_memory_tmp(),
+            vec![cert_der.clone()],
             key_der,
             3600,
             bind,
+            RateLimiterConfig::default(),
+            RuntimeOptions::default(),
         ))
-        .expect("serve_tls_with_ttl");
+        .expect("serve_direct");
 
     let base_tls = handle.base_url.clone();
     let root = reqwest::Certificate::from_der(&cert_der).expect("cert");
@@ -405,11 +388,12 @@ fn altsvc_gating() {
     let (_m2, tls_token) = wire::parse_step2_resp(&bytes).expect("step2 resp");
 
     let resp = tls_client
-        .get(format!("{base_tls}/v1/units"))
+        .put(format!("{base_tls}/v1/recovery"))
         .bearer_auth(&tls_token)
+        .body(b"eve-recovery-blob".to_vec())
         .send()
-        .expect("GET units (in-server-tls)");
-    assert!(resp.status().is_success(), "TLS GET units: {}", resp.status());
+        .expect("PUT recovery (in-server-tls)");
+    assert!(resp.status().is_success(), "TLS PUT recovery: {}", resp.status());
 
     // HSTS must be present.
     let hsts = resp
@@ -442,7 +426,8 @@ fn altsvc_gating() {
 // ── Test 5 (was 4): in_server_tls_still_works ───────────────────────────────
 
 /// Confirm the in-server-TLS path still serves requests after the deploy-mode
-/// refactor.  A minimal register + block PUT/GET roundtrip over HTTPS suffices.
+/// refactor.  A minimal register + recovery-blob PUT/GET roundtrip over HTTPS
+/// suffices.
 #[test]
 fn in_server_tls_still_works() {
     let rt = rt();
@@ -457,15 +442,17 @@ fn in_server_tls_still_works() {
     let key_der = cert.key_pair.serialize_der();
 
     let bind: std::net::SocketAddr = "127.0.0.1:0".parse().expect("addr");
-    let handle: ServerHandle = rt
-        .block_on(sfs_saas::server::serve_tls_with_ttl(
-            EngineStore::new_in_memory_tmp(),
-            cert_der.clone(),
+    let handle = rt
+        .block_on(sfs_saas::server::serve_direct(
+            AccountStore::new_in_memory_tmp(),
+            vec![cert_der.clone()],
             key_der,
             3600,
             bind,
+            RateLimiterConfig::default(),
+            RuntimeOptions::default(),
         ))
-        .expect("serve_tls_with_ttl");
+        .expect("serve_direct");
 
     assert!(
         handle.base_url.starts_with("https://"),
@@ -517,16 +504,15 @@ fn in_server_tls_still_works() {
     let (m2, token) = wire::parse_step2_resp(&bytes).expect("step2 resp");
     assert!(SrpClientSession::verify_m2(&a_hex, &m1, &s_hex, &m2));
 
-    // PUT block.
-    let uuid_hex = hex::encode([0xBBu8; 16]);
+    // PUT recovery blob.
     let payload = b"tls-mode-data".to_vec();
     let resp = client
-        .put(format!("{base}/v1/block/{uuid_hex}/0/1"))
+        .put(format!("{base}/v1/recovery"))
         .bearer_auth(&token)
         .body(payload.clone())
         .send()
-        .expect("PUT block");
-    assert!(resp.status().is_success(), "TLS PUT block: {}", resp.status());
+        .expect("PUT recovery");
+    assert!(resp.status().is_success(), "TLS PUT recovery: {}", resp.status());
 
     // HSTS on TLS responses.
     let hsts = resp
@@ -537,15 +523,15 @@ fn in_server_tls_still_works() {
         .unwrap();
     assert_eq!(hsts, "max-age=63072000; includeSubDomains");
 
-    // GET block.
+    // GET recovery blob.
     let resp = client
-        .get(format!("{base}/v1/block/{uuid_hex}/0/1"))
+        .get(format!("{base}/v1/recovery"))
         .bearer_auth(&token)
         .send()
-        .expect("GET block");
-    assert!(resp.status().is_success(), "TLS GET block: {}", resp.status());
+        .expect("GET recovery");
+    assert!(resp.status().is_success(), "TLS GET recovery: {}", resp.status());
     let got = resp.bytes().unwrap().to_vec();
-    assert_eq!(got, payload, "TLS block roundtrip byte-identical");
+    assert_eq!(got, payload, "TLS recovery-blob roundtrip byte-identical");
 
     rt.block_on(handle.shutdown());
 }

@@ -1,18 +1,18 @@
 //! Integration tests for encrypted unit records at rest (D5-0.2).
 //!
 //! Tests:
-//! (a) GCM container: raw on-disk bytes contain neither UNIT_MAGIC nor the marker
+//! (a) GCM container: raw on-disk bytes contain neither RECORD_MAGIC nor the marker
 //! (b) round-trip: unit reads back correctly after encryption
 //! (c) 1-byte flip in record block → Err(Integrity)
 //! (d) NONE **content** cipher → record STILL GCM-sealed (Security-Fix #5):
-//!     UNIT_MAGIC + path structure absent from raw bytes; only content plaintext
+//!     RECORD_MAGIC + path structure absent from raw bytes; only content plaintext
 //! (e) fresh container has format_version == 3
 
 use std::fs;
 use tempfile::tempdir;
 use sfs_core::version::store::Engine;
 use sfs_core::crypto::{CIPHER_AES256_GCM, CIPHER_NONE};
-use sfs_core::unit::UNIT_MAGIC;
+use sfs_core::unit::RECORD_MAGIC;
 use sfs_core::Error;
 
 const MARKER: &[u8] = b"TOPSECRETMARKER";
@@ -27,11 +27,10 @@ fn format_version_is_current() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("vcurrent.sfs");
     let eng = Engine::create(&path).unwrap();
-    // FORMAT_VERSION is now 8 (P7 S4 T1 added key_epoch).
     assert_eq!(eng.header().format_version, sfs_core::container::header::FORMAT_VERSION);
 }
 
-/// (a) GCM: raw bytes contain neither UNIT_MAGIC nor the marker in content.
+/// (a) GCM: raw bytes contain neither RECORD_MAGIC nor the marker in content.
 /// D5-0.2 encrypts the unit record (metadata) and content fragment blocks.
 /// Catalog trie keys (paths) remain plaintext — a separate task covers
 /// path-key encryption.  This test uses a neutral path so the marker only
@@ -49,7 +48,7 @@ fn gcm_record_hides_unit_magic_and_marker() {
     drop(eng);
 
     let raw = fs::read(&path).unwrap();
-    assert!(!find_bytes(&raw, &UNIT_MAGIC), "UNIT_MAGIC must not appear in raw bytes for GCM");
+    assert!(!find_bytes(&raw, &RECORD_MAGIC), "RECORD_MAGIC must not appear in raw bytes for GCM");
     assert!(!find_bytes(&raw, MARKER), "TOPSECRETMARKER must not appear in raw bytes for GCM");
 }
 
@@ -115,7 +114,7 @@ fn gcm_tampered_record_fails_integrity() {
 }
 
 /// (d) Security-Fix #5: a NONE-**content** container still has GCM-sealed
-/// metadata, so the unit RECORD is sealed — `UNIT_MAGIC` must NOT appear in the
+/// metadata, so the unit RECORD is sealed — `RECORD_MAGIC` must NOT appear in the
 /// raw on-disk bytes even though the content itself is plaintext.
 #[test]
 fn none_content_container_still_seals_record() {
@@ -132,8 +131,8 @@ fn none_content_container_still_seals_record() {
 
     let raw = fs::read(&path).unwrap();
     assert!(
-        !find_bytes(&raw, &UNIT_MAGIC),
-        "UNIT_MAGIC must NOT appear: records are GCM-sealed even for NONE content (#5)"
+        !find_bytes(&raw, &RECORD_MAGIC),
+        "RECORD_MAGIC must NOT appear: records are GCM-sealed even for NONE content (#5)"
     );
     // The path key is trie metadata → also sealed, so it must not leak either.
     assert!(

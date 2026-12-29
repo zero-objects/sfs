@@ -1,4 +1,4 @@
-//! Phase 5 Task 3 — push/pull/apply sync round-trip tests.
+//! Push/pull/apply sync round-trip tests.
 //!
 //! All tests use two in-process `Engine`s (A and B) sharing one `LocalTransport`.
 //! The convergence ordering required is:
@@ -89,8 +89,8 @@ fn converges_disjoint_units() {
     assert_eq!(a_reads_b, b_reads_b, "/b must be identical on both sides");
 
     // Both lists show {/a, /b}.
-    let mut list_a = engine_a.list("").expect("list A");
-    let mut list_b = engine_b.list("").expect("list B");
+    let mut list_a = engine_a.list("/").expect("list A");
+    let mut list_b = engine_b.list("/").expect("list B");
     list_a.sort();
     list_b.sort();
     assert_eq!(list_a, vec!["/a", "/b"], "A list should be {{/a, /b}}");
@@ -132,7 +132,7 @@ fn converges_multifrag_unit() {
     );
 
     // List check.
-    let list_b = engine_b.list("").expect("list B");
+    let list_b = engine_b.list("/").expect("list B");
     assert!(list_b.contains(&"/big".to_string()), "B list should contain /big");
 }
 
@@ -217,8 +217,8 @@ fn no_op_sync_is_stable() {
     );
 
     // Lists unchanged.
-    let mut list_a = engine_a.list("").expect("list A");
-    let mut list_b = engine_b.list("").expect("list B");
+    let mut list_a = engine_a.list("/").expect("list A");
+    let mut list_b = engine_b.list("/").expect("list B");
     list_a.sort();
     list_b.sort();
     assert_eq!(list_a, vec!["/x"]);
@@ -237,7 +237,7 @@ fn no_op_sync_is_stable() {
 ///
 /// Failure mode without FIX 1: B's frag_versions already match the remote VV
 /// so the diff produces an empty `to_pull` list — the blocks are never fetched
-/// and B continues reading zeros (holes).
+/// and B never reads the file.
 #[test]
 fn partial_import_self_heals() {
     let tmp_a = TempDir::new("a5");
@@ -275,22 +275,13 @@ fn partial_import_self_heals() {
         .import_record(&projection)
         .expect("B partial import_record (no blocks)");
 
-    // Verify that B currently cannot read real content: it reads only holes (zeros).
-    // The unit exists and has the right VV but all fragment locations are holes.
-    let partial_read = engine_b.read("/doc").expect("B reads /doc (hole state)");
-    assert_eq!(
-        partial_read.len(),
-        content.len(),
-        "B should see the right length (holes fill with zeros)"
-    );
-    assert_ne!(
-        partial_read, content,
-        "B should NOT yet read real content (only holes) before self-healing sync"
-    );
-    // Confirm it's all zeros (holes).
+    // B has the unit with the right VV and length, but no block.  A read is an
+    // error; before 1.0.0-rc.3 it gave zeros, as for a hole.
+    assert_eq!(engine_b.content_len("/doc").expect("length"), content.len() as u64);
+    let partial_read = engine_b.read("/doc");
     assert!(
-        partial_read.iter().all(|&b| b == 0),
-        "B's partial read should be all zeros (hole fill)"
+        matches!(&partial_read, Err(sfs_core::Error::Integrity(m)) if m.contains("has not arrived")),
+        "{partial_read:?}"
     );
 
     // Now run a single sync on B — the self-healing pull must fetch all missing blocks.
@@ -304,7 +295,7 @@ fn partial_import_self_heals() {
     );
 }
 
-// ── Test 6: sequential_sync_with_distinct_aliases (T4a) ──────────────────────
+// ── Test 6: sequential_sync_with_distinct_aliases ────────────────────────────
 
 /// Two replicas with distinct host aliases write to disjoint units and converge.
 ///
@@ -361,7 +352,7 @@ fn sequential_sync_with_distinct_aliases() {
     );
 }
 
-// ── Test 7: conflict_survives_subsequent_sync (T4b regression) ───────────────
+// ── Test 7: conflict_survives_subsequent_sync ────────────────────────────────
 
 /// After a conflict is established via direct record exchange (simulating the
 /// offline concurrent-edit scenario), a subsequent `SyncEngine::sync` round
@@ -392,7 +383,7 @@ fn conflict_survives_subsequent_sync() {
 
     let mut transport = LocalTransport::new();
 
-    // ── Phase 1: converge on base content ────────────────────────────────────
+    // ── converge on base content ─────────────────────────────────────────────
     engine_a.create_unit("/base").expect("A create /base");
     engine_a.write("/base", 0, b"shared-base-content").expect("A write base");
 
@@ -403,11 +394,11 @@ fn conflict_survives_subsequent_sync() {
     assert_eq!(engine_a.read("/base").unwrap(), b"shared-base-content");
     assert_eq!(engine_b.read("/base").unwrap(), b"shared-base-content");
 
-    // ── Phase 2: both write concurrently (no sync) ───────────────────────────
+    // ── both write concurrently (no sync) ────────────────────────────────────
     engine_a.write("/base", 0, b"A-concurrent-update").expect("A concurrent write");
     engine_b.write("/base", 0, b"B-concurrent-update").expect("B concurrent write");
 
-    // ── Phase 3: simulate B → A record exchange (what sync would do) ─────────
+    // ── simulate B → A record exchange (what sync would do) ──────────────────
     // Export B's updated record and import it into A — this establishes the
     // strain-split on A (the concurrent VV detection in import_record).
     let b_proj = engine_b.export_record(b"/base").expect("B export_record");
@@ -428,7 +419,7 @@ fn conflict_survives_subsequent_sync() {
         strains_before_sync.len()
     );
 
-    // ── Phase 4: SyncEngine::sync — must NOT destroy the conflict ────────────
+    // ── SyncEngine::sync — must NOT destroy the conflict ─────────────────────
     // Push A (which now has a conflict record) to the transport,
     // and let B's blocks flow into A via self-healing.
     SyncEngine::sync(&mut engine_a, &mut transport, ACCOUNT).expect("A sync post-conflict");

@@ -1,10 +1,10 @@
-//! Integration tests for fixed-size chunking (Task 5, D-1/D-2/D-2b).
+//! Integration tests for fixed-size chunking (D-1/D-2/D-2b).
 //!
 //! Test levels:
 //!   - Proptest: frag_index identity, last_frag_length invariant,
 //!     derive_fragsize_exp bounds, split_fixed reassembly
 //!   - Wireup: derive exp → split → reassemble round-trip
-//!   - E2E: deferred to Task 9/10 (write/read path not yet implemented)
+//!   - E2E: `write_path.rs`, `read_path.rs`
 
 use proptest::prelude::*;
 use sfs_core::block::{
@@ -254,11 +254,3 @@ fn wireup_empty() {
     assert!(chunks.is_empty());
     assert_eq!(last_frag_length(0, 12), 0);
 }
-
-// ════════════════════════════════════════════════════════════════════════════
-// E2E: deferred to Task 9/10
-// ════════════════════════════════════════════════════════════════════════════
-
-#[test]
-#[ignore = "E2E deferred to Task 9/10 (write/read path not yet implemented)"]
-fn e2e_chunking_in_write_read_path() {}

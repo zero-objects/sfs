@@ -1,7 +1,4 @@
 //! Integration tests for `sfs_core::container::backend`.
-//!
-//! TDD: these tests are written before the implementation exists.
-//! They should fail to compile (or panic) until `backend.rs` is implemented.
 
 use sfs_core::container::backend::{Backend, BASE_BLOCK};
 use tempfile::tempdir;
@@ -183,18 +180,7 @@ fn base_block_is_visible() {
     assert_eq!(BASE_BLOCK, 4096u32);
 }
 
-// ─── E2E deferred ────────────────────────────────────────────────────────────
-
-/// E2E deferred: full container E2E arrives with header/write path in Task 3/9.
-#[test]
-#[ignore]
-fn e2e_deferred() {
-    // This test will be implemented in Task 3/9 when the full container header
-    // and write path are in place. It is here to make the deferral explicit.
-    todo!("E2E deferred to Task 3/9")
-}
-
-// ─── Single-writer container lock (P8.7a) ────────────────────────────────────
+// ─── Single-writer container lock ────────────────────────────────────────────
 
 /// A second open of a locked container must fail immediately with a clear
 /// error — not corrupt, not block.  (flock is per open-file-description, so
@@ -218,6 +204,38 @@ fn second_open_of_locked_container_fails() {
     // After the first handle is dropped the lock is released.
     let b2 = Backend::open(&path).expect("open after drop");
     assert_eq!(b2.len(), 8192);
+}
+
+/// A closed container can be opened again while other threads start processes.
+/// A new process has a copy of every handle until its `exec`, and a lock lives
+/// as long as a copy: closing gives it back first.
+#[cfg(unix)]
+#[test]
+fn a_process_started_beside_does_not_keep_the_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("reopened.sfs");
+    drop(Backend::create(&path, 8192).expect("create"));
+    let done = AtomicBool::new(false);
+    let failed = std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while !done.load(Relaxed) {
+                    std::process::Command::new("true").status().expect("spawn");
+                }
+            });
+        }
+        let start = std::time::Instant::now();
+        let (mut opened, mut failed) = (0u32, Vec::new());
+        while opened < 200 || start.elapsed().as_millis() < 1500 {
+            opened += 1;
+            let r = if opened.is_multiple_of(2) { Backend::open(&path) } else { Backend::open_read_only(&path) };
+            failed.extend(r.err().map(|e| format!("open {opened}: {e}")));
+        }
+        done.store(true, Relaxed);
+        failed
+    });
+    assert!(failed.is_empty(), "{} opens failed, first: {}", failed.len(), failed[0]);
 }
 
 /// `create` on a container that another handle has locked must fail WITHOUT

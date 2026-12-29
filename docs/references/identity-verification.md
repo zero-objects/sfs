@@ -1,6 +1,6 @@
 # Identity Verification (Fingerprints & Safety Numbers)
 
-**Status:** reference · **Since:** Phase 8.1
+**Status:** reference · **Since:** 1.0.0-rc.1
 
 sfs identities are raw 32-byte Ed25519 (signing) and X25519 (encryption) public
 keys. Access control is cryptographic, not server-enforced — the blind SaaS

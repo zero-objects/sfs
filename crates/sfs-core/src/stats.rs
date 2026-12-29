@@ -1,8 +1,8 @@
-//! Feature-gated performance counters (Phase 4 / Task 0).
+//! Feature-gated performance counters.
 //!
 //! When the `stats` Cargo feature is **enabled**, this module maintains
 //! global `AtomicU64` counters that the rest of `sfs-core` increments
-//! via the [`bump!`] macro. When the feature is **disabled** (the default),
+//! via the `bump!` macro. When the feature is **disabled** (the default),
 //! every `bump!` call compiles to nothing — zero cost, zero binary size.
 //!
 //! # Design

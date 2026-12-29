@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 OR Zlib */
 /*
- * sfs_ed25519.h — Ed25519 (RFC 8032) sign/verify for the sfs kernel driver
- * (WS10). Portable C, backend-free: SHA-512 is injected by the caller so the
+ * sfs_ed25519.h — Ed25519 (RFC 8032) sign/verify for the sfs kernel driver.
+ * Portable C, backend-free: SHA-512 is injected by the caller so the
  * SAME object code runs in the kernel (crypto_shash sha512, sfs_kcrypto.c)
  * and in the userspace harness (OpenSSL, sfs_backend_openssl.c).
  *
@@ -54,7 +54,7 @@ int sfs_ed25519_sign(sfs_sha512_fn h, void *hpriv,
 		     const u8 *msg, u32 msg_len, u8 sig[64]);
 
 /* Verify (§5.1.7 + verify_strict extras). Returns 1 = valid, 0 = invalid
- * (including on hash-backend failure — fail closed). */
+ * (including on hash-backend failure — fail closed), -ENOMEM. Only 1 is valid. */
 int sfs_ed25519_verify(sfs_sha512_fn h, void *hpriv, const u8 pub[32],
 		       const u8 *msg, u32 msg_len, const u8 sig[64]);
 

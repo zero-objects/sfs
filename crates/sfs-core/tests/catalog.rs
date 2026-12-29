@@ -1,9 +1,9 @@
-//! Integration tests (wireup + E2E deferred) for Task 6: UUID + Trie + Catalogs (D-18).
+//! Integration tests: UUID + Trie + Catalogs (D-18).
 //!
 //! Test levels:
 //!   Unit:   inline in catalog/trie.rs
 //!   Wireup: here — uses real Backend + Allocator, tests persistence + backup recovery
-//!   E2E:    deferred (#[ignore]) to Task 9/11
+//!   E2E:    `keyspace.rs`, `write_path.rs`
 
 use sfs_core::catalog::{hash128, new_uuid, IdCatalog, KeyCatalog, Trie};
 use sfs_core::container::alloc::Allocator;
@@ -26,13 +26,23 @@ fn make_container(dir: &TempDir, name: &str) -> (Backend, Allocator) {
     (b, a)
 }
 
+/// Placeholder frontier and key-ring field of the hand-written headers (v14:
+/// both mandatory; nothing here reads them).
+const V14_FRONTIER: u64 = 0x4000;
+const V14_KEY_RING: [u8; 16] = [0, 0x30, 0, 0, 0, 0, 0, 0, 0x60, 0, 0, 0, 0, 0, 0, 0];
+
 /// Write initial slot 0 so ContainerHeader::commit can bootstrap.
 fn write_initial_slot0(b: &mut Backend) {
     // v12 header body: 183 bytes (v8 159 + tail_low 8 + salt 16).  tail_low at
     // body[159..167] and salt at body[167..183] are left zero here (bootstrap
     // slot); the tail_low sanity-clamp forces a full tail scan, and the zero salt
     // is inert (raw-key bootstrap, no password KDF).
-    const BODY_SZ: usize = 183;
+    // v13 adds frontier (body[183..191]), changes_root (body[191..199]) and
+    // commit_head (body[199..215]) and key_ring (body[215..231]).  v14 reads
+    // no slot without frontier and key ring: both are set to non-zero
+    // placeholders (the test reads only the catalog roots); empty change
+    // set, no commit.
+    const BODY_SZ: usize = 231;
     let mut body = [0u8; BODY_SZ];
     body[..8].copy_from_slice(&MAGIC);
     body[8..10].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -48,6 +58,8 @@ fn write_initial_slot0(b: &mut Backend) {
     // owner_pubkey (v7) at body[111..143] = all-zero; writer_set_epoch (v7) at body[143..151] = 0
     // key_epoch (v8) at body[151..159] = 0
     // (all already zero from initialisation)
+    body[183..191].copy_from_slice(&V14_FRONTIER.to_le_bytes());
+    body[215..231].copy_from_slice(&V14_KEY_RING);
     let crc = crc32fast::hash(&body);
     let mut wire = [0u8; BODY_SZ + 4];
     wire[..BODY_SZ].copy_from_slice(&body);
@@ -127,6 +139,10 @@ fn wireup_trie_persistence_drop_reopen() {
             key_epoch: 0,
             tail_low: b.len(),
             salt: [0u8; 16],
+            frontier: V14_FRONTIER,
+            changes_root: 0,
+            commit_head: [0u8; 16],
+            key_ring: V14_KEY_RING,
         };
         ContainerHeader::commit(&mut b, &hdr, None).expect("commit");
     }
@@ -265,17 +281,4 @@ fn wireup_scan_prefix_returns_sorted_subset() {
     for w in all.windows(2) {
         assert!(w[0].0 <= w[1].0, "must be sorted");
     }
-}
-
-// ── E2E (deferred to Task 9/11) ───────────────────────────────────────────────
-
-/// Full E2E: catalogs wired into the real container open/create/write path.
-///
-/// Task 9 will implement `Container::create` / `Container::open` which
-/// bootstraps KeyCatalog + IdCatalog from the header roots, and Task 11 wires
-/// the write path so that `put_path`/`put_uuid` are called on real files.
-#[test]
-#[ignore = "deferred to Task 9/11: catalog not yet wired into real open/write path"]
-fn e2e_catalog_in_real_open_write_path() {
-    todo!("Task 9/11")
 }

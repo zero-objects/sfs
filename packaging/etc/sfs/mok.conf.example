@@ -1,4 +1,4 @@
-# MOK signing key for the DKMS Secure-Boot sign hook (WS12 12.5).
+# MOK signing key for the DKMS Secure-Boot sign hook.
 # Installed to /etc/sfs/mok.conf.  Leave unset on non-Secure-Boot hosts.
 #
 # Generate once:

@@ -2,14 +2,14 @@
 
 **Why:** sfs's ZK SaaS auth MUST speak the same SRP-6a as the Java/**Nimbus** world, because the Zero family's
 Java backends use Nimbus (BouncyCastle was tried and could not be made to work — Nimbus is effectively the only
-viable Java SRP). Ifyna's production uses the **Thinbus** JS client against a **Nimbus** Java server, so
+viable Java SRP). Existing deployments use the **Thinbus** JS client against a **Nimbus** Java server, so
 *whatever Thinbus computes, Nimbus accepts*. Therefore **Thinbus is the ground-truth spec**: matching Thinbus =
 speaking Nimbus.
 
 **Conformance fixture:** `crates/sfs-saas/tests/fixtures/thinbus_nimbus_srp_vectors.json` — a full real Thinbus
 client↔server handshake transcript (`client_step3_ok: true`, both sides agree on `K`/`SS`). Regenerate with
 `crates/sfs-saas/tests/fixtures/gen_srp_vectors.mjs` (run via node in a dir where `thinbus-srp` is installed,
-e.g. Ifyna's `admin-frontend`). The sfs Rust SRP implementation MUST reproduce these values byte-for-byte.
+e.g. a web frontend). The sfs Rust SRP implementation MUST reproduce these values byte-for-byte.
 
 ## Parameters (RFC 5054, 2048-bit)
 - `N` = the RFC5054 2048-bit safe prime (decimal in the fixture `params.N_base10`).
@@ -46,7 +46,7 @@ M2:  M2 = strip0( H( toHex(A) + M1 + toHex(S) ) )          // note: uses S, not 
 Salt: random 32-byte hex (server stores it). Verifier `v` and salt are what the server persists (NEVER the
 password). `client.step3(M2)` verifies the server proof → mutual auth.
 
-## What the sfs T6 tests must assert against the fixture
+## What the sfs tests assert against the fixture
 1. `k` literal == fixture `params.k_base16`, and equals `H(N|PAD(g))` recomputed (sanity).
 2. From `(salt, username, password)` → recompute `verifier` == fixture `verifier`. (validates x + toUpper + strip0.)
 3. From `(toHex A, toHex B, toHex S=client_internals.SS)` → recompute `K` == fixture `sessionKey_*`,

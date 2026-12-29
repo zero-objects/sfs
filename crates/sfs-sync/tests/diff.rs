@@ -1,15 +1,14 @@
-//! Block-granular have/want diff tests (Phase 5 Task 2, updated for T4a dots).
+//! Block-granular have/want diff tests.
 //!
 //! All `UnitState` values are built by hand — no engine, no I/O.
 //!
-//! Since Phase 5 Task 4a `frag_versions[i]` is a **causal dot**
-//! `B = (sync_id << 16) | host_alias`.  `SyncEngine::diff` now uses **dot
-//! identity** rather than numeric comparison:
+//! `frag_versions[i]` is a **causal dot**
+//! `B = (sync_id << 16) | host_alias`.  `SyncEngine::diff` compares by **dot
+//! identity**, not by number:
 //! - Same dot (`l == r`) → in sync.
 //! - Local has a dot, remote has hole (`r == 0`) → push.
 //! - Remote has a dot, local has hole (`l == 0`) → pull.
-//! - Both have different non-zero dots → concurrent write; push AND pull
-//!   (T4b will handle conflict resolution later).
+//! - Both have different non-zero dots → concurrent write; push AND pull.
 
 use std::collections::HashSet;
 
@@ -148,8 +147,8 @@ fn test_remote_only_unit() {
 
 /// When both sides have content on the same fragment but with **different dots**
 /// (concurrent write from different replicas), diff emits BOTH push AND pull for
-/// that fragment.  T4b will handle conflict resolution; T4a just ensures both
-/// sides obtain both versions.
+/// that fragment.  Both sides obtain both versions; the import keeps
+/// the second one as a strain.
 #[test]
 fn test_mixed_directions() {
     let u = uuid(6);
@@ -165,7 +164,7 @@ fn test_mixed_directions() {
     let diff = SyncEngine::diff(&local, &remote);
 
     // Both frags are concurrent → push local and pull remote for each.
-    // T4b: concurrent dot here → conflict.
+    // concurrent dot here → conflict.
     assert_eq!(
         push_set(&diff),
         HashSet::from([bref(u, 0, dot_local_0), bref(u, 1, dot_local_1)]),

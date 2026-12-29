@@ -13,9 +13,12 @@ use sfs_saas::config::{AtRest, RateLimiterConfig, RuntimeOptions};
 use sfs_saas::net::NetTransport;
 use sfs_saas::server::{self, ServerHandle};
 use sfs_saas::srp;
-use sfs_saas::store::EngineStore;
+use sfs_saas::account::AccountStore;
 
 const PASSWORD: &str = "correct horse battery staple";
+/// Opaque wrapped-key blob uploaded at register, so `GET /v1/wrapped` answers
+/// 200 for an accepted token.
+const WRAPPED: &[u8] = b"opaque-wrapped-root-key-blob";
 
 struct TempPath(PathBuf);
 impl TempPath {
@@ -60,7 +63,7 @@ impl Service {
             let mut opened = None;
             let mut last_err = None;
             for _ in 0..100 {
-                match EngineStore::open(path, &AtRest::None) {
+                match AccountStore::open(path, &AtRest::None) {
                     Ok(s) => {
                         opened = Some(s);
                         break;
@@ -86,7 +89,6 @@ impl Service {
                 3600,
                 "127.0.0.1:0".parse().unwrap(),
                 RateLimiterConfig::default(),
-                false,
                 runtime,
             ))
             .expect("serve_tls_with_config");
@@ -115,8 +117,8 @@ impl Drop for Service {
     }
 }
 
-/// A bearer-authenticated GET /v1/units — 200 = token accepted, 401 = rejected.
-fn units_status(base_url: &str, cert_der: &[u8], token: &str) -> reqwest::StatusCode {
+/// A bearer-authenticated GET /v1/wrapped — 200 = token accepted, 401 = rejected.
+fn wrapped_status(base_url: &str, cert_der: &[u8], token: &str) -> reqwest::StatusCode {
     let cert = reqwest::Certificate::from_der(cert_der).expect("cert");
     let client = reqwest::blocking::Client::builder()
         .add_root_certificate(cert)
@@ -125,7 +127,7 @@ fn units_status(base_url: &str, cert_der: &[u8], token: &str) -> reqwest::Status
         .build()
         .expect("client");
     client
-        .get(format!("{base_url}/v1/units"))
+        .get(format!("{base_url}/v1/wrapped"))
         .bearer_auth(token)
         .send()
         .expect("send")
@@ -151,14 +153,14 @@ fn token_survives_restart_and_only_hash_is_persisted() {
     let salt_hex = "a0a0a0a0";
     let x = srp::compute_x(salt_hex, "alice", PASSWORD);
     let verifier = srp::compute_verifier(&x);
-    NetTransport::register(&svc1.base_url(), &svc1.cert(), "alice", salt_hex, &verifier, None)
+    NetTransport::register(&svc1.base_url(), &svc1.cert(), "alice", salt_hex, &verifier, Some(WRAPPED))
         .expect("register");
     let t = NetTransport::login(&svc1.base_url(), &svc1.cert(), "alice", PASSWORD).expect("login");
     let token = t.token().to_string();
 
     // Token works now.
     assert_eq!(
-        units_status(&svc1.base_url(), &cert_der, &token),
+        wrapped_status(&svc1.base_url(), &cert_der, &token),
         reqwest::StatusCode::OK
     );
     // ZK-at-rest: the RAW token must never appear in the stored bytes (only its
@@ -172,7 +174,7 @@ fn token_survives_restart_and_only_hash_is_persisted() {
     // ── Second boot from the same container, new ephemeral port ──────────────
     let svc2 = Service::start(tmp.path(), cert_der.clone(), key_der.clone(), true);
     assert_eq!(
-        units_status(&svc2.base_url(), &cert_der, &token),
+        wrapped_status(&svc2.base_url(), &cert_der, &token),
         reqwest::StatusCode::OK,
         "persisted token must still authenticate after restart"
     );
@@ -188,12 +190,12 @@ fn token_does_not_survive_restart_when_persistence_off() {
     let salt_hex = "b1b1b1b1";
     let x = srp::compute_x(salt_hex, "bob", PASSWORD);
     let verifier = srp::compute_verifier(&x);
-    NetTransport::register(&svc1.base_url(), &svc1.cert(), "bob", salt_hex, &verifier, None)
+    NetTransport::register(&svc1.base_url(), &svc1.cert(), "bob", salt_hex, &verifier, Some(WRAPPED))
         .expect("register");
     let t = NetTransport::login(&svc1.base_url(), &svc1.cert(), "bob", PASSWORD).expect("login");
     let token = t.token().to_string();
     assert_eq!(
-        units_status(&svc1.base_url(), &cert_der, &token),
+        wrapped_status(&svc1.base_url(), &cert_der, &token),
         reqwest::StatusCode::OK
     );
     svc1.stop();
@@ -201,7 +203,7 @@ fn token_does_not_survive_restart_when_persistence_off() {
     // Persistence off → token gone after restart.
     let svc2 = Service::start(tmp.path(), cert_der.clone(), key_der.clone(), false);
     assert_eq!(
-        units_status(&svc2.base_url(), &cert_der, &token),
+        wrapped_status(&svc2.base_url(), &cert_der, &token),
         reqwest::StatusCode::UNAUTHORIZED,
         "token must NOT survive restart when persistence is off"
     );

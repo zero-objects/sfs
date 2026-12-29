@@ -5,20 +5,30 @@ edition = "2021"
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 repository.workspace = true
-description = "OS-integration binaries for sfs: mkfs.sfs / fsck.sfs / mount.sfs / blkid probe / sfsd"
+description = "OS-integration binaries for sfs: mkfs.sfs / fsck.sfs / mount.sfs / blkid probe / sfsd / sfs upgrade"
 
 [dependencies]
-sfs-core   = { path = "../sfs-core", version = "1.0.0-rc.1", package = "zero-sfs-core" }
-sfs-sync   = { path = "../sfs-sync", version = "1.0.0-rc.1", package = "zero-sfs-sync" }
+sfs-core   = { path = "../sfs-core", version = "=1.0.0-rc.3", package = "zero-sfs-core" }
+sfs-sync   = { path = "../sfs-sync", version = "=1.0.0-rc.3", package = "zero-sfs-sync" }
 getrandom  = { workspace = true }
 crc32fast  = { workspace = true }
 hex        = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc       = "0.2"
+tempfile   = { workspace = true }
+ctrlc      = { version = "3", features = ["termination"] }
+# The rounds of `sfsd --relay`; without the server.
+sfs-saas   = { path = "../sfs-saas", version = "=1.0.0-rc.3", package = "zero-sfs-saas", default-features = false }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+# The relay for the test of `sfsd --relay`.
+[target.'cfg(unix)'.dev-dependencies]
+sfs-saas = { path = "../sfs-saas", version = "=1.0.0-rc.3", package = "zero-sfs-saas", features = ["server"] }
+rcgen    = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio    = { version = "1", features = ["rt-multi-thread"] }
 
 # mkfs.<fstype> — create an sfs container on a device or file.
 [[bin]]
@@ -49,6 +59,11 @@ path = "src/bin/sfs-blkid-probe.rs"
 [[bin]]
 name = "sfsd"
 path = "src/bin/sfsd.rs"
+
+# sfs — container maintenance (`sfs upgrade`: lift to format v14).
+[[bin]]
+name = "sfs"
+path = "src/bin/sfs.rs"
 
 [lib]
 name = "sfs_cli"

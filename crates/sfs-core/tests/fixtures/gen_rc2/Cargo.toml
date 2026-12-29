@@ -1,0 +1,16 @@
+# Writes tests/fixtures/signed_rc2.sfs, projections_rc2.bin and rotated_small_rc2.sfs
+# with sfs 1.0.0-rc.2 (WriterSet container written by two members, the record
+# projections of its units, a small container after a root-key rotation).
+# Not part of the workspace: run `cargo run --manifest-path tests/fixtures/gen_rc2/Cargo.toml`
+# from crates/sfs-core (arguments: output directory, then `signed` and/or
+# `rotated_small`; see src/main.rs).
+[package]
+name = "gen_rc2"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sfs-core = { package = "zero-sfs-core", version = "=1.0.0-rc.2" }
+
+[workspace]

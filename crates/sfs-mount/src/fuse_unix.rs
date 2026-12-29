@@ -24,6 +24,7 @@
 //! |-------------------|----------------|
 //! | `NotFound`        | `ENOENT`       |
 //! | `NotEmpty`        | `ENOTEMPTY`    |
+//! | `NoSpace`         | `ENOSPC`       |
 //! | `Io(_)`           | `EIO`          |
 //!
 //! ## `FsAttr` → `fuser::FileAttr` conversion
@@ -48,9 +49,8 @@
 //! ## TTL
 //!
 //! A TTL of 1 second is used for all attribute and entry caches.  This
-//! balances VFS overhead against consistency requirements.  A real-mount
-//! system could expose a CLI flag; for Phase 2 (compile-only), 1 s is
-//! appropriate.
+//! balances VFS overhead against consistency requirements.  There is
+//! no option for it.
 //!
 //! ## `readdir` offset convention
 //!
@@ -62,8 +62,8 @@
 //! ## Real-mount constraint
 //!
 //! Mounting requires `/dev/fuse` (Linux) or the macFUSE kernel extension
-//! (macOS).  The a Linux CI container lacks `/dev/fuse`, so only
-//! *compilation* is verified here.  Real-mount E2E is Task 8.
+//! (macOS).  The Linux CI container has no `/dev/fuse`: it compiles
+//! this module, and the tests that mount skip themselves there.
 //!
 //! ## `unsafe` policy
 //!
@@ -72,6 +72,7 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
@@ -80,7 +81,7 @@ use fuser::{
     ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request,
 };
 
-use crate::adapter::{FsAdapter, FsError};
+use crate::adapter::{FsAdapter, FsError, WriteBack};
 use crate::attr::{FileKind, FsAttr};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -108,6 +109,8 @@ fn to_errno(err: &FsError) -> fuser::Errno {
         FsError::NoXattr => fuser::Errno::NO_XATTR,
         FsError::Unsupported => fuser::Errno::EOPNOTSUPP,
         FsError::TooBig => fuser::Errno::E2BIG,
+        FsError::FileTooLarge => fuser::Errno::EFBIG,
+        FsError::NoSpace => fuser::Errno::ENOSPC,
         FsError::Io(_) => fuser::Errno::EIO,
     }
 }
@@ -123,8 +126,7 @@ fn to_file_attr(ino: u64, attr: &FsAttr) -> FileAttr {
         if secs >= 0 {
             UNIX_EPOCH + Duration::new(secs as u64, nsec)
         } else {
-            // Negative Unix timestamps (before 1970) — clamp to epoch for
-            // simplicity.  Phase 2 does not store sub-1970 timestamps.
+            // Negative Unix timestamps (before 1970) — clamp to the epoch.
             UNIX_EPOCH
         }
     };
@@ -166,13 +168,19 @@ fn to_file_attr(ino: u64, attr: &FsAttr) -> FileAttr {
 /// All FUSE callbacks delegate to the adapter and translate results to the
 /// appropriate `Reply*` methods.  No business logic lives here.
 pub struct SfsFuse {
-    adapter: FsAdapter,
+    // Dropped first: the thread holds the adapter too.
+    _write_back: Option<WriteBack>,
+    adapter: Arc<FsAdapter>,
 }
 
 impl SfsFuse {
     /// Wrap an already-constructed [`FsAdapter`].
     pub fn new(adapter: FsAdapter) -> Self {
-        SfsFuse { adapter }
+        let adapter = Arc::new(adapter);
+        let write_back = WriteBack::start(&adapter)
+            .inspect_err(|e| eprintln!("sfs: no write-back in the background: {e}"))
+            .ok();
+        SfsFuse { _write_back: write_back, adapter }
     }
 }
 
@@ -200,6 +208,9 @@ impl Filesystem for SfsFuse {
         // Best-effort — an older kernel that does not grant it just leaves ACLs
         // as opaque, still-storable xattrs.
         let _ = config.add_capabilities(fuser::InitFlags::FUSE_POSIX_ACL);
+        // The umask does not count in a directory with a default ACL, so the
+        // adapter applies it.  A kernel that does it anyway loses only that.
+        let _ = config.add_capabilities(fuser::InitFlags::FUSE_DONT_MASK);
         Ok(())
     }
 
@@ -262,7 +273,7 @@ impl Filesystem for SfsFuse {
 
     fn setxattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         name: &OsStr,
         value: &[u8],
@@ -279,7 +290,7 @@ impl Filesystem for SfsFuse {
             reply.error(fuser::Errno::EOPNOTSUPP); // non-UTF-8 names unsupported
             return;
         };
-        match self.adapter.set_xattr(ino.0, n, value) {
+        match self.adapter.set_xattr_as(ino.0, n, value, |gid| may_setgid(req, gid)) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(to_errno(&e)),
         }
@@ -351,7 +362,7 @@ impl Filesystem for SfsFuse {
         reply: ReplyAttr,
     ) {
         // Per-field partial times: pass through whichever of atime/mtime was set
-        // (`TimeOrNow` → Unix seconds + nanoseconds, P8.9b); the adapter
+        // (`TimeOrNow` → Unix seconds + nanoseconds); the adapter
         // preserves the unset one.
         let times: crate::adapter::TimesArg = if atime.is_some() || mtime.is_some() {
             Some((
@@ -538,11 +549,11 @@ impl Filesystem for SfsFuse {
 
     fn create(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         _flags: i32,
         reply: ReplyCreate,
     ) {
@@ -553,7 +564,7 @@ impl Filesystem for SfsFuse {
                 return;
             }
         };
-        match self.adapter.create_file(parent.0, name_str, mode) {
+        match self.adapter.create_file_as(parent.0, name_str, (mode, umask), (req.uid(), req.gid())) {
             Ok(lr) => {
                 // open_fh allocates a new file handle for the created file.
                 match self.adapter.open_fh(lr.ino, true, true) {
@@ -570,11 +581,11 @@ impl Filesystem for SfsFuse {
 
     fn mkdir(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         reply: ReplyEntry,
     ) {
         let name_str = match name.to_str() {
@@ -584,7 +595,7 @@ impl Filesystem for SfsFuse {
                 return;
             }
         };
-        match self.adapter.mkdir(parent.0, name_str, mode) {
+        match self.adapter.mkdir_as(parent.0, name_str, (mode, umask), (req.uid(), req.gid())) {
             Ok(lr) => {
                 let fa = to_file_attr(lr.ino, &lr.attr);
                 reply.entry(&TTL, &fa, Generation(0));
@@ -595,7 +606,7 @@ impl Filesystem for SfsFuse {
 
     fn symlink(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         link_name: &OsStr,
         target: &std::path::Path,
@@ -615,7 +626,7 @@ impl Filesystem for SfsFuse {
                 return;
             }
         };
-        match self.adapter.symlink(parent.0, name_str, target_str) {
+        match self.adapter.symlink_as(parent.0, name_str, target_str, (req.uid(), req.gid())) {
             Ok(lr) => {
                 let fa = to_file_attr(lr.ino, &lr.attr);
                 reply.entry(&TTL, &fa, Generation(0));
@@ -690,7 +701,7 @@ impl Filesystem for SfsFuse {
         name: &OsStr,
         newparent: INodeNo,
         newname: &OsStr,
-        _flags: fuser::RenameFlags,
+        flags: fuser::RenameFlags,
         reply: ReplyEmpty,
     ) {
         let name_str = match name.to_str() {
@@ -707,13 +718,28 @@ impl Filesystem for SfsFuse {
                 return;
             }
         };
-        match self.adapter.rename(parent.0, name_str, newparent.0, newname_str) {
+        #[cfg(target_os = "linux")]
+        let noreplace = flags == fuser::RenameFlags::RENAME_NOREPLACE;
+        #[cfg(not(target_os = "linux"))]
+        let noreplace = false;
+        // RENAME_EXCHANGE and RENAME_WHITEOUT: rename(2) names EINVAL for a
+        // filesystem without them.
+        if !flags.is_empty() && !noreplace {
+            reply.error(fuser::Errno::EINVAL);
+            return;
+        }
+        let renamed = if noreplace {
+            self.adapter.rename_noreplace(parent.0, name_str, newparent.0, newname_str)
+        } else {
+            self.adapter.rename(parent.0, name_str, newparent.0, newname_str)
+        };
+        match renamed {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(to_errno(&e)),
         }
     }
 
-    /// `statfs(2)` — container geometry (P8.7c).  Inode counts are reported as
+    /// `statfs(2)` — container geometry.  Inode counts are reported as
     /// "unknown/plenty" (0 used, `u64::MAX` free is not honest either — we send
     /// 0/0, which coreutils render as `-`): counting paths would be an O(n)
     /// catalog scan on every `df`.
@@ -732,6 +758,28 @@ impl Filesystem for SfsFuse {
             Err(e) => reply.error(to_errno(&e)),
         }
     }
+}
+
+// ── Helper: who may set the setgid bit ───────────────────────────────────────
+
+/// Whether the caller of `req` may give a file of the group `gid` the setgid
+/// bit: root, a member of the group, or a process with `CAP_FSETID`.  The
+/// kernel checks this for chmod itself; for an ACL it leaves it to the file
+/// system.  A caller whose groups cannot be read may not.
+fn may_setgid(req: &Request, gid: u32) -> bool {
+    req.uid() == 0
+        || req.gid() == gid
+        || std::fs::read_to_string(format!("/proc/{}/status", req.pid())).is_ok_and(|s| status_allows_setgid(&s, gid))
+}
+
+/// [`may_setgid`] from the text of `/proc/<pid>/status`.
+fn status_allows_setgid(status: &str, gid: u32) -> bool {
+    const CAP_FSETID: u64 = 1 << 4;
+    status.lines().any(|line| match line.split_once(':') {
+        Some(("Groups", groups)) => groups.split_whitespace().any(|g| g.parse() == Ok(gid)),
+        Some(("CapEff", caps)) => u64::from_str_radix(caps.trim(), 16).is_ok_and(|c| c & CAP_FSETID != 0),
+        _ => false,
+    })
 }
 
 // ── Helper: TimeOrNow → Unix seconds ─────────────────────────────────────────
@@ -786,9 +834,22 @@ pub fn mount_unix(
     mountpoint: &Path,
     options: &[MountOption],
 ) -> std::io::Result<()> {
+    if !options.contains(&MountOption::RO) {
+        adapter.ensure_parent_dirs().map_err(std::io::Error::other)?;
+    }
     let mut cfg = fuser::Config::default();
     cfg.mount_options = options.to_vec();
     fuser::mount2(SfsFuse::new(adapter), mountpoint, &cfg)
+}
+
+/// The user and group of this process, for the `uid` and `gid` of the
+/// [`FsAdapter`] constructors.
+///
+/// They own the mount root (and units written without attributes).  The kernel
+/// checks permissions: with uid 0 there, anyone but root could not create an
+/// entry in their own mount.
+pub fn mount_owner() -> (u32, u32) {
+    (nix::unistd::geteuid().as_raw(), nix::unistd::getegid().as_raw())
 }
 
 /// Mount an sfs container in the **background**, returning a
@@ -797,7 +858,7 @@ pub fn mount_unix(
 ///
 /// Unlike [`mount_unix`], this returns immediately instead of blocking, so the
 /// caller can perform real filesystem operations against `mountpoint` on the
-/// same thread.  This is what the E2E mount tests (Task 8) use: mount → run
+/// same thread.  This is what the E2E mount tests use: mount → run
 /// `std::fs` operations → drop the session to unmount.
 ///
 /// `FSName("sfs")` is always set; `RO` is added when `read_only` is true.
@@ -819,12 +880,33 @@ pub fn spawn_mount_unix(
     mountpoint: &Path,
     read_only: bool,
 ) -> std::io::Result<fuser::BackgroundSession> {
+    spawn_mount_unix_for(adapter, mountpoint, read_only, false)
+}
+
+/// [`spawn_mount_unix`]; with `allow_other` every user can use the mount, as far
+/// as the modes and ACLs of the files let them.  Needs root or
+/// `user_allow_other` in `/etc/fuse.conf`.
+pub fn spawn_mount_unix_for(
+    adapter: FsAdapter,
+    mountpoint: &Path,
+    read_only: bool,
+    allow_other: bool,
+) -> std::io::Result<fuser::BackgroundSession> {
     let mut options = vec![MountOption::FSName("sfs".to_string())];
+    if allow_other {
+        // Without it nobody would check the modes.
+        options.push(MountOption::DefaultPermissions);
+    }
     if read_only {
         options.push(MountOption::RO);
+    } else {
+        adapter.ensure_parent_dirs().map_err(std::io::Error::other)?;
     }
     let mut cfg = fuser::Config::default();
     cfg.mount_options = options;
+    if allow_other {
+        cfg.acl = fuser::SessionACL::All;
+    }
     // Multi-threaded FUSE dispatch: one event loop per core, each with its own
     // cloned /dev/fuse fd (Linux).  Independent requests — reads of different
     // ranges/files, metadata lookups — now run concurrently.  This is only a win
@@ -845,18 +927,27 @@ pub fn spawn_mount_unix(
 mod tests {
     use super::*;
 
+    /// Members of the group and CAP_FSETID (bit 4) may set setgid.
+    #[test]
+    fn setgid_needs_the_group_or_the_capability() {
+        let status = |groups: &str, caps: &str| format!("Name:\tx\nGid:\t9\t9\t9\t9\nGroups:\t{groups} \nCapEff:\t{caps}\n");
+        assert!(status_allows_setgid(&status("4 7 24", "0000000000000000"), 7));
+        assert!(status_allows_setgid(&status("4", "0000000000000010"), 7));
+        assert!(!status_allows_setgid(&status("4 77", "00000000000000ef"), 7));
+        assert!(!status_allows_setgid("", 7));
+    }
+
     /// Verify that the binding types assemble without mounting.
     ///
-    /// This test does NOT call `mount_unix` — mounting requires `/dev/fuse`
-    /// which is absent in the a Linux CI container.  Real mount E2E is
-    /// Task 8.  Here we only check that:
+    /// This test does not call `mount_unix`: a mount needs `/dev/fuse`
+    /// (`tests/practice/` mounts).  Here we only check that:
     ///   1. `SfsFuse::new` accepts an `FsAdapter`.
     ///   2. `to_file_attr` produces a `FileAttr` with the right fields.
     ///   3. `to_errno` maps each `FsError` to the expected errno.
     #[test]
     fn binding_types_compile() {
-        // Construct a real FsAdapter (temp container).
-        let adapter = FsAdapter::new_placeholder();
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = FsAdapter::create(&dir.path().join("c.sfs"), 0, 0).unwrap();
         let _fs = SfsFuse::new(adapter);
 
         // to_file_attr round-trip.

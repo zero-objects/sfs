@@ -465,7 +465,7 @@ fn random_in_range(n: &BigUint) -> BigUint {
 // ── Root-key wrap (Argon2id + AES-256-GCM) ───────────────────────────────────
 
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::Aes256Gcm;
 
 /// Argon2id parameters for KEK derivation.
 ///
@@ -504,10 +504,9 @@ pub fn wrap_root_key(
 
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ct = cipher
-        .encrypt(nonce, root_key.as_ref())
+        .encrypt((&nonce_bytes).into(), root_key.as_ref())
         .map_err(|_| SrpError::AesGcm)?;
 
     let mut blob = Vec::with_capacity(12 + ct.len());
@@ -525,14 +524,10 @@ pub fn unwrap_root_key(
     salt: &[u8],
     blob: &[u8],
 ) -> Result<[u8; 32], SrpError> {
-    if blob.len() < 12 {
-        return Err(SrpError::AesGcm);
-    }
-    let (nonce_bytes, ct) = blob.split_at(12);
+    let (nonce, ct) = blob.split_first_chunk::<12>().ok_or(SrpError::AesGcm)?;
     let kek = derive_kek(password, salt)?;
     let cipher = Aes256Gcm::new_from_slice(&kek).map_err(|_| SrpError::AesGcm)?;
-    let nonce = Nonce::from_slice(nonce_bytes);
-    let plaintext = cipher.decrypt(nonce, ct).map_err(|_| SrpError::AesGcm)?;
+    let plaintext = cipher.decrypt(nonce.into(), ct).map_err(|_| SrpError::AesGcm)?;
     if plaintext.len() != 32 {
         return Err(SrpError::AesGcm);
     }

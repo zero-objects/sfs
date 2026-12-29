@@ -1,0 +1,14 @@
+# Writes tests/fixtures/old_rc2.sfs with sfs 1.0.0-rc.2 (records without MACs,
+# old versions in the eviction tail).
+# Not part of the workspace: run `cargo run --manifest-path tests/fixtures/gen_old/Cargo.toml`
+# from crates/sfs-core.
+[package]
+name = "gen_old"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sfs-core = { package = "zero-sfs-core", version = "=1.0.0-rc.2" }
+
+[workspace]

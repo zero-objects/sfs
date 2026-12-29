@@ -1,4 +1,4 @@
-//! Phase 6 Stage 2 — open-crypto HARDENING: randomized state-machine model test.
+//! Open-crypto HARDENING: randomized state-machine model test.
 //!
 //! This is the invariant-driven exploration harness for the recipher × multi-peer
 //! sync × cipher-suite interaction — the area that produced several subtle,

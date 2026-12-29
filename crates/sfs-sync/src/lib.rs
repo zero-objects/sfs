@@ -1,15 +1,18 @@
-//! sfs-sync — client sync engine for the client-side-encrypted sfs SaaS (Phase 5).
+//! sfs-sync — client sync engine for the client-side-encrypted sfs SaaS.
 //!
 //! # Architecture
 //!
 //! All sync intelligence (delta computation, merge, crypto, conflict /
-//! strain-split) lives here in the **client**.  The server / transport is a
-//! dumb encrypted-blob store that never sees plaintext or keys.
+//! strain-split) lives here in the **client**.  The server / transport only
+//! moves and stores sealed bytes (the relay's ring, the reading client's
+//! store) and never sees plaintext or keys.
 //!
 //! ## Key types
 //!
-//! - [`Transport`] — the trait abstracting over any blob-store backend
-//!   (in-memory, local filesystem, network opaque-blob service).
+//! - [`Transport`] — the trait abstracting over any backend that holds sealed
+//!   records and blocks (in-memory, an engine peer, the relay's reading client).
+//! - [`RingClient`] — publishes to and pulls from the ring of a container's
+//!   channel at the relay (SaaS peering).
 //! - [`LocalTransport`] — a pure in-memory `HashMap` implementation used for
 //!   unit-testing the sync algorithm without a network.
 //! - [`SyncError`] — the error type for this crate.
@@ -17,7 +20,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 pub use sfs_core::block::BlockVersion;
@@ -30,6 +33,17 @@ pub use sfs_core::UnitSyncState;
 mod peer;
 pub use peer::EngineTransport;
 
+mod round;
+
+pub mod replica;
+pub use replica::{AskReplica, Standing};
+
+pub mod ring;
+pub use ring::{EntryBody, EntryKind, RingEntry, RingRead, RingTransport};
+
+pub mod ring_client;
+pub use ring_client::{EngineAccess, PublishReport, PublishSkipReason, PublishSkipped, PullReport, RingClient};
+
 // ── StoredRecord ──────────────────────────────────────────────────────────────
 
 /// One opaque `RecordProjection` blob stored on the transport, paired with its
@@ -37,7 +51,7 @@ pub use peer::EngineTransport;
 ///
 /// The `blob` is always opaque ciphertext — the transport never decrypts it.
 /// The `vv` is sync metadata that the spec explicitly allows the server to see
-/// ("nur verschlüsselte Blöcke + Version-Vectors"); it carries no plaintext.
+/// (encrypted blocks and version vectors only); it carries no plaintext.
 #[derive(Debug, Clone)]
 pub struct StoredRecord {
     /// Version vector from the record's projection header.
@@ -64,7 +78,106 @@ pub enum SyncError {
     /// mismatch, or the incoming blob is malformed / unverifiable (fail-closed).
     ///
     /// The server maps this error to **409 Conflict**.
+    ///
+    /// Also the pull side (SaaS peering): a pulled Writer-Set with a leading
+    /// key epoch and a matching grant that has another owner than this
+    /// container, or is not a valid successor of the local set
+    /// (`reconcile_writer_set`, before `adopt_rekey`).  The ring client then
+    /// asks for F7.
     WriterSetDowngrade(String),
+    /// A pushed record was refused because its path is bound to another unit
+    /// on the receiving replica.  Since the name binding (Arc
+    /// 23) an [`EngineTransport`] peer imports such a record without
+    /// the name and lists it in its own conflict list; the error stays for
+    /// transports that refuse.
+    PathConflict(String),
+    /// A pushed record or block was refused because the receiving replica (an
+    /// [`EngineTransport`] peer) holds no key for its key epoch: the peer has
+    /// not applied the re-key yet.  The sync skips the unit and
+    /// reports it in [`SyncReport::skipped`].
+    KeyUnavailable {
+        /// The epoch the item is sealed under.
+        key_epoch: u64,
+        /// The peer's key epoch.
+        current: u64,
+    },
+    /// A pushed record was refused by the receiving side as the sender's
+    /// fault: an [`EngineTransport`] peer (SaaS peering),
+    /// also over HTTP (`403` whose body names the cause).
+    /// The causes: no writer it accepts signed the record, or
+    /// the record does not open (decrypt or decode), carries a signature
+    /// against the sign mode (or none where it needs one), names another
+    /// uuid in its signed part, or its metadata disagree with the signed
+    /// stream or MAC.  The sync skips the unit and reports it in
+    /// [`SyncReport::skipped`].
+    RecordRejected(Uuid),
+    /// A pushed block was refused because its plaintext does not match the
+    /// MAC in the record the receiving replica (an [`EngineTransport`] peer)
+    /// holds for it (format consolidation v14): sealed by a key
+    /// holder without an accepted signature, or damaged.  The sync reports
+    /// it in [`SyncReport::skipped`] and pushes the unit's other blocks.
+    BlockRejected {
+        /// The unit.
+        uuid: Uuid,
+        /// The fragment.
+        frag: u32,
+        /// The fragment version the block was offered for.
+        version: u64,
+    },
+    /// A pushed block was refused because it does not open on the receiving
+    /// replica (an [`EngineTransport`] peer): its suite, tag or length
+    /// (SaaS peering; `sfs_core::Error::BlockUnreadable`).  The sync reports
+    /// it in [`SyncReport::skipped`] and pushes the unit's other blocks.
+    BlockUnreadable {
+        /// The unit.
+        uuid: Uuid,
+        /// The fragment.
+        frag: u32,
+        /// The fragment version the block was offered for.
+        version: u64,
+    },
+    /// The store holds a grant v1 (written before v14) for this replica for
+    /// exactly the key epoch of the pulled Writer-Set: it would take over the
+    /// re-key, but carries no integrity key and is not accepted (format
+    /// consolidation v14).  The replica stays at its key epoch; the message
+    /// names the remedy (the owner issues a grant v3).  A grant v1 for an
+    /// earlier epoch is stale and gives [`SyncOutcome::RekeyPending`].
+    GrantV1 {
+        /// The key epoch of the grant and of the pulled Writer-Set.
+        key_epoch: u64,
+    },
+    /// The store holds a key grant for this replica that does not open: its
+    /// bytes are damaged or tampered, it was not sealed for this identity
+    /// (format consolidation v14), or it is not signed by the owner of the
+    /// local Writer-Set (grant v3).  Before, the round
+    /// reported [`SyncOutcome::RekeyPending`] as if there were no grant.  The
+    /// replica stays at its key epoch; the text names the cause.
+    GrantUnreadable(String),
+    /// A store refused a key grant ([`check_grant`]): it holds no Writer-Set to
+    /// check the grant against, or the grant is no grant v3, is not signed by
+    /// that set's owner, is for another container, or is of an earlier key
+    /// epoch than the set or the stored grant.  Nothing is stored.  The relay's
+    /// reading client and its store routes answer **409 Conflict**.
+    GrantRefused(String),
+    /// A ring entry was refused because it exceeds the relay's limit for its
+    /// kind (SaaS peering, F-A4): a kind-1 entry over the direct limit, or
+    /// any entry over the ring size.  The relay answers **413** with the
+    /// limit as `u64` LE in the body.
+    EntryTooLarge {
+        /// The limit in bytes the entry exceeded.
+        limit: u64,
+    },
+    /// A ring entry was refused by the relay's reading client (SaaS
+    /// peering): **400** (the entry does not decode), **409**
+    /// (its store refused the Writer-Set: downgrade, other owner, no valid
+    /// signature; or the key grant: no Writer-Set stored, not signed by its
+    /// owner) or **500** (the ingest failed).  The entry is not in the
+    /// ring.  [`RingClient::publish`] reports it in
+    /// [`PublishReport::skipped`] and goes on.
+    EntryRefused {
+        /// The HTTP status of the refusal.
+        status: u16,
+    },
 }
 
 impl fmt::Display for SyncError {
@@ -74,6 +187,42 @@ impl fmt::Display for SyncError {
             SyncError::Io(msg) => write!(f, "I/O error: {msg}"),
             SyncError::WriterSetDowngrade(msg) => {
                 write!(f, "writer-set downgrade rejected: {msg}")
+            }
+            SyncError::PathConflict(path) => {
+                write!(f, "path {path:?} is bound to another unit on the peer")
+            }
+            SyncError::RecordRejected(uuid) => {
+                write!(
+                    f,
+                    "the peer refused the record of unit {uuid:02x?}: no writer it accepts signed it, or it does not \
+                     open (decrypt or decode), or its signature, uuid or metadata disagree with its signed part"
+                )
+            }
+            SyncError::BlockRejected { uuid, frag, version } => write!(
+                f,
+                "block {frag} of unit {uuid:02x?} at version {version} does not match the MAC in the peer's record"
+            ),
+            SyncError::BlockUnreadable { uuid, frag, version } => write!(
+                f,
+                "block {frag} of unit {uuid:02x?} at version {version} does not open on the peer (suite, tag or length)"
+            ),
+            SyncError::KeyUnavailable { key_epoch, current } => {
+                write!(f, "the peer holds no key for key epoch {key_epoch} (it is at key epoch {current})")
+            }
+            SyncError::GrantV1 { key_epoch } => write!(
+                f,
+                "the key grant for key epoch {key_epoch} is a grant v1 and carries no integrity key: {}",
+                sfs_core::crypto::key_grant::NEED_GRANT_V3
+            ),
+            SyncError::GrantUnreadable(msg) => {
+                write!(f, "the key grant for this replica does not open: {msg}")
+            }
+            SyncError::GrantRefused(msg) => write!(f, "key grant refused: {msg}"),
+            SyncError::EntryTooLarge { limit } => {
+                write!(f, "the ring entry exceeds the relay's limit of {limit} bytes")
+            }
+            SyncError::EntryRefused { status } => {
+                write!(f, "the relay's reading client refused the ring entry (HTTP {status})")
             }
         }
     }
@@ -90,6 +239,18 @@ pub type Result<T> = std::result::Result<T, SyncError>;
 /// cannot advance past a leading remote `key_epoch` is NOT an error and is NEVER
 /// bricked; it simply reports back that it is awaiting a grant (or has been
 /// revoked) so the caller can react (retry later, re-bootstrap, surface a UX).
+/// Exceptions, where waiting does not help and the round ends with an error;
+/// the peer stays at its epoch as with `RekeyPending`:
+/// - the grant for this peer is a grant v1 (written before v14) for exactly
+///   the pulled Writer-Set's key epoch.  It carries no integrity key and is
+///   not accepted: [`SyncError::GrantV1`], which names the remedy (the owner
+///   issues a grant v3);
+/// - the grant for this peer does not open, or is not signed by the owner of
+///   the local Writer-Set: [`SyncError::GrantUnreadable`];
+/// - the grant (v3) carries an integrity key that differs from the peer's:
+///   [`SyncError::Io`] with the engine's `Error::Integrity`;
+/// - the pulled Writer-Set has another owner, or does not follow the local
+///   one: [`SyncError::WriterSetDowngrade`] (before, [`SyncError::Io`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncOutcome {
     /// No re-key was pending (remote `key_epoch <= local`): a normal same-epoch
@@ -116,9 +277,220 @@ pub enum SyncOutcome {
     Revoked,
 }
 
+/// An item a sync round left out.
+///
+/// One entry per unit, record or block the round did not transfer; the round
+/// goes on with the others.  See [`SkipReason`] for the causes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// The unit.
+    pub uuid: Uuid,
+    /// The fragment for a block, `None` for the unit's record.
+    pub frag: Option<u32>,
+    /// The version the block was offered for; `None` where the cause does
+    /// not name one.
+    pub version: Option<u64>,
+    /// Why the item was left out.
+    pub reason: SkipReason,
+    /// `false`: this replica left the item out (the pull, or the store
+    /// refresh).  `true`: the receiving side refused this replica's item
+    /// (the push to an [`EngineTransport`], or a record a store that checks
+    /// signatures refused).
+    pub refused_by_peer: bool,
+}
+
+impl Skipped {
+    /// The item and the cause in one line.  `own` and `peer` name the two
+    /// sides, for example "this replica" and "the mirror".
+    pub fn describe(&self, own: &str, peer: &str) -> String {
+        let side = if self.refused_by_peer { peer } else { own };
+        let unit = || format!("unit {}", self.uuid.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        match &self.reason {
+            SkipReason::PathBound { path } => format!("{path} (path bound to another unit in {side})"),
+            SkipReason::KeyUnavailable { key_epoch } => {
+                format!("{} (no key for key epoch {key_epoch} in {side})", unit())
+            }
+            SkipReason::BlockRejected => format!("{} (block does not match its signed MAC, in {side})", unit()),
+            SkipReason::RecordRejected => format!(
+                "{} (record refused: no accepted signer, or it does not open or agree with its signed part; in {side})",
+                unit()
+            ),
+            SkipReason::BlockUnavailable { frag, version } => {
+                format!("{} (block {frag} at version {version} is not in {peer})", unit())
+            }
+            SkipReason::BlockUnreadable => format!("{} (block does not open, in {side})", unit()),
+            SkipReason::WriterSetRejected if self.refused_by_peer => format!(
+                "the Writer-Set of {own}, refused by {peer} (a lower epoch than its own, another owner, or a signature it does not verify)"
+            ),
+            SkipReason::WriterSetRejected => {
+                "a Writer-Set that does not open, has another owner or is for another container".into()
+            }
+            SkipReason::GrantRejected => "a key grant that is not signed by this container's owner, does not open for this replica or carries another container's integrity key".into(),
+            SkipReason::BlocksDirectUnavailable => match (self.frag, self.version) {
+                (Some(frag), Some(version)) => format!(
+                    "{} (block {frag} at version {version} of a change sent direct is not at the relay's reading client; F7 is needed)",
+                    unit()
+                ),
+                _ => format!(
+                    "{} (a change sent direct, and the relay's reading client, which has its blocks, is off; F7 is needed)",
+                    unit()
+                ),
+            },
+            SkipReason::EntryUndecodable => "a ring entry that does not decode; F7 is needed".into(),
+        }
+    }
+}
+
+/// Why a sync round left an item out, see [`Skipped`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The unit's name is held by another unit on the replica that received
+    /// it.  Since the name binding rename and remove are
+    /// replicated; a name two different units ask for is a conflict for the
+    /// app: the receiving replica keeps its own unit under the
+    /// name, imports the other one without it and lists it in
+    /// `Engine::name_conflicts`.  Before, the record import failed
+    /// and ended every later round.
+    PathBound {
+        /// The path of the unit that was not transferred.
+        path: String,
+    },
+    /// The item is sealed under a key epoch the receiving replica holds no
+    /// key for.  After a re-key a store or a peer can still
+    /// hold records and blocks sealed under an earlier key.  A replica opens
+    /// them with its key ring (the keys it held itself); one that joined
+    /// later, or one that has not applied the re-key yet, cannot.  The
+    /// replica that re-keyed re-seals the store's items in its next round,
+    /// so the item usually arrives in a later round.
+    KeyUnavailable {
+        /// The epoch the item is sealed under.
+        key_epoch: u64,
+    },
+    /// The block's plaintext does not match the MAC in its signed record:
+    /// a key holder without an accepted signature
+    /// sealed it, or it is damaged.  The fragment stays a hole; a later round
+    /// fetches it again.  The writer's block is not on the transport any
+    /// more when the block there was replaced.  A pushed block an engine
+    /// peer refused (`refused_by_peer`) leaves the peer's fragment a hole;
+    /// the unit's other blocks are pushed.  A block that does not open is
+    /// [`SkipReason::BlockUnreadable`].
+    BlockRejected,
+    /// The record's signer is not a writer the importing replica accepts:
+    /// not a current member of the Writer-Set, and not a
+    /// removed one that signed under a Writer-Set key epoch before its
+    /// removal.  Also a record whose projection does not open or decode,
+    /// carries a signature against the sign mode (or none where it needs
+    /// one), or disagrees with its signed part (another uuid, other
+    /// metadata): sfs-core refuses those as the sender's (SaaS peering, rule
+    /// 5; before, the round ended there).
+    RecordRejected,
+    /// The block is available nowhere the pull looked: the
+    /// transport's `get_blocks` answered `None` for a block a record names,
+    /// or, for a ring entry ([`RingClient::pull`]), neither the entry, this
+    /// replica nor the store holds it.  The fragment stays a hole; a later
+    /// round (for the ring client: F7) fetches it again.  Before, a missing
+    /// block of the primary strain ended the round, one of a concurrent
+    /// strain was passed over without a word.
+    BlockUnavailable {
+        /// The fragment.
+        frag: u32,
+        /// The fragment version the record names.
+        version: u64,
+    },
+    /// A kind-3 ring entry whose Writer-Set blob does not open (malformed,
+    /// or its owner signature does not verify), or whose owner is not this
+    /// container's owner ([`RingClient::pull`]).  The entry names no unit:
+    /// `uuid` is the nil UUID (`[0; 16]`).  The pull goes on with the next
+    /// entry; F7 does not help with it.
+    ///
+    /// With `refused_by_peer` (a sync round): the partner refused
+    /// this replica's Writer-Set ([`SyncError::WriterSetDowngrade`]; over
+    /// HTTP 409): a lower `(key_epoch, epoch)` than the one it holds, another
+    /// owner, or a blob whose owner signature does not verify.  The round
+    /// goes on; the partner keeps its own set.
+    WriterSetRejected,
+    /// A kind-4 ring entry for this replica's identity whose grant does not
+    /// belong to this replica ([`RingClient::pull`]): it is not signed by
+    /// the owner of the local Writer-Set (grant v3; a
+    /// removed member's own root key, a grant of another owner), or it does
+    /// not open for it (damaged, tampered, a grant v1, not sealed for this
+    /// identity), or it opens but carries another container's integrity key
+    /// (a grant of the same owner for another container; or this
+    /// replica knows none to compare with), or the container is in mode
+    /// Unsigned (no owner key).  It is not kept; a valid grant kept
+    /// before stays.  `uuid` is the nil UUID (`[0; 16]`).
+    GrantRejected,
+    /// A block that does not open (SaaS peering,
+    /// `sfs_core::Error::BlockUnreadable`): its ciphertext fails its suite
+    /// (the GCM tag, a wrong length), its suite is unknown, it is shorter
+    /// than its tag, or its frame is too short.  Distinct from
+    /// [`SkipReason::BlockRejected`] (a block that opens but whose MAC
+    /// differs).  Reported for a block from the transport, a ring entry or
+    /// the store, and for a pushed block an engine peer refused
+    /// (`refused_by_peer`); a block of this replica that does not open ends
+    /// the round.  The fragment stays a hole.
+    BlockUnreadable,
+    /// A kind-2 ring entry (the change went without its blocks; they went to
+    /// the relay's reading client) this replica could not complete
+    /// ([`RingClient::pull`]):
+    /// - without a store (the reading client is off): the record is not
+    ///   imported; `frag` and `version` are `None`;
+    /// - the store lacks one of the change's blocks: the record is imported,
+    ///   the fragment stays a hole; `frag` and `version` name the block.
+    ///
+    /// The pull asks for F7 ([`PullReport::needs_f7`]) and goes on.
+    BlocksDirectUnavailable,
+    /// A ring entry that does not decode ([`RingClient::pull`]): its body
+    /// does not follow the `SFr1` layout of its kind.  The entry names no
+    /// unit: `uuid` is the nil UUID (`[0; 16]`).  The pull passes it over,
+    /// asks for F7 ([`PullReport::needs_f7`]), which brings what the entry
+    /// may have carried, and goes on.
+    EntryUndecodable,
+}
+
+impl Skipped {
+    /// Whether the entry is a path conflict (`SkipReason::PathBound`).
+    fn is_path_bound(&self) -> bool {
+        matches!(self.reason, SkipReason::PathBound { .. })
+    }
+
+    /// Block `frag` of `uuid` at `version` the pull found nowhere
+    /// (`SkipReason::BlockUnavailable`).
+    pub(crate) fn block_unavailable(uuid: Uuid, frag: u32, version: u64) -> Self {
+        Skipped {
+            uuid,
+            frag: Some(frag),
+            version: Some(version),
+            reason: SkipReason::BlockUnavailable { frag, version },
+            refused_by_peer: false,
+        }
+    }
+}
+
+/// The result of a sync round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReport {
+    /// The re-key reconciliation result.
+    pub outcome: SyncOutcome,
+    /// Everything the round left out, see [`Skipped`].  Empty when every
+    /// record and block was transferred.
+    pub skipped: Vec<Skipped>,
+    /// What the round's imports did with names: diverging
+    /// names, revived and removed units, new entries of the local conflict
+    /// list (`Engine::name_conflicts`).
+    pub name_events: Vec<sfs_core::version::store::BindingEvent>,
+}
+
+impl SyncReport {
+    fn early(outcome: SyncOutcome) -> Self {
+        SyncReport { outcome, skipped: Vec::new(), name_events: Vec::new() }
+    }
+}
+
 // ── Transport ─────────────────────────────────────────────────────────────────
 
-/// Abstracts over a backend blob store used to synchronise sfs containers.
+/// Abstracts over a backend that holds sealed records and blocks and is used
+/// to synchronise sfs containers.
 ///
 /// The server-side store **only ever holds opaque ciphertext** — it never
 /// decrypts a block and never possesses a key.  All crypto lives in the engine.
@@ -139,7 +511,8 @@ pub trait Transport {
     fn have(&self, account: &str, uuid: Uuid) -> Result<VersionVector>;
 
     /// Returns all `(uuid, VersionVector)` pairs the transport holds for
-    /// `account`.
+    /// `account`.  A sync round sends a unit that is not among them; an
+    /// answer for some of the units only makes it send the others again.
     fn list_units(&self, account: &str) -> Result<Vec<(Uuid, VersionVector)>>;
 
     /// Retrieves the raw ciphertext for block `(account, uuid, frag, version)`.
@@ -209,6 +582,10 @@ pub trait Transport {
     /// Batch variant of [`put_block`](Self::put_block): store many blocks in one
     /// round-trip.  Insert-if-absent (write-once), same as `put_block`.
     ///
+    /// When the receiving side refuses one block, the call returns that
+    /// refusal; which of the other blocks it stored is not specified.  The
+    /// sync then sends the unit's blocks one by one.
+    ///
     /// The default implementation loops over [`put_block`](Self::put_block); a
     /// network transport SHOULD override it with a single batched request.
     fn put_blocks(
@@ -222,7 +599,7 @@ pub trait Transport {
         Ok(())
     }
 
-    // ── Phase 5 Task 4c: Concurrent-frontier record storage ──────────────────
+    // ── Concurrent-frontier record storage ───────────────────────────────────
 
     /// Store an opaque encrypted `RecordProjection` blob for `(account, uuid)`,
     /// pairing it with the `vv` from the projection so the transport can maintain
@@ -277,7 +654,29 @@ pub trait Transport {
     /// List all unit UUIDs for which a record projection exists under `account`.
     fn list_records(&self, account: &str) -> Result<Vec<Uuid>>;
 
-    // ── P6S2T5: capability exchange (open-crypto negotiation) ─────────────────
+    /// `true` when the transport keeps the sealed records and blocks as they
+    /// were pushed (a store).  After a re-key the sync re-seals the store's
+    /// items of earlier key epochs.  An engine peer
+    /// ([`EngineTransport`]) re-seals every item under its own key on import
+    /// and returns `false`: there is nothing to re-seal.
+    fn keeps_sealed_items(&self) -> bool {
+        true
+    }
+
+    /// The key epoch up to which a replica has re-sealed every item of
+    /// `account` ([`Self::set_sealed_epoch`]): `Some(0)` when none has, `None`
+    /// when the transport does not keep it.
+    fn sealed_epoch(&self, _account: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Record that no item of `account` is sealed under a key epoch below
+    /// `key_epoch`.  A lower value than the recorded one changes nothing.
+    fn set_sealed_epoch(&mut self, _account: &str, _key_epoch: u64) -> Result<()> {
+        Ok(())
+    }
+
+    // ── capability exchange (open-crypto negotiation) ─────────────────────────
 
     /// Publish this peer's ranked capability set under `(account, peer_id)`.
     ///
@@ -315,7 +714,7 @@ pub trait Transport {
         Ok(None)
     }
 
-    // ── P7S3T4: key-grant blob sync (opaque, per-grantee) ────────────────────
+    // ── key-grant blob sync (opaque, per-grantee) ────────────────────────────
 
     /// Store an opaque sealed key-grant blob addressed to `grantee_x25519_pub`
     /// under `account`.
@@ -350,7 +749,7 @@ pub trait Transport {
 
 // ── LocalTransport ────────────────────────────────────────────────────────────
 
-/// In-memory blob store implementing [`Transport`].
+/// In-memory store of sealed records and blocks implementing [`Transport`].
 ///
 /// Used by tests to run the full sync algorithm without any I/O.  Two
 /// `Engine`s sharing one `LocalTransport` instance simulate a pair of replicas
@@ -385,6 +784,8 @@ pub struct LocalTransport {
     writer_sets: HashMap<String, Vec<u8>>,
     /// Sealed key-grant blobs keyed by `(account, grantee_x25519_pub)`.
     key_grants: HashMap<(String, [u8; 32]), Vec<u8>>,
+    /// [`Transport::sealed_epoch`] keyed by `account`.
+    sealed_epochs: HashMap<String, u64>,
 }
 
 impl LocalTransport {
@@ -395,6 +796,16 @@ impl LocalTransport {
 }
 
 impl Transport for LocalTransport {
+    fn sealed_epoch(&self, account: &str) -> Result<Option<u64>> {
+        Ok(Some(self.sealed_epochs.get(account).copied().unwrap_or(0)))
+    }
+
+    fn set_sealed_epoch(&mut self, account: &str, key_epoch: u64) -> Result<()> {
+        let e = self.sealed_epochs.entry(account.to_string()).or_default();
+        *e = key_epoch.max(*e);
+        Ok(())
+    }
+
     fn have(&self, account: &str, uuid: Uuid) -> Result<VersionVector> {
         self.vvs
             .get(&(account.to_owned(), uuid))
@@ -557,15 +968,14 @@ impl Transport for LocalTransport {
     }
 }
 
-// ── Task-2 diff types ─────────────────────────────────────────────────────────
+// ── Diff types ────────────────────────────────────────────────────────────────
 
 /// Per-unit sync state: the version vector + the per-fragment version map (`B`).
 ///
 /// `frag_versions[i]` is the current version counter of fragment `i`
-/// (mirrors the engine's `StreamMeta.unit_map`). An empty vec = no fragments.
+/// (mirrors the engine's `StreamMeta::versions()`). An empty vec = no fragments.
 ///
-/// The `vv` field is carried here for Task 4 (concurrency-based conflict
-/// detection). [`SyncEngine::diff`] does **not** read `vv`.
+/// The `vv` field is carried here to detect concurrent versions. [`SyncEngine::diff`] does **not** read `vv`.
 #[derive(Debug, Clone)]
 pub struct UnitState {
     pub uuid: Uuid,
@@ -590,38 +1000,648 @@ pub struct Diff {
     pub to_pull: Vec<BlockRef>,
 }
 
-// ── P6S2T5: `[suite:u16 LE | ciphertext]` block framing ─────────────────────
+// ── `[suite:u16 LE | ciphertext]` block framing ─────────────────────────────
 //
 // The cipher-suite id is non-secret (already exposed via caps), so it may ride
 // inside the opaque block payload the server stores.  Framing it HERE — at the
 // sfs-sync push/pull boundary — keeps the `Transport` trait, `LocalTransport`,
 // `NetTransport`, the SaaS server, and `EngineStore` byte-opaque and UNCHANGED:
 // they still see an opaque `Vec<u8>`.
+//
+// The frame also names the key epoch the block is sealed
+// under, `[(suite | 0x8000):u16 LE | key_epoch:u64 LE | ciphertext]`.  A
+// replica opens a block of an earlier epoch with its key ring and re-seals it
+// under its current key.  A frame without the flag (written before) carries
+// no epoch and is read as the reader's current epoch.
 
-/// Prepend the 2-byte (LE) source suite id to `ciphertext`.
-fn frame_block(suite: CipherSuiteId, ciphertext: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + ciphertext.len());
-    out.extend_from_slice(&suite.to_le_bytes());
+/// Bit 15 of the suite field: the key epoch follows.
+const FRAME_EPOCH_FLAG: u16 = 0x8000;
+
+/// Frame `ciphertext` with its source suite and key epoch.
+fn frame_block(suite: CipherSuiteId, key_epoch: u64, ciphertext: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + 8 + ciphertext.len());
+    out.extend_from_slice(&(suite | FRAME_EPOCH_FLAG).to_le_bytes());
+    out.extend_from_slice(&key_epoch.to_le_bytes());
     out.extend_from_slice(ciphertext);
     out
 }
 
-/// Split a framed block into `(suite, ciphertext_body)`.
+/// Split a framed block into `(suite, key_epoch, ciphertext_body)`; the key
+/// epoch is `None` for a frame written before rc.3.
 ///
-/// Returns [`SyncError::Io`] for a short blob (< 2 bytes), which would indicate a
-/// corrupt or pre-T5-unframed payload.
-fn unframe_block(framed: &[u8]) -> Result<(CipherSuiteId, &[u8])> {
+/// Returns [`SyncError::Io`] for a short blob, which would indicate a corrupt
+/// or unframed payload.
+fn unframe_block(framed: &[u8]) -> Result<(CipherSuiteId, Option<u64>, &[u8])> {
     if framed.len() < 2 {
         return Err(SyncError::Io(format!(
             "framed block too short: {} bytes (need ≥2 for the suite prefix)",
             framed.len()
         )));
     }
-    let suite = u16::from_le_bytes([framed[0], framed[1]]);
-    Ok((suite, &framed[2..]))
+    let field = u16::from_le_bytes([framed[0], framed[1]]);
+    if field & FRAME_EPOCH_FLAG == 0 {
+        return Ok((field, None, &framed[2..]));
+    }
+    if framed.len() < 10 {
+        return Err(SyncError::Io(format!(
+            "framed block too short: {} bytes (need ≥10 for suite and key epoch)",
+            framed.len()
+        )));
+    }
+    let key_epoch = u64::from_le_bytes(framed[2..10].try_into().expect("slice is 8 bytes"));
+    Ok((field & !FRAME_EPOCH_FLAG, Some(key_epoch), &framed[10..]))
 }
 
-/// The client sync orchestrator (stateless for now; Task 3 adds `sync`).
+// ── Steps shared by the sync round and the ring client ──────────────────────
+//
+// A round (`round::run`) and `RingClient` (SaaS peering) reconcile the
+// Writer-Set and import records and blocks the same way.  These helpers hold
+// the one copy of that logic; the round keeps its batching (all records,
+// then all blocks in one request), the ring client calls them per entry or
+// per read.
+
+/// The content a round holds in memory at once, and stages in one header
+/// commit: blocks are fetched, sent and imported in parts of about this size.
+/// Before, one request answered with every missing block, so the first sync of
+/// a container needed memory for all of its content.
+const PART_BYTES: u64 = 64 << 20;
+
+/// Record projections imported in one header commit.
+const PART_RECORDS: usize = 256;
+
+/// The end of the part of `n` items that starts at `from`: at least one item,
+/// then as many as fit `most` bytes.
+fn part_end(from: usize, n: usize, most: u64, len: impl Fn(usize) -> u64) -> usize {
+    let mut end = from;
+    let mut bytes = 0u64;
+    while end < n {
+        bytes += len(end);
+        if end > from && bytes > most {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+/// Run `f` as one write batch of `engine`: one header commit for all its
+/// imports.  Before, every record and every block was a header commit with its
+/// own flushes.  Each import is complete or undone on its own, so an error of
+/// `f` keeps those before it, as without the batch.  In a batch or transaction
+/// of the caller, `f` is part of it.
+pub(crate) fn batched<R>(
+    engine: &mut sfs_core::Engine,
+    f: impl FnOnce(&mut sfs_core::Engine) -> Result<R>,
+) -> Result<R> {
+    if engine.batch_active() {
+        return f(engine);
+    }
+    engine.begin_batch();
+    let done = f(engine);
+    let committed = engine.commit_batch().map_err(|e| SyncError::Io(e.to_string()));
+    let done = done?;
+    committed?;
+    Ok(done)
+}
+
+/// A block for a push: `(uuid, frag, version, framed block)`.
+pub(crate) type FramedBlock = (Uuid, u32, u64, Vec<u8>);
+
+/// The framed blocks (`[suite | key epoch | ct]`, framed with `key_epoch`)
+/// of `unit` for every fragment `f` in `frags` with version `v` where
+/// `keep(f, v)`: every such fragment with a version and a block here, in
+/// fragment order.
+pub(crate) fn unit_blocks_where(
+    engine: &sfs_core::Engine,
+    unit: &UnitSyncState,
+    key_epoch: u64,
+    frags: std::ops::Range<usize>,
+    keep: impl Fn(u32, u64) -> bool,
+) -> Result<Vec<FramedBlock>> {
+    let mut blocks: Vec<FramedBlock> = Vec::new();
+    for (f, &ver) in unit.frag_versions.iter().enumerate().take(frags.end).skip(frags.start) {
+        if ver == 0 || !keep(f as u32, ver) {
+            // Version 0 is the hole sentinel — no block to push.
+            continue;
+        }
+        let (ct, suite) = match engine.export_block(unit.uuid, f as u32, ver) {
+            Ok(pair) => pair,
+            // No block of this version here (a hole, or not yet synced).
+            Err(sfs_core::Error::NotFound(_)) => continue,
+            Err(e) => return Err(SyncError::Io(e.to_string())),
+        };
+        // Frame the block as `[suite:u16 LE | ciphertext]` so the
+        // source suite travels with the opaque blob.  The Transport trait /
+        // wire / EngineStore stay byte-opaque and UNCHANGED — the sync
+        // layer owns this additive framing.
+        blocks.push((unit.uuid, f as u32, ver, frame_block(suite, key_epoch, &ct)));
+    }
+    Ok(blocks)
+}
+
+/// Open a Writer-Set blob a peer sent (fail-closed on a malformed blob).
+fn open_remote_writer_set(blob: &[u8]) -> Result<sfs_core::version::writerset::WriterSet> {
+    sfs_core::version::writerset::WriterSet::open(blob)
+        .map_err(|e| SyncError::Io(format!("malformed remote writer-set: {e}")))
+}
+
+/// The key epoch the Writer-Set blob `blob` is bound to; fails for a blob
+/// that does not open.
+pub(crate) fn writer_set_key_epoch(blob: &[u8]) -> Result<u64> {
+    open_remote_writer_set(blob).map(|ws| ws.key_epoch)
+}
+
+/// Whether a store takes the key grant `blob` for `grantee`; it needs no key.
+/// The signature is `owner`'s, the grant is for `container` (`None`: the store
+/// does not know which one it holds), and its key epoch is neither below
+/// `key_epoch`, the one the store is at, nor below that of `stored`, the grant
+/// it has for `grantee`.  Without the last two an operator or a client could
+/// play back an older grant, or one of another container of the owner, and the
+/// grantee stayed at its key epoch.
+///
+/// # Errors
+///
+/// [`SyncError::GrantRefused`] names what does not hold.
+pub fn check_grant(
+    blob: &[u8],
+    grantee: &[u8; 32],
+    owner: &[u8; 32],
+    container: Option<&sfs_core::crypto::integrity::ContainerId>,
+    key_epoch: u64,
+    stored: Option<&[u8]>,
+) -> Result<()> {
+    use sfs_core::crypto::key_grant::verify_key_grant;
+    let head = verify_key_grant(blob, grantee, owner).map_err(|e| SyncError::GrantRefused(e.to_string()))?;
+    if container.is_some_and(|c| *c != head.container) {
+        return Err(SyncError::GrantRefused("the grant is for another container".into()));
+    }
+    // A stored grant that does not verify is replaced.
+    let stored = stored.and_then(|s| verify_key_grant(s, grantee, owner).ok()).map_or(0, |h| h.key_epoch);
+    let least = key_epoch.max(stored);
+    if head.key_epoch < least {
+        return Err(SyncError::GrantRefused(format!(
+            "the grant is of key epoch {}, this side is at {least}",
+            head.key_epoch
+        )));
+    }
+    Ok(())
+}
+
+/// Reconcile the local Writer-Set with a remote one (a round; a
+/// kind-3 ring entry).  A WriterSet container opened without its set loads
+/// it first (`Engine::ensure_writer_set_loaded`): the checks compare with it.
+///
+/// - Remote `key_epoch` not ahead of ours: same-epoch add-only membership
+///   change, or this peer is ahead.  `adopt_writer_set` enforces
+///   valid-successor + monotonicity fail-closed.  [`SyncOutcome::Converged`].
+/// - Remote `key_epoch` ahead (a post-revoke re-key this peer has not
+///   applied), without `identity`: this peer CANNOT apply a re-key.  The
+///   raw `adopt_writer_set` would advance `writer_set_epoch` without
+///   `key_epoch` and BRICK the container on reopen, so nothing is adopted:
+///   [`SyncOutcome::RekeyPending`].  A WriterSet reader must pass its
+///   identity to converge a re-key.
+/// - Ahead, with `identity` and `grant` (this peer's key grant): the grant
+///   counts only when it is signed by the owner of the local Writer-Set
+///   (grant v3; the local set, since `is_successor` admits
+///   no change of owner).  A grant for EXACTLY the remote set's epoch brings
+///   the new root key (and the integrity key, to a replica that
+///   lacks it; one that has it compares the two and does not adopt when they
+///   differ); the
+///   peer performs a crash-safe local `adopt_rekey` that re-keys its own
+///   content AND adopts the new Writer-Set atomically:
+///   [`SyncOutcome::RekeyApplied`].  No grant, or one for another epoch
+///   (stale, or momentarily leading the remote set): no adopt, the old
+///   epoch stays (no brick): [`SyncOutcome::RekeyPending`].
+/// - A grant v1 (before v14) carries no integrity key and is refused.  It is
+///   opened (alt path) only to read its key epoch, in every format:
+///   one for exactly this re-key is [`SyncError::GrantV1`], which names the
+///   remedy (the owner issues a grant v3), a stale one is
+///   [`SyncOutcome::RekeyPending`].
+/// - A grant that does not open (damaged, tampered, not sealed for this
+///   identity, or not signed by the owner) is [`SyncError::GrantUnreadable`];
+///   waiting does not help.
+/// - A Writer-Set with a leading key epoch and a matching grant, but of
+///   another owner or container or not a valid successor of the local set, is
+///   [`SyncError::WriterSetDowngrade`] (before, `adopt_rekey` refused it as
+///   [`SyncError::Io`]).
+///
+/// The caller fetches `grant` only for a leading key epoch
+/// ([`writer_set_key_epoch`]); with `RekeyPending` it does not go on with
+/// items of the leading epoch.
+pub(crate) fn reconcile_writer_set(
+    engine: &mut sfs_core::Engine,
+    remote_blob: Vec<u8>,
+    grant: Option<Vec<u8>>,
+    identity: Option<&sfs_core::crypto::Identity>,
+) -> std::result::Result<SyncOutcome, SyncError> {
+    // The local set is the base of every check below; a WriterSet container
+    // opened without it loads it now (a no-op otherwise).
+    engine.ensure_writer_set_loaded().map_err(|e| SyncError::Io(e.to_string()))?;
+    let remote_ws = open_remote_writer_set(&remote_blob)?;
+    if remote_ws.key_epoch <= engine.header().key_epoch {
+        engine
+            .adopt_writer_set(remote_blob)
+            .map_err(|e| SyncError::Io(e.to_string()))?;
+        return Ok(SyncOutcome::Converged);
+    }
+    let (Some(id), Some(grant)) = (identity, grant) else {
+        return Ok(SyncOutcome::RekeyPending);
+    };
+    // The owner key of the local Writer-Set (loaded above): only a grant it
+    // signed brings a root key.
+    let owner = engine.grant_signer_pubkey().map_err(|e| SyncError::Io(e.to_string()))?;
+    match sfs_core::crypto::key_grant::open_key_grant_full(&grant, id, &owner) {
+        Ok(g) if g.key_epoch == remote_ws.key_epoch => {
+            // `adopt_rekey` refuses a Writer-Set of another owner, or one
+            // that does not follow the local set, as `Integrity`.  Checked
+            // here first, so the refusal names the remote set as the cause
+            // (`WriterSetDowngrade`) and is not mistaken for an error of
+            // this replica.  `adopt_rekey` keeps its own checks.
+            let foreign_owner = remote_ws.owner_pubkey != engine.header().owner_pubkey;
+            // A replica without an integrity key takes the grant's below.
+            let own = engine
+                .container_id()
+                .map_err(|e| SyncError::Io(e.to_string()))?
+                .unwrap_or_else(|| sfs_core::crypto::integrity::container_id(&g.integrity_key));
+            let foreign_container = remote_ws.container != own;
+            // Loaded above (`ensure_writer_set_loaded`).
+            let no_successor =
+                engine.current_writer_set().is_some_and(|local| !remote_ws.is_valid_successor_of(local));
+            if foreign_owner || foreign_container || no_successor {
+                return Err(SyncError::WriterSetDowngrade(format!(
+                    "the remote Writer-Set (key epoch {}) {}",
+                    remote_ws.key_epoch,
+                    if foreign_owner {
+                        "has another owner than this container"
+                    } else if foreign_container {
+                        "is not for this container (one written before v14 names none; its owner's next sync does)"
+                    } else {
+                        "is not a valid successor of the local one"
+                    }
+                )));
+            }
+            engine
+                .provide_integrity_key(g.integrity_key)
+                .map_err(|e| SyncError::Io(e.to_string()))?;
+            engine
+                .adopt_rekey(&g.root_key, g.key_epoch, &remote_blob)
+                .map_err(|e| SyncError::Io(e.to_string()))?;
+            Ok(SyncOutcome::RekeyApplied)
+        }
+        Ok(_) => Ok(SyncOutcome::RekeyPending),
+        Err(_) if sfs_core::alt::key::is_grant_v1(&grant) => {
+            match sfs_core::alt::key::grant_v1_key_epoch(&grant, id) {
+                Ok(e) if e == remote_ws.key_epoch => Err(SyncError::GrantV1 { key_epoch: remote_ws.key_epoch }),
+                Ok(_) => Ok(SyncOutcome::RekeyPending),
+                Err(e) => Err(SyncError::GrantUnreadable(e.to_string())),
+            }
+        }
+        Err(e) => Err(SyncError::GrantUnreadable(e.to_string())),
+    }
+}
+
+/// The state of a unit before the imports, for the block diff (step 4): a
+/// fragment without a block here (a hole) counts as version 0, so the diff
+/// fetches it again even when the recorded version is non-zero (FIX 1,
+/// self-healing pull: recovers from a partial import where `import_record`
+/// succeeded but the `import_block` calls after it were interrupted).  A unit
+/// unknown here (`pre` is `None`) has no fragments.
+///
+/// `removed`: the unit is a tombstone after the imports.  Then a hole is what
+/// `Engine::gc` left, and nothing is fetched again for it.
+pub(crate) fn pre_import_state(uuid: Uuid, pre: Option<&UnitSyncState>, removed: bool) -> UnitState {
+    match pre {
+        Some(u) => UnitState {
+            uuid,
+            vv: u.vv.clone(),
+            frag_versions: u
+                .frag_versions
+                .iter()
+                .enumerate()
+                .map(|(f, &ver)| if removed || u.present.get(f).copied().unwrap_or(false) { ver } else { 0 })
+                .collect(),
+        },
+        None => UnitState { uuid, vv: VersionVector::new(), frag_versions: Vec::new() },
+    }
+}
+
+/// Report the record of `uuid` as left out for want of an accepted signer
+/// (`RecordRejected`), once per unit.
+pub(crate) fn push_record_rejected(skipped: &mut Vec<Skipped>, uuid: Uuid) {
+    if !skipped
+        .iter()
+        .any(|r| r.uuid == uuid && !r.refused_by_peer && r.reason == SkipReason::RecordRejected)
+    {
+        skipped.push(Skipped {
+            uuid,
+            frag: None,
+            version: None,
+            reason: SkipReason::RecordRejected,
+            refused_by_peer: false,
+        });
+    }
+}
+
+/// Import one pulled record projection of unit `uuid` (a round; a
+/// change entry of the ring client).  Returns whether it was imported.
+///
+/// [`import_record_carrying_into`] with the imported uuid and the record's
+/// version vector dropped.
+pub(crate) fn import_record_into(
+    engine: &mut sfs_core::Engine,
+    uuid: Uuid,
+    projection: &[u8],
+    skipped: &mut Vec<Skipped>,
+) -> Result<bool> {
+    import_record_carrying_into(engine, uuid, projection, skipped).map(|r| r.is_some())
+}
+
+/// Import one pulled record projection of unit `uuid`.  `Some((imported,
+/// vv))` when it was imported: the uuid the record names (sfs-core checks it
+/// against its signed part) and the version vector the record carries
+/// (`Engine::import_record_carrying`).  `uuid` names the unit for the
+/// reports; a caller that has it from outside the record (a ring entry)
+/// compares it with `imported`.
+///
+/// Left out and reported in `skipped`, the round goes on:
+/// - sealed under a key epoch this replica holds no key for
+///   (`KeyUnavailable`);
+/// - signed by no accepted writer (`RecordRejected`, once per unit).
+///   Before, the round ended here.  Also a projection that does not open,
+///   does not decode or disagrees with its signed part (sfs-core reports it
+///   as `RecordRejected`, SaaS peering).
+///
+/// A record whose name is held here by another unit is imported without the
+/// name; [`take_name_events`] reports it.
+///
+/// Every other error ends the round.
+pub(crate) fn import_record_carrying_into(
+    engine: &mut sfs_core::Engine,
+    uuid: Uuid,
+    projection: &[u8],
+    skipped: &mut Vec<Skipped>,
+) -> Result<Option<(Uuid, VersionVector)>> {
+    match engine.import_record_carrying(projection) {
+        Ok(imported) => Ok(Some(imported)),
+        Err(sfs_core::Error::KeyUnavailable { key_epoch, .. }) => {
+            skipped.push(Skipped {
+                uuid,
+                frag: None,
+                version: None,
+                reason: SkipReason::KeyUnavailable { key_epoch },
+                refused_by_peer: false,
+            });
+            Ok(None)
+        }
+        Err(sfs_core::Error::RecordRejected { uuid }) => {
+            push_record_rejected(skipped, uuid);
+            Ok(None)
+        }
+        Err(e) => Err(SyncError::Io(e.to_string())),
+    }
+}
+
+/// Geometry of the head or strain that names a pulled block, for the
+/// block's logical length (`frag_len` of `import_block_at_epoch`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FragGeometry {
+    frags: usize,
+    last_frag_length: u32,
+    fragsize_exp: u8,
+}
+
+impl FragGeometry {
+    pub(crate) fn of_state(u: &UnitSyncState) -> Self {
+        Self { frags: u.frag_versions.len(), last_frag_length: u.last_frag_length, fragsize_exp: u.fragsize_exp }
+    }
+
+    fn of_strain(s: &sfs_core::version::store::StrainInfo) -> Self {
+        Self { frags: s.frag_versions.len(), last_frag_length: s.last_frag_length, fragsize_exp: s.fragsize_exp }
+    }
+
+    /// The logical length of fragment `frag`: the last one's recorded
+    /// length, every other one the fragment size.
+    fn frag_len(&self, frag: u32) -> u32 {
+        if self.frags > 0 && frag as usize == self.frags - 1 {
+            self.last_frag_length
+        } else {
+            1u32 << self.fragsize_exp
+        }
+    }
+}
+
+/// Import one pulled framed block (step 5 of a round; the ring client).
+/// `geometry` is that of the head or strain that names the block; without
+/// it the logical length is the ciphertext length.  Returns the block's key
+/// epoch when it was imported, `None` when it was left out.
+///
+/// Left out and reported in `skipped`, the fragment stays a hole and the
+/// round goes on:
+/// - no key for the block's epoch (`KeyUnavailable`); a later round
+///   fetches it again;
+/// - not the block the record's author signed (`BlockRejected`);
+/// - a block that does not open (`BlockUnreadable`: its suite, tag or
+///   length, or a frame too short), when it comes from another replica (the
+///   transport, a ring entry, the store).  A block of this replica
+///   (`own`: exported from its own container by the ring client) that does
+///   not open is damage here and ends the round.
+///
+/// Every other error ends the round.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_block_into(
+    engine: &mut sfs_core::Engine,
+    uuid: Uuid,
+    frag: u32,
+    version: u64,
+    framed: &[u8],
+    geometry: Option<FragGeometry>,
+    key_epoch: u64,
+    own: bool,
+    skipped: &mut Vec<Skipped>,
+) -> Result<Option<u64>> {
+    let left_out = |skipped: &mut Vec<Skipped>, reason: SkipReason| {
+        skipped.push(Skipped { uuid, frag: Some(frag), version: Some(version), reason, refused_by_peer: false });
+    };
+    // Split off the suite prefix (and since rc.3 the key epoch);
+    // the rest is ciphertext.
+    let (suite, block_epoch, ct) = match unframe_block(framed) {
+        Ok(parts) => parts,
+        Err(e) if own => return Err(e),
+        Err(_) => {
+            left_out(skipped, SkipReason::BlockUnreadable);
+            return Ok(None);
+        }
+    };
+    let block_epoch = block_epoch.unwrap_or(key_epoch);
+    let frag_len = geometry.map_or(ct.len() as u32, |g| g.frag_len(frag));
+    match engine.import_block_at_epoch(uuid, frag, version, ct, frag_len, suite, block_epoch) {
+        Ok(()) => Ok(Some(block_epoch)),
+        Err(sfs_core::Error::KeyUnavailable { key_epoch, .. }) => {
+            skipped.push(Skipped {
+                uuid,
+                frag: Some(frag),
+                version: None,
+                reason: SkipReason::KeyUnavailable { key_epoch },
+                refused_by_peer: false,
+            });
+            Ok(None)
+        }
+        Err(sfs_core::Error::BlockRejected { uuid, frag, version }) => {
+            skipped.push(Skipped {
+                uuid,
+                frag: Some(frag),
+                version: Some(version),
+                reason: SkipReason::BlockRejected,
+                refused_by_peer: false,
+            });
+            Ok(None)
+        }
+        Err(e @ sfs_core::Error::BlockUnreadable { .. }) if own => Err(SyncError::Io(format!(
+            "a block of this replica does not open: {e}"
+        ))),
+        Err(sfs_core::Error::BlockUnreadable { .. }) => {
+            left_out(skipped, SkipReason::BlockUnreadable);
+            Ok(None)
+        }
+        Err(e) => Err(SyncError::Io(e.to_string())),
+    }
+}
+
+/// A block a round fetches (step 5).
+struct BlockWant {
+    uuid: Uuid,
+    frag: u32,
+    version: u64,
+    geometry: Option<FragGeometry>,
+    /// Not reported when the transport does not hold it.
+    may_miss: bool,
+}
+
+/// Fetch and import `wants` in parts of [`PART_BYTES`], each one request and
+/// one header commit.  A block the transport does not hold (the pusher has not
+/// pushed this version yet): the fragment stays a hole, reported, and the next
+/// round fetches it again.  Units with a block of an earlier key epoch join
+/// `stale_units`.
+fn pull_blocks(
+    engine: &mut sfs_core::Engine,
+    transport: &dyn Transport,
+    account: &str,
+    wants: &[BlockWant],
+    key_epoch: u64,
+    skipped: &mut Vec<Skipped>,
+    stale_units: &mut BTreeSet<Uuid>,
+) -> Result<()> {
+    let mut from = 0;
+    while from < wants.len() {
+        // Without geometry the largest usual fragment size is assumed.
+        let end = part_end(from, wants.len(), PART_BYTES, |i| wants[i].geometry.map_or(1 << 22, |g| g.frag_len(wants[i].frag)).into());
+        let part = &wants[from..end];
+        from = end;
+        let keys: Vec<(Uuid, u32, u64)> = part.iter().map(|w| (w.uuid, w.frag, w.version)).collect();
+        let fetched = transport.get_blocks(account, &keys)?;
+        batched(engine, |engine| {
+            for (w, framed) in part.iter().zip(fetched) {
+                let Some(framed) = framed else {
+                    if !w.may_miss {
+                        skipped.push(Skipped::block_unavailable(w.uuid, w.frag, w.version));
+                    }
+                    continue;
+                };
+                let imported =
+                    import_block_into(engine, w.uuid, w.frag, w.version, &framed, w.geometry, key_epoch, false, skipped)?;
+                if imported.is_some_and(|block_epoch| block_epoch < key_epoch) {
+                    stale_units.insert(w.uuid);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A block a concurrent strain lacks.
+pub(crate) struct StrainWant {
+    pub(crate) frag: u32,
+    pub(crate) version: u64,
+    pub(crate) geometry: FragGeometry,
+}
+
+/// The blocks the concurrent strains (index ≥ 1) of the unit `uuid` lack,
+/// one list per strain that lacks any (step 5b; the ring client).
+///
+/// A strain split leaves the strain's fragments as holes (the peer's blocks
+/// are not local), and `sync_manifest` names the primary strain only, so the
+/// primary's diff does not cover them: every fragment of a strain with a
+/// version but no block here is wanted.
+pub(crate) fn strain_wants(engine: &sfs_core::Engine, uuid: Uuid) -> Result<Vec<Vec<StrainWant>>> {
+    let strains = engine.unit_strains_of(uuid).map_err(|e| SyncError::Io(e.to_string()))?.unwrap_or_default();
+    let mut out = Vec::new();
+    // Single strain = no conflict: nothing to fetch.
+    for strain in strains.iter().skip(1) {
+        let geometry = FragGeometry::of_strain(strain);
+        let want: Vec<StrainWant> = strain
+            .frag_versions
+            .iter()
+            .enumerate()
+            .filter(|&(f, &version)| version != 0 && !strain.present.get(f).copied().unwrap_or(false))
+            .map(|(f, &version)| StrainWant { frag: f as u32, version, geometry })
+            .collect();
+        if !want.is_empty() {
+            out.push(want);
+        }
+    }
+    Ok(out)
+}
+
+/// The report entry for a refusal by the receiving side (rule 5 of the
+/// format consolidation v14): `e` is what the transport returned for the
+/// record of `uuid` (`frag` is `None`) or for its fragment `frag`.  `Err(e)`
+/// for an error that is no refusal of the item; it ends the round.
+fn refused_by_peer(e: SyncError, uuid: Uuid, frag: Option<u32>) -> Result<Skipped> {
+    let (uuid, frag, version, reason) = match e {
+        SyncError::PathConflict(path) => (uuid, None, None, SkipReason::PathBound { path }),
+        // The peer has not applied the re-key.
+        SyncError::KeyUnavailable { key_epoch, .. } => (uuid, frag, None, SkipReason::KeyUnavailable { key_epoch }),
+        // The peer accepts no writer for the record's signature, or
+        // the record does not open there.
+        SyncError::RecordRejected(uuid) => (uuid, None, None, SkipReason::RecordRejected),
+        // The peer's record names another MAC for the block.
+        SyncError::BlockRejected { uuid, frag, version } => (uuid, Some(frag), Some(version), SkipReason::BlockRejected),
+        SyncError::BlockUnreadable { uuid, frag, version } => {
+            (uuid, Some(frag), Some(version), SkipReason::BlockUnreadable)
+        }
+        e => return Err(e),
+    };
+    Ok(Skipped { uuid, frag, version, reason, refused_by_peer: true })
+}
+
+/// Take the engine's name events of the imports so far.  A name held here
+/// by another unit is also a path conflict (the unit stays without that
+/// name), reported in `skipped` once per unit.
+pub(crate) fn take_name_events(
+    engine: &mut sfs_core::Engine,
+    skipped: &mut Vec<Skipped>,
+) -> Vec<sfs_core::version::store::BindingEvent> {
+    let name_events = engine.take_binding_events();
+    for ev in &name_events {
+        if let sfs_core::version::store::BindingEvent::Conflict(c) = ev {
+            if c.kind == sfs_core::version::store::NameConflictKind::NameTaken
+                && !skipped.iter().any(|p| p.uuid == c.uuid && !p.refused_by_peer && p.is_path_bound())
+            {
+                skipped.push(Skipped {
+                    uuid: c.uuid,
+                    frag: None,
+                    version: None,
+                    reason: SkipReason::PathBound { path: c.path.clone() },
+                    refused_by_peer: false,
+                });
+            }
+        }
+    }
+    name_events
+}
+
+/// The client sync orchestrator (it has no state).
 #[derive(Debug, Default)]
 pub struct SyncEngine;
 
@@ -658,35 +1678,22 @@ impl SyncEngine {
     /// # Errors
     ///
     /// Propagates any transport or engine error encountered during the round.
-    /// Full bidirectional convergence sync round with trailer emission.
-    ///
-    /// Identical to [`sync`] but pushes [`sfs_core::Engine::export_record_verifiable`]
-    /// (with the cleartext signature trailer) instead of `export_record`.  Use this
-    /// when the server has `SFS_ENFORCE_WRITER_SIGNATURES=true`.
-    ///
-    /// Only call this for `Signed` or `WriterSet`-mode engines — other modes (e.g.
-    /// `Unsigned`) will return a [`SyncError::Io`] from the `export_record_verifiable`
-    /// call on the first record push.
-    pub fn sync_enforced(
-        engine: &mut sfs_core::Engine,
-        transport: &mut dyn Transport,
-        account: &str,
-    ) -> std::result::Result<(), SyncError> {
-        Self::sync_impl(engine, transport, account, true, None).map(|_| ())
-    }
-
+    /// What the partner refuses as this replica's item does not end the round
+    /// (rule 5): it is in [`SyncReport::skipped`] with `refused_by_peer`, also
+    /// this replica's Writer-Set ([`SyncError::WriterSetDowngrade`] from
+    /// `put_writer_set`, over HTTP 409: [`SkipReason::WriterSetRejected`]).
     pub fn sync(
         engine: &mut sfs_core::Engine,
         transport: &mut dyn Transport,
         account: &str,
-    ) -> std::result::Result<(), SyncError> {
-        Self::sync_impl(engine, transport, account, false, None).map(|_| ())
+    ) -> std::result::Result<SyncReport, SyncError> {
+        round::run(engine, transport, account, None)
     }
 
     /// Full bidirectional convergence sync round that additionally performs
     /// **incremental re-key reconciliation** using the peer's read `identity`.
     ///
-    /// Identical to [`SyncEngine::sync`] except that, in step 0b (WriterSet mode),
+    /// Identical to [`SyncEngine::sync`] except that, in WriterSet mode,
     /// when the remote Writer-Set's `key_epoch` LEADS this peer's own, the peer
     /// pulls its epoch-tagged key-grant, recovers the new `root_key`, and performs
     /// a crash-safe local [`sfs_core::Engine::adopt_rekey`] (re-keying its own
@@ -703,609 +1710,15 @@ impl SyncEngine {
     ///   brick) and the round returned EARLY after the WS step. A later sync retries
     ///   once the matching grant arrives.
     ///
-    /// `sync` / `sync_enforced` are unchanged and do NOT perform this reconciliation
-    /// (they are for owners and no-re-key / single-writer flows).
+    /// `sync` does NOT perform this reconciliation (it is for owners and
+    /// no-re-key / single-writer flows).
     pub fn sync_with_identity(
         engine: &mut sfs_core::Engine,
         transport: &mut dyn Transport,
         account: &str,
         identity: &sfs_core::crypto::Identity,
-    ) -> std::result::Result<SyncOutcome, SyncError> {
-        Self::sync_impl(engine, transport, account, false, Some(identity))
-    }
-
-    fn sync_impl(
-        engine: &mut sfs_core::Engine,
-        transport: &mut dyn Transport,
-        account: &str,
-        emit_verifiable_records: bool,
-        identity: Option<&sfs_core::crypto::Identity>,
-    ) -> std::result::Result<SyncOutcome, SyncError> {
-        // ── 0. Negotiate → re-cipher (convergence of FUTURE writes, P6S2T5) ───
-        // This runs FIRST so any block pushed below is already sealed under the
-        // converged suite.  `negotiate` is a PURE DETERMINISTIC function of the
-        // full caps set, so every peer that has fetched the same caps computes the
-        // SAME target and they converge over passes without coordination.
-        //
-        // This is the CONVERGENCE guarantee.  It is NOT the read-correctness
-        // guarantee — that is handled per-block by the source-suite stamping in
-        // import_block (see the `[suite|ct]` framing on push/pull below).
-        // Recipher refresh set: the (uuid, frag, version) blocks a recipher
-        // re-sealed under the new suite this pass.  Empty unless a recipher
-        // actually ran.  These — and ONLY these — get a sanctioned same-version
-        // re-push after the normal push/pull (see step 6 below).
-        let mut recipher_refresh: Vec<(Uuid, u32, BlockVersion)> = Vec::new();
-        {
-            // `peer_id` = this device's stable id; reuse the host alias that
-            // already identifies the replica in the VV / fragment-dot machinery.
-            let peer_id = format!("peer-{}", engine.local_alias());
-            let ranked = engine.ranked_caps();
-
-            transport.publish_caps(account, &peer_id, &ranked)?;
-            let all = transport.fetch_caps(account)?;
-
-            // Build the peer caps set: this peer's ranked caps + every OTHER
-            // peer's caps fetched from the transport.  (The transport may or may
-            // not echo our own published caps back; we add `ranked` explicitly and
-            // skip the echo so the local peer is represented exactly once.)
-            let mut peers: Vec<Vec<RankedCap>> = Vec::with_capacity(all.len() + 1);
-            peers.push(ranked);
-            for (pid, caps) in all {
-                if pid == peer_id {
-                    continue; // self echo — already represented by `ranked`
-                }
-                peers.push(caps);
-            }
-
-            // Re-cipher only on GENUINE multi-peer agreement.  A solo
-            // "negotiation" (`peers.len() == 1`) has nothing to converge with, so
-            // it must NOT unilaterally re-cipher: doing so would silently push a
-            // lone device onto its own hardware-best suite (often XTS) on every
-            // sync, regardless of what any future peer can speak.  This happens in
-            // particular over `LocalTransport`, whose no-op `fetch_caps` returns no
-            // other peers, and on a lone device whose `fetch_caps` only echoes self
-            // (deduped to 1 above).  In both cases leave the suite unchanged.
-            //
-            // With ≥ 2 peers (self + ≥1 OTHER peer's fetched caps, over a real
-            // `NetTransport`), negotiate the converged target:
-            //   `Some(target)` and target differs → re-cipher future writes onto it.
-            //   `None` (disjoint caps / empty intersection) → leave the suite
-            //   unchanged and do NOT error the whole sync.
-            // `negotiate` is a PURE DETERMINISTIC function of the caps set, so every
-            // peer that has fetched the same caps converges on the same suite over
-            // passes without coordination.  Read-correctness regardless of suite is
-            // guaranteed per-block by the source-suite stamping below.
-            if peers.len() >= 2 {
-                if let Some(target) = negotiate(&peers) {
-                    if target != engine.header().content_cipher {
-                        // Capture the refresh set: every block recipher re-sealed
-                        // under `target`.  These get force-re-pushed in step 6.
-                        recipher_refresh = engine
-                            .recipher(target)
-                            .map_err(|e| SyncError::Io(e.to_string()))?;
-                    }
-                }
-            }
-        }
-
-        // ── 0b. WriterSet sync (+ incremental re-key reconciliation) ─────────────
-        // Pull the remote Writer-Set blob first; adopt it if it is a verified valid
-        // successor of the local set.  Then push the local blob (which may now be
-        // the adopted remote blob, or the original local if already ahead).
-        // This order ensures the server always receives the highest-epoch blob,
-        // preventing a replica with a lower epoch from silently clobbering the
-        // server's stored blob.
-        //
-        // When an `identity` is supplied (via `sync_with_identity`) and the remote
-        // Writer-Set's `key_epoch` LEADS this peer's own, this is a post-revoke
-        // re-key the peer has not yet applied.  Instead of the raw
-        // `adopt_writer_set` (which would advance `writer_set_epoch` but NOT
-        // `key_epoch`, bricking the container on reopen), the peer pulls its
-        // epoch-tagged grant, recovers the new `root_key`, and performs a
-        // crash-safe local `adopt_rekey` that re-keys its own content AND adopts
-        // the new Writer-Set atomically.  A peer without a matching grant does NOT
-        // adopt and stays at its old epoch (no brick) — a graceful lockout.
-        let mut outcome = SyncOutcome::Converged;
-        if engine.header().sign_mode == sfs_core::container::header::SignMode::WriterSet {
-            if let Some(remote_blob) = transport.get_writer_set(account)? {
-                match identity {
-                    // Plain `sync` / `sync_enforced`: no identity, so this peer
-                    // CANNOT apply a re-key. If the remote Writer-Set's key_epoch
-                    // LEADS ours (a post-revoke re-key), do NOT adopt it via the raw
-                    // `adopt_writer_set` — that would advance `writer_set_epoch`
-                    // without `key_epoch` and BRICK the container on reopen. Skip it
-                    // (leave the old epoch, no brick); a WriterSet reader must use
-                    // `sync_with_identity` to converge a re-key. For a same-epoch or
-                    // lagging remote set (owners / no-re-key flows) behaviour is
-                    // unchanged: the raw add-only adopt (fail-closed on a
-                    // non-successor) still runs.
-                    None => {
-                        let remote_ws =
-                            sfs_core::version::writerset::WriterSet::open(&remote_blob)
-                                .map_err(|e| {
-                                    SyncError::Io(format!("malformed remote writer-set: {e}"))
-                                })?;
-                        if remote_ws.key_epoch > engine.header().key_epoch {
-                            // Leading re-key under plain sync (no identity → cannot
-                            // apply it). Do NOT adopt the leading Writer-Set (would
-                            // brick on reopen), and return EARLY: the rest of the
-                            // round would try to import records/blocks under the new
-                            // key this peer does not hold. Leaving the peer at its old
-                            // epoch keeps its cached content readable and reopenable;
-                            // a WriterSet reader must use `sync_with_identity` to
-                            // converge a re-key. Graceful no-op, no brick, no error.
-                            return Ok(SyncOutcome::RekeyPending);
-                        }
-                        engine
-                            .adopt_writer_set(remote_blob)
-                            .map_err(|e| SyncError::Io(e.to_string()))?;
-                    }
-                    // `sync_with_identity`: reconcile a possible leading re-key.
-                    Some(id) => {
-                        // Parse the remote WS (fail-closed on a malformed blob) to
-                        // compare its key_epoch against ours.
-                        let remote_ws =
-                            sfs_core::version::writerset::WriterSet::open(&remote_blob)
-                                .map_err(|e| {
-                                    SyncError::Io(format!("malformed remote writer-set: {e}"))
-                                })?;
-                        let local_key_epoch = engine.header().key_epoch;
-
-                        if remote_ws.key_epoch > local_key_epoch {
-                            // The remote has re-keyed and this peer has not applied
-                            // it yet.  Pull this peer's grant and try to advance.
-                            match transport.get_key_grant(account, &id.x25519_pubkey())? {
-                                Some(grant) => {
-                                    match sfs_core::crypto::key_grant::open_key_grant(&grant, id) {
-                                        Ok((new_key, grant_epoch))
-                                            if grant_epoch == remote_ws.key_epoch =>
-                                        {
-                                            // Coherent grant for EXACTLY the pulled
-                                            // Writer-Set's epoch → crash-safe local
-                                            // re-key + atomic WS adoption.
-                                            engine
-                                                .adopt_rekey(&new_key, grant_epoch, &remote_blob)
-                                                .map_err(|e| SyncError::Io(e.to_string()))?;
-                                            outcome = SyncOutcome::RekeyApplied;
-                                        }
-                                        // Grant opens but for a different epoch
-                                        // (stale, or momentarily leading the pulled
-                                        // WS), or the grant fails to open → do NOT
-                                        // adopt; leave the old epoch (no brick).
-                                        _ => {
-                                            outcome = SyncOutcome::RekeyPending;
-                                        }
-                                    }
-                                }
-                                // No grant for this peer → revoked / not yet
-                                // re-granted.  Do NOT adopt; graceful lockout.
-                                None => {
-                                    outcome = SyncOutcome::RekeyPending;
-                                }
-                            }
-
-                            // If we could NOT advance past the leading key_epoch,
-                            // return EARLY after the WS step: the rest of the round
-                            // would import records/blocks that require the new key.
-                            // Leaving the peer at its old epoch keeps its cached
-                            // content readable; a later sync (once the matching
-                            // grant arrives) retries the reconciliation.  No brick,
-                            // no torn state.
-                            if outcome != SyncOutcome::RekeyApplied {
-                                return Ok(outcome);
-                            }
-                        } else {
-                            // remote.key_epoch <= local: same-epoch add-only
-                            // membership change, or the peer is ahead.
-                            // `adopt_writer_set` already enforces valid-successor +
-                            // monotonicity fail-closed.
-                            engine
-                                .adopt_writer_set(remote_blob)
-                                .map_err(|e| SyncError::Io(e.to_string()))?;
-                        }
-                    }
-                }
-            }
-            if let Some(local_blob) = engine.sealed_writer_set_blob() {
-                transport.put_writer_set(account, local_blob)?;
-            }
-        }
-
-        // ── 1. Snapshot the pre-sync local manifest ───────────────────────────
-        // We need this BEFORE any imports to correctly compute what blocks to pull.
-        // After import_record the local unit_map versions are updated to match the
-        // remote — so we must compare the PRE-import local state against the remote.
-        let pre_manifest = engine
-            .sync_manifest()
-            .map_err(|e| SyncError::Io(e.to_string()))?;
-
-        // Build fast-lookup maps from the pre-import snapshot.
-        let pre_by_uuid: HashMap<Uuid, UnitSyncState> = pre_manifest
-            .iter()
-            .cloned()
-            .map(|u| (u.uuid, u))
-            .collect();
-        let pre_local_vv_map: HashMap<Uuid, VersionVector> = pre_manifest
-            .iter()
-            .map(|u| (u.uuid, u.vv.clone()))
-            .collect();
-
-        // ── 2. Push: local → transport ────────────────────────────────────────
-        // Only push if the local VV is NOT dominated by the transport's VV.
-        // This prevents a stale local from overwriting newer remote data.
-        for unit in &pre_manifest {
-            // Check whether the transport already has an equal or newer version.
-            let transport_vv = match transport.have(account, unit.uuid) {
-                Ok(vv) => vv,
-                Err(SyncError::NotFound) => VersionVector::new(),
-                Err(e) => return Err(e),
-            };
-
-            // Skip push when transport already has an equal or strictly newer VV:
-            //   - Equal (both dominate each other): no-op push, skip.
-            //   - Transport strictly ahead: pushing would downgrade the remote, skip.
-            //   - Local strictly ahead: push to bring transport up to date.
-            //   - Concurrent (neither dominates): push (let merge logic handle it).
-            if transport_vv.dominates(&unit.vv) {
-                // Transport >= local in all dimensions — nothing new to push.
-                continue;
-            }
-
-            // Push the encrypted RecordProjection together with the VV so the
-            // transport can maintain the concurrent frontier without decrypting.
-            // When `emit_verifiable_records` is true, include the cleartext trailer
-            // so the server can verify the writer's membership (enforcement mode).
-            let projection = if emit_verifiable_records {
-                engine
-                    .export_record_verifiable(&unit.key)
-                    .map_err(|e| SyncError::Io(e.to_string()))?
-            } else {
-                engine
-                    .export_record(&unit.key)
-                    .map_err(|e| SyncError::Io(e.to_string()))?
-            };
-            transport.put_record(account, unit.uuid, unit.vv.clone(), projection)?;
-
-            // Collect every content block that is not a sparse hole, then push
-            // them in ONE batched round-trip (a large unit is many fragments;
-            // per-request overhead would otherwise dominate).
-            let mut blocks: Vec<(Uuid, u32, u64, Vec<u8>)> = Vec::new();
-            for (f, &ver) in unit.frag_versions.iter().enumerate() {
-                if ver == 0 {
-                    // Version 0 is the hole sentinel — no block to push.
-                    continue;
-                }
-                let (ct, suite) = match engine.export_block(unit.uuid, f as u32, ver) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        // Sparse holes or not-yet-written frags → skip.
-                        // TODO(T7): replace string-matched error detection with typed errors
-                        let msg = e.to_string();
-                        if msg.contains("sparse hole")
-                            || msg.contains("not found")
-                            || msg.contains("NotFound")
-                        {
-                            continue;
-                        }
-                        return Err(SyncError::Io(msg));
-                    }
-                };
-                // P6S2T5: frame the block as `[suite:u16 LE | ciphertext]` so the
-                // source suite travels with the opaque blob.  The Transport trait /
-                // wire / EngineStore stay byte-opaque and UNCHANGED — the sync
-                // layer owns this additive framing.
-                blocks.push((unit.uuid, f as u32, ver, frame_block(suite, &ct)));
-            }
-            if !blocks.is_empty() {
-                transport.put_blocks(account, blocks)?;
-            }
-
-            // Record the VV on the transport side.
-            transport.set_vv(account, unit.uuid, unit.vv.clone())?;
-        }
-
-        // ── 3. Pull records: transport → local ───────────────────────────────
-        // Fetch the list of all UUIDs the transport holds for this account.
-        let remote_uuids = transport.list_records(account)?;
-
-        // For each remote uuid, fetch ALL frontier blobs (concurrent record
-        // projections) and import each one.  `import_record` is already idempotent
-        // and classifies each incoming blob as fast-forward / ignore / auto-merge
-        // / strain-split; importing both concurrent records is precisely what
-        // triggers a strain-split (conflict) on the pulling replica.
-        //
-        // We skip the pull entirely only when the local VV already dominates ALL
-        // frontier VVs (i.e. the local replica is strictly ahead of the transport
-        // or equal on every concurrent dimension).  In the conflict case at least
-        // one frontier VV will be concurrent with the local VV, so we always pull.
-        for &remote_uuid in &remote_uuids {
-            // The transport's `set_vv` stores the JOIN of all pushes so far.
-            // For the "do we need to pull at all?" guard we compare this joined VV
-            // against the local VV.  If the local dominates the join, all frontier
-            // VVs are dominated by the local — nothing new to pull.
-            let remote_join_vv = match transport.have(account, remote_uuid) {
-                Ok(vv) => vv,
-                Err(SyncError::NotFound) => VersionVector::new(),
-                Err(e) => return Err(e),
-            };
-
-            let need_pull = if let Some(local_vv) = pre_local_vv_map.get(&remote_uuid) {
-                !local_vv.dominates(&remote_join_vv)
-            } else {
-                true // Local doesn't have this unit at all.
-            };
-
-            if need_pull {
-                // Fetch ALL concurrent frontier blobs and import each one.
-                // Importing both sides of a concurrent pair is what triggers the
-                // strain-split locally — `import_record` detects the VV concurrency
-                // and records both as strains.
-                let projections = transport.get_records(account, remote_uuid)?;
-                for projection in projections {
-                    engine
-                        .import_record(&projection)
-                        .map_err(|e| SyncError::Io(e.to_string()))?;
-                }
-            }
-        }
-
-        // ── 4. Build block pull list from pre-sync local vs remote ───────────
-        // Now rebuild the local manifest to get the post-import frag versions.
-        // For units that were freshly imported (or where remote is ahead), the
-        // local unit_map now has the remote's versions with HOLE locations.
-        // We need to fetch every block that:
-        //   (a) The local had with version 0 (hole) but remote has non-zero, OR
-        //   (b) The remote has a HIGHER version than the pre-sync local.
-        //
-        // The cleanest approach: for each remote uuid, compare the local unit's
-        // PRE-import frag_versions against what the transport now holds
-        // (which equals the post-import local frag_versions for pulled units).
-        // The blocks to fetch are exactly the entries in diff.to_pull where we
-        // use the PRE-import local state vs the remote's versions.
-
-        let post_manifest = engine
-            .sync_manifest()
-            .map_err(|e| SyncError::Io(e.to_string()))?;
-        let post_by_uuid: HashMap<Uuid, &UnitSyncState> =
-            post_manifest.iter().map(|u| (u.uuid, u)).collect();
-
-        // Build the "remote have" using the PRE-import local state for local units
-        // and the post-import state (= remote's versions) for newly pulled units.
-        //
-        // The remote's frag_versions for a given uuid = what the transport supplied
-        // in the record projection = what the post-import local unit_map now holds.
-        //
-        // For uuids that needed pulling: remote_frags = post-import frag_versions.
-        // For uuids the local already had:
-        //   - if no pull was needed: remote_frags = pre-import frag_versions (unchanged).
-        //   - if pull was needed: remote_frags = post-import frag_versions.
-        //
-        // In practice: remote_frags for any remote uuid = post-import frag_versions
-        // (because import_record sets them to the remote's value, and for units we
-        //  didn't pull they stayed the same as before).
-        //
-        // Pre-import local state for the diff:
-        // - For units the local originally had: use pre-import frag_versions.
-        // - For newly imported units: use all-zeros (local had nothing).
-
-        // Build pre-import UnitState list for every uuid in the union.
-        // FIX 3: use HashSet for O(n) union instead of O(n²) Vec::contains.
-        let mut seen_uuids: HashSet<Uuid> = remote_uuids.iter().copied().collect();
-        let mut all_uuids: Vec<Uuid> = remote_uuids.clone();
-        for u in &pre_manifest {
-            if seen_uuids.insert(u.uuid) {
-                all_uuids.push(u.uuid);
-            }
-        }
-
-        let local_states_pre: Vec<UnitState> = all_uuids
-            .iter()
-            .map(|&uuid| {
-                if let Some(u) = pre_by_uuid.get(&uuid) {
-                    // FIX 1 (self-healing pull): treat hole-sentinel fragments as
-                    // version 0 so the diff flags them for re-pull even when the
-                    // recorded frag_version is non-zero.  This recovers from a
-                    // partial import where import_record succeeded but the
-                    // subsequent import_block calls were interrupted (crash or
-                    // network failure).
-                    let effective_frag_versions: Vec<BlockVersion> = u
-                        .frag_versions
-                        .iter()
-                        .enumerate()
-                        .map(|(f, &ver)| {
-                            let is_present = u.present.get(f).copied().unwrap_or(false);
-                            if is_present { ver } else { 0 }
-                        })
-                        .collect();
-                    UnitState {
-                        uuid,
-                        vv: u.vv.clone(),
-                        frag_versions: effective_frag_versions,
-                    }
-                } else {
-                    // Unit is brand-new from the transport — local had nothing.
-                    UnitState {
-                        uuid,
-                        vv: VersionVector::new(),
-                        frag_versions: vec![],
-                    }
-                }
-            })
-            .collect();
-
-        // Remote state: what the transport currently holds = post-import versions.
-        let remote_have: Vec<UnitState> = remote_uuids
-            .iter()
-            .filter_map(|&uuid| {
-                post_by_uuid.get(&uuid).map(|u| UnitState {
-                    uuid,
-                    vv: u.vv.clone(),
-                    frag_versions: u.frag_versions.clone(),
-                })
-            })
-            .collect();
-
-        // NOTE: We only want to_pull here, not to_push (already done in step 2).
-        let diff = SyncEngine::diff(&local_states_pre, &remote_have);
-
-        // ── 5. Fetch and apply missing blocks ────────────────────────────────
-        //
-        // Step 5a: primary-strain blocks (from the existing diff) — fetched in
-        // ONE batched round-trip.
-        let pull_keys: Vec<(Uuid, u32, u64)> = diff
-            .to_pull
-            .iter()
-            .map(|b| (b.uuid, b.frag, b.version))
-            .collect();
-        let fetched = transport.get_blocks(account, &pull_keys)?;
-        for (block_ref, framed_opt) in diff.to_pull.iter().zip(fetched) {
-            // A block the diff named but the transport no longer holds surfaces
-            // as `None` here — same as the single-block path's propagated
-            // NotFound (to_pull is derived from what the server claimed to have).
-            let framed = framed_opt.ok_or(SyncError::NotFound)?;
-
-            // P6S2T5: split off the 2-byte suite prefix; the rest is ciphertext.
-            let (suite, ct) = unframe_block(&framed)?;
-
-            // Determine logical frag_len from the post-import manifest.
-            let frag_len = if let Some(u) = post_by_uuid.get(&block_ref.uuid) {
-                let n = u.frag_versions.len();
-                let is_last = n > 0 && block_ref.frag as usize == n - 1;
-                if is_last {
-                    u.last_frag_length
-                } else {
-                    1u32 << u.fragsize_exp
-                }
-            } else {
-                ct.len() as u32
-            };
-
-            engine
-                .import_block(
-                    block_ref.uuid,
-                    block_ref.frag,
-                    block_ref.version,
-                    ct,
-                    frag_len,
-                    suite,
-                )
-                .map_err(|e| SyncError::Io(e.to_string()))?;
-        }
-
-        // Step 5b: pull blocks for CONCURRENT (secondary) strains.
-        //
-        // When `import_record` triggered a strain-split, the secondary strain's
-        // fragment locations are ALL holes (the peer's blocks are not local).
-        // `sync_manifest` only returns the PRIMARY strain, so the diff above did
-        // NOT include the secondary strain's blocks.  We must explicitly pull them.
-        //
-        // We iterate over all units from the remote that we may have imported, ask
-        // the engine for their unit_strains, and for every secondary strain
-        // (`strain_index ≥ 1`) pull any fragment that is still a hole.
-        for &remote_uuid in &remote_uuids {
-            // Look up the key for this uuid from the post-import manifest.
-            let key = match post_by_uuid.get(&remote_uuid) {
-                Some(u) => u.key.clone(),
-                None => continue,
-            };
-
-            // Ask the engine for all strains of this unit.
-            let strains = engine
-                .unit_strains(&key)
-                .map_err(|e| SyncError::Io(e.to_string()))?;
-
-            // Skip if there are no concurrent strains (single-strain = no conflict).
-            if strains.len() <= 1 {
-                continue;
-            }
-
-            // For each secondary strain (index ≥ 1), pull missing blocks in ONE
-            // batched round-trip.
-            for (strain_idx, strain_info) in strains.iter().enumerate().skip(1) {
-                let _ = strain_idx; // informational; import_block finds the strain
-                let n = strain_info.frag_versions.len();
-                // Which fragments do we still need? (not present locally, not a hole)
-                let want: Vec<(usize, u64)> = (0..n)
-                    .filter(|&f| !strain_info.present.get(f).copied().unwrap_or(false))
-                    .map(|f| (f, strain_info.frag_versions[f]))
-                    .filter(|&(_, version)| version != 0)
-                    .collect();
-                if want.is_empty() {
-                    continue;
-                }
-                let keys: Vec<(Uuid, u32, u64)> =
-                    want.iter().map(|&(f, v)| (remote_uuid, f as u32, v)).collect();
-                let fetched = transport.get_blocks(account, &keys)?;
-                for ((f, version), framed_opt) in want.into_iter().zip(fetched) {
-                    // Absent on the transport (e.g. the pusher hasn't pushed this
-                    // version yet) → skip; the next sync round self-heals.
-                    let Some(framed) = framed_opt else { continue };
-                    // P6S2T5: split off the 2-byte suite prefix.
-                    let (suite, ct) = unframe_block(&framed)?;
-                    let is_last = f == n - 1;
-                    let frag_len = if is_last {
-                        strain_info.last_frag_length
-                    } else {
-                        1u32 << strain_info.fragsize_exp
-                    };
-                    engine
-                        .import_block(remote_uuid, f as u32, version, ct, frag_len, suite)
-                        .map_err(|e| SyncError::Io(e.to_string()))?;
-                }
-            }
-        }
-
-        // ── 6. Recipher backend refresh — the SOLE sanctioned same-version re-push ─
-        //
-        // A recipher (step 0) re-seals a unit's content under the new suite WITHOUT
-        // bumping fragment versions (the logical content is unchanged, so the VV /
-        // frontier must stay put — no spurious conflicts).  The normal push in
-        // step 2 therefore skips these blocks: `transport.have()` reports the
-        // server already holds those versions, so the diff finds nothing new.  But
-        // the server's stored ciphertext is still the OLD suite.  Left alone, the
-        // server can end up holding ONE unit's fragments under MIXED suites (an
-        // old-suite stale block plus a newer partial-overwrite block under the new
-        // suite); a fresh peer pulls them and the single per-record `content_suite`
-        // cannot represent the mix → silent corruption / auth error.
-        //
-        // So a recipher must also REFRESH the backend: re-push each re-sealed block
-        // at its SAME (uuid, frag, version) via `overwrite_block`, replacing the
-        // server's old-suite copy with the new-suite `[suite|ct]` frame.
-        // `overwrite_block` is keyed by (account, uuid, frag, version), so this
-        // needs no wire change and the server stays byte-opaque.
-        //
-        // HARD CONSTRAINT (maintainer): this is the ONLY place in the whole sync
-        // protocol where a re-upload with the SAME version is allowed.  It is
-        // EXPLICIT and BOUNDED — driven solely by the `recipher_refresh` set
-        // returned by `engine.recipher(..)`.  Everywhere else the existing rule
-        // stands (step 2 keeps its `transport.have()` / VV-dominance skip for all
-        // non-recipher blocks).  This is NOT a blanket always-re-push.
-        for (uuid, frag, version) in &recipher_refresh {
-            let (ct, suite) = match engine.export_block(*uuid, *frag, *version) {
-                Ok(pair) => pair,
-                // A hole / missing block has no on-disk ciphertext; recipher never
-                // adds those to the set, but stay defensive and skip rather than
-                // abort the whole sync.
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("sparse hole")
-                        || msg.contains("not found")
-                        || msg.contains("NotFound")
-                    {
-                        continue;
-                    }
-                    return Err(SyncError::Io(msg));
-                }
-            };
-            // Unconditional re-push (bypass the have()/VV skip) for EXACTLY this
-            // block — the sanctioned same-version overwrite. `overwrite_block` is
-            // the ONLY same-version-overwriting transport op; the normal push in
-            // step 2 uses insert-if-absent `put_block`, so a stale old-suite block
-            // can never silently clobber this refreshed one.
-            transport.overwrite_block(account, *uuid, *frag, *version, frame_block(suite, &ct))?;
-        }
-
-        Ok(outcome)
+    ) -> std::result::Result<SyncReport, SyncError> {
+        round::run(engine, transport, account, Some(identity))
     }
 
     /// Block-granular have/want diff. Pure: no I/O.
@@ -1315,7 +1728,7 @@ impl SyncEngine {
     /// emits into [`Diff::to_push`] or [`Diff::to_pull`] based on **dot
     /// identity** rather than numeric comparison.
     ///
-    /// Since Phase 5 Task 4a each `frag_versions[f]` is a packed causal dot
+    /// Each `frag_versions[f]` is a packed causal dot
     /// `B = (sync_id << 16) | host_alias`.  Two blocks carrying the same dot
     /// are identical; different dots mean different content regardless of which
     /// is numerically larger.
@@ -1327,9 +1740,8 @@ impl SyncEngine {
     /// - `l != 0, r == 0`    → local has content, remote has a hole; push.
     /// - `l != 0, r != 0, l != r` → both have content but **different dots**
     ///   (concurrent write on same fragment from different replicas).
-    ///   // T4b: concurrent dot here → conflict.
-    ///   Conservative strategy for T4a: push local AND pull remote so both
-    ///   sides end up with both versions; T4b will handle conflict resolution.
+    ///   Push local AND pull remote, so that both sides end up with both
+    ///   versions; the import keeps the second one as a strain.
     ///
     /// This function does **not** read the `vv` field.
     pub fn diff(local: &[UnitState], remote_have: &[UnitState]) -> Diff {
@@ -1369,9 +1781,8 @@ impl SyncEngine {
                             diff.to_push.push(BlockRef { uuid, frag: f as u32, version: l });
                         } else {
                             // Both have content but different dots.
-                            // T4b: concurrent dot here → conflict.
-                            // T4a conservative: push local AND pull remote so
-                            // both sides obtain both versions; T4b resolves.
+                            // Push local AND pull remote: both sides obtain
+                            // both versions, the import keeps a strain.
                             diff.to_push.push(BlockRef { uuid, frag: f as u32, version: l });
                             diff.to_pull.push(BlockRef { uuid, frag: f as u32, version: r });
                         }
@@ -1394,5 +1805,27 @@ impl SyncEngine {
         }
 
         diff
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn frame_carries_suite_and_key_epoch() {
+        let f = frame_block(2, 7, b"ct");
+        assert_eq!(f.len(), 2 + 8 + 2);
+        let (suite, ep, ct) = unframe_block(&f).unwrap();
+        assert_eq!((suite, ep, ct), (2, Some(7), &b"ct"[..]));
+    }
+
+    #[test]
+    fn frame_without_epoch_is_read() {
+        let mut f = 1u16.to_le_bytes().to_vec();
+        f.extend_from_slice(b"old");
+        assert_eq!(unframe_block(&f).unwrap(), (1, None, &b"old"[..]));
+        assert!(unframe_block(&[1]).is_err());
+        assert!(unframe_block(&[1, 0x80, 0, 0]).is_err(), "flag without epoch");
     }
 }

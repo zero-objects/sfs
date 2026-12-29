@@ -1,4 +1,4 @@
-//! P8.4 S2 — peer registry: alias assignment at admission time.
+//! Peer registry: alias assignment at admission time.
 //!
 //! The `.sfs/peers/<alias>` units anchor the alias→identity mapping IN the
 //! container (synced, conflict-handled, signed like any unit).  The unit key
@@ -25,7 +25,7 @@ fn peer_entry_codec_roundtrip_and_total() {
     };
     let buf = e.encode();
     assert_eq!(PeerEntry::decode(7, &buf).unwrap(), e);
-    // Total on malformed input (P8.8b contract).
+    // Total on malformed input.
     for cut in 0..buf.len() {
         let _ = PeerEntry::decode(7, &buf[..cut]);
     }

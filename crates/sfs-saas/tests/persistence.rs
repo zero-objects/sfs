@@ -1,474 +1,39 @@
-//! Integration tests for `EngineStore` — Phase 6 Stage 1 Task 1.
+//! Integration tests for `AccountStore` — durable account storage.
 //!
 //! Tests:
-//! 1. block put→get roundtrip
-//! 2. have/set_vv join-accumulate (two disjoint-alias VVs joined correctly)
-//! 3. list_units returns exactly this account's uuids + vvs
-//! 4. per-account isolation (account "a" can't see account "b"'s block/vv)
+//! - Account values: SRP credentials (insert-only register, update), recovery
+//!   credentials, wrapped key, recovery blob, per-account isolation, account-name
+//!   validation.
+//! - Durable on-disk path: restart survival, crash recovery, single-publish
+//!   updates (no stale tail, no lockout window).
+//! - Operator-selectable at-rest encryption (aead | none).
+//! - An old combined server container (account and data keys in one file)
+//!   opens as `AccountStore`; its data keys are ignored and its accounts log in.
 
-use sfs_saas::{config::AtRest, store::EngineStore, SyncError, VersionVector};
-
-/// Test UUID helpers.
-fn uuid_a() -> [u8; 16] {
-    [0x01u8; 16]
-}
-
-fn uuid_b() -> [u8; 16] {
-    [0x02u8; 16]
-}
-
-fn uuid_c() -> [u8; 16] {
-    [0x03u8; 16]
-}
-
-// ── Test 1: block put→get roundtrip ──────────────────────────────────────────
-
-#[test]
-fn block_put_get_roundtrip() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-    let ct = b"opaque-ciphertext-bytes-1234".to_vec();
-
-    store
-        .put_block("alice", uuid, 0, 1, ct.clone())
-        .expect("put_block should succeed");
-
-    let got = store
-        .get_block("alice", uuid, 0, 1)
-        .expect("get_block should succeed");
-
-    assert_eq!(got, ct, "retrieved ciphertext must match what was stored");
-}
-
-// ── Test 1a: put_block write-once; overwrite_block is the sole same-version overwrite ─
-
-#[test]
-fn engine_store_put_block_write_once_overwrite_replaces() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-
-    store.put_block("alice", uuid, 0, 1, b"first-suite-block".to_vec()).unwrap();
-    assert_eq!(
-        store.get_block("alice", uuid, 0, 1).unwrap(),
-        b"first-suite-block".to_vec()
-    );
-
-    // A normal re-push at the same (uuid, frag, version) must be a no-op — this is
-    // what prevents a stale old-suite block from clobbering a refreshed one.
-    store.put_block("alice", uuid, 0, 1, b"STALE-other-suite".to_vec()).unwrap();
-    assert_eq!(
-        store.get_block("alice", uuid, 0, 1).unwrap(),
-        b"first-suite-block".to_vec(),
-        "put_block must be insert-if-absent (no same-version clobber)"
-    );
-
-    // The re-cipher backend refresh path is the sole sanctioned overwrite.
-    store.overwrite_block("alice", uuid, 0, 1, b"new-suite-refreshed".to_vec()).unwrap();
-    assert_eq!(
-        store.get_block("alice", uuid, 0, 1).unwrap(),
-        b"new-suite-refreshed".to_vec(),
-        "overwrite_block must replace the stored block"
-    );
-}
-
-// ── Test 2: have / set_vv join-accumulate ────────────────────────────────────
-
-#[test]
-fn set_vv_join_accumulate() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-
-    // First VV: alias 0 bumped once.
-    let mut vv1 = VersionVector::new();
-    vv1.bump(0); // {0→1}
-
-    // Second VV: alias 1 bumped twice (disjoint alias set).
-    let mut vv2 = VersionVector::new();
-    vv2.bump(1);
-    vv2.bump(1); // {1→2}
-
-    // Expect have() to return NotFound before any set.
-    let err = store
-        .have("alice", uuid)
-        .expect_err("have before set_vv must return NotFound");
-    assert!(matches!(err, SyncError::NotFound));
-
-    store.set_vv("alice", uuid, vv1).expect("first set_vv");
-    store.set_vv("alice", uuid, vv2).expect("second set_vv");
-
-    let joined = store.have("alice", uuid).expect("have after set_vv");
-
-    // The join of {0→1} and {1→2} is {0→1, 1→2}.
-    assert_eq!(
-        joined.get(0),
-        1,
-        "joined VV must carry alias-0 counter from first push"
-    );
-    assert_eq!(
-        joined.get(1),
-        2,
-        "joined VV must carry alias-1 counter from second push"
-    );
-}
-
-// ── Test 3: list_units returns exactly this account's uuids + vvs ────────────
-
-#[test]
-fn list_units_returns_correct_set() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid_x = uuid_b();
-    let uuid_y = uuid_c();
-
-    let mut vv_x = VersionVector::new();
-    vv_x.bump(0);
-    let mut vv_y = VersionVector::new();
-    vv_y.bump(0);
-    vv_y.bump(0); // {0→2}
-
-    store
-        .set_vv("bob", uuid_x, vv_x.clone())
-        .expect("set_vv uuid_x");
-    store
-        .set_vv("bob", uuid_y, vv_y.clone())
-        .expect("set_vv uuid_y");
-
-    let mut units = store.list_units("bob").expect("list_units");
-
-    // Sort by uuid for deterministic comparison.
-    units.sort_by_key(|(u, _)| *u);
-
-    assert_eq!(units.len(), 2, "exactly two units for account bob");
-
-    // Find each uuid in the result.
-    let found_x = units.iter().find(|(u, _)| *u == uuid_x);
-    let found_y = units.iter().find(|(u, _)| *u == uuid_y);
-
-    assert!(found_x.is_some(), "uuid_x must appear in list_units");
-    assert!(found_y.is_some(), "uuid_y must appear in list_units");
-
-    assert_eq!(
-        found_x.unwrap().1.get(0),
-        vv_x.get(0),
-        "stored VV for uuid_x must match"
-    );
-    assert_eq!(
-        found_y.unwrap().1.get(0),
-        vv_y.get(0),
-        "stored VV for uuid_y must match"
-    );
-}
-
-// ── Test 4: per-account isolation ────────────────────────────────────────────
-
-#[test]
-fn per_account_isolation() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-
-    // Account "a" writes a block and sets a VV.
-    let ct_a = b"account-a-block".to_vec();
-    store
-        .put_block("a", uuid, 0, 1, ct_a)
-        .expect("put_block for account a");
-
-    let mut vv_a = VersionVector::new();
-    vv_a.bump(0);
-    store.set_vv("a", uuid, vv_a).expect("set_vv for account a");
-
-    // Account "b" must NOT see "a"'s block.
-    let err = store
-        .get_block("b", uuid, 0, 1)
-        .expect_err("account b must not see account a's block");
-    assert!(
-        matches!(err, SyncError::NotFound),
-        "get_block for b must return NotFound, got: {err:?}"
-    );
-
-    // Account "b" must NOT see "a"'s VV.
-    let err = store
-        .have("b", uuid)
-        .expect_err("account b must not see account a's VV");
-    assert!(
-        matches!(err, SyncError::NotFound),
-        "have for b must return NotFound, got: {err:?}"
-    );
-
-    // list_units for "b" must return empty.
-    let units_b = store.list_units("b").expect("list_units for b");
-    assert!(
-        units_b.is_empty(),
-        "list_units for b must be empty (got {} entries)",
-        units_b.len()
-    );
-}
+use sfs_core::version::store::Engine;
+use sfs_saas::account::AccountStore;
+use sfs_saas::config::AtRest;
+use sfs_saas::net::NetTransport;
+use sfs_saas::store::EngineStore;
+use sfs_saas::{server, srp, VersionVector};
 
 // ════════════════════════════════════════════════════════════════════════════
-// Task 2: record-frontier + billing tests
-// ════════════════════════════════════════════════════════════════════════════
-
-// ── Test 5: two concurrent vvs are both retained on the frontier ─────────────
-
-#[test]
-fn record_frontier_two_concurrent_both_retained() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-
-    // vv_x: alias 0 only.  vv_y: alias 1 only.  Neither dominates the other.
-    let mut vv_x = VersionVector::new();
-    vv_x.bump(0); // {0→1}
-
-    let mut vv_y = VersionVector::new();
-    vv_y.bump(1); // {1→1}
-
-    store
-        .put_record("alice", uuid, vv_x, b"blob-x".to_vec())
-        .expect("put_record vv_x");
-    store
-        .put_record("alice", uuid, vv_y, b"blob-y".to_vec())
-        .expect("put_record vv_y");
-
-    let blobs = store
-        .get_records("alice", uuid)
-        .expect("get_records after two concurrent puts");
-
-    assert_eq!(blobs.len(), 2, "both concurrent records must be on the frontier");
-    assert!(blobs.contains(&b"blob-x".to_vec()), "blob-x must be retained");
-    assert!(blobs.contains(&b"blob-y".to_vec()), "blob-y must be retained");
-}
-
-// ── Test 6: a dominating vv collapses the frontier to one entry ──────────────
-
-#[test]
-fn record_frontier_dominating_vv_collapses() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-
-    // Two concurrent entries first.
-    let mut vv_x = VersionVector::new();
-    vv_x.bump(0); // {0→1}
-
-    let mut vv_y = VersionVector::new();
-    vv_y.bump(1); // {1→1}
-
-    store
-        .put_record("alice", uuid, vv_x, b"blob-x".to_vec())
-        .expect("put_record vv_x");
-    store
-        .put_record("alice", uuid, vv_y, b"blob-y".to_vec())
-        .expect("put_record vv_y");
-
-    // Now push a VV that dominates both: {0→1, 1→1}.
-    let mut vv_dom = VersionVector::new();
-    vv_dom.bump(0);
-    vv_dom.bump(1);
-
-    store
-        .put_record("alice", uuid, vv_dom, b"blob-merged".to_vec())
-        .expect("put_record dominating vv");
-
-    let blobs = store
-        .get_records("alice", uuid)
-        .expect("get_records after dominating put");
-
-    assert_eq!(
-        blobs.len(),
-        1,
-        "frontier must collapse to 1 entry after dominating vv"
-    );
-    assert_eq!(blobs[0], b"blob-merged".to_vec(), "surviving blob must be the merged one");
-}
-
-// ── Test 7: equal-vv replace (blob updated, count stays 1) ───────────────────
-
-#[test]
-fn record_frontier_equal_vv_replace() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-
-    let mut vv = VersionVector::new();
-    vv.bump(0); // {0→1}
-
-    store
-        .put_record("alice", uuid, vv.clone(), b"blob-v1".to_vec())
-        .expect("first put_record");
-
-    // Re-push same VV with a different blob (idempotent re-push / blob update).
-    store
-        .put_record("alice", uuid, vv, b"blob-v2".to_vec())
-        .expect("second put_record equal vv");
-
-    let blobs = store
-        .get_records("alice", uuid)
-        .expect("get_records after equal-vv replace");
-
-    assert_eq!(blobs.len(), 1, "count must stay 1 on equal-vv replace");
-    assert_eq!(blobs[0], b"blob-v2".to_vec(), "blob must be updated to latest");
-}
-
-// ── Test 8: stale record (dominated by existing frontier) is ignored ──────────
-
-#[test]
-fn record_frontier_stale_ignored() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-
-    // First put a dominating VV.
-    let mut vv_dom = VersionVector::new();
-    vv_dom.bump(0);
-    vv_dom.bump(0); // {0→2}
-
-    store
-        .put_record("alice", uuid, vv_dom, b"blob-new".to_vec())
-        .expect("put_record dominating");
-
-    // Then try to push a stale VV {0→1} that is dominated by {0→2}.
-    let mut vv_stale = VersionVector::new();
-    vv_stale.bump(0); // {0→1}
-
-    store
-        .put_record("alice", uuid, vv_stale, b"blob-stale".to_vec())
-        .expect("put_record stale (must be silently dropped)");
-
-    let blobs = store
-        .get_records("alice", uuid)
-        .expect("get_records after stale push");
-
-    assert_eq!(blobs.len(), 1, "stale record must not grow the frontier");
-    assert_eq!(blobs[0], b"blob-new".to_vec(), "surviving blob must be the dominating one");
-}
-
-// ── Test 9: get_records returns empty vec when no records exist ───────────────
-
-#[test]
-fn get_records_empty_for_unknown_uuid() {
-    let store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-
-    let blobs = store
-        .get_records("alice", uuid)
-        .expect("get_records on empty account must not error");
-
-    assert!(blobs.is_empty(), "get_records must return empty vec when no record stored");
-}
-
-// ── Test 10: list_records returns distinct uuids for this account only ────────
-
-#[test]
-fn list_records_distinct_uuids_and_isolation() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid_x = uuid_a();
-    let uuid_y = uuid_b();
-
-    let mut vv = VersionVector::new();
-    vv.bump(0);
-
-    store
-        .put_record("alice", uuid_x, vv.clone(), b"blob-x".to_vec())
-        .expect("put uuid_x for alice");
-    store
-        .put_record("alice", uuid_y, vv.clone(), b"blob-y".to_vec())
-        .expect("put uuid_y for alice");
-
-    // "bob" has one record under uuid_x (same uuid, different account).
-    store
-        .put_record("bob", uuid_x, vv, b"blob-bob".to_vec())
-        .expect("put uuid_x for bob");
-
-    let mut alice_uuids = store.list_records("alice").expect("list_records alice");
-    alice_uuids.sort();
-
-    let bob_uuids = store.list_records("bob").expect("list_records bob");
-
-    assert_eq!(alice_uuids.len(), 2, "alice must have exactly 2 record uuids");
-    assert!(alice_uuids.contains(&uuid_x), "alice must have uuid_x");
-    assert!(alice_uuids.contains(&uuid_y), "alice must have uuid_y");
-
-    assert_eq!(bob_uuids.len(), 1, "bob must have exactly 1 record uuid");
-    assert_eq!(bob_uuids[0], uuid_x, "bob's record uuid must be uuid_x");
-}
-
-// ── Test 11: per-account isolation for records (b sees none of a's) ──────────
-
-#[test]
-fn record_per_account_isolation() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-
-    let mut vv = VersionVector::new();
-    vv.bump(0);
-
-    store
-        .put_record("a", uuid, vv, b"secret-blob".to_vec())
-        .expect("put_record for account a");
-
-    // Account "b" must see an empty frontier for uuid.
-    let blobs_b = store
-        .get_records("b", uuid)
-        .expect("get_records for b must not error");
-    assert!(blobs_b.is_empty(), "account b must not see account a's record blobs");
-
-    // list_records for "b" must return empty.
-    let uuids_b = store.list_records("b").expect("list_records for b");
-    assert!(uuids_b.is_empty(), "list_records for b must be empty");
-}
-
-// ── Test 12: account_bytes sums block+record sizes, per-account isolated ─────
-
-#[test]
-fn account_bytes_sums_blocks_and_records() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-
-    // Alice: one 10-byte block + one 6-byte record blob.
-    let block_a = vec![0xAA_u8; 10];
-    store
-        .put_block("alice", uuid, 0, 1, block_a)
-        .expect("put_block alice");
-
-    let mut vv_a = VersionVector::new();
-    vv_a.bump(0);
-    store
-        .put_record("alice", uuid, vv_a, vec![0xBB_u8; 6])
-        .expect("put_record alice");
-
-    // Bob: one 20-byte block, no records.
-    let block_b = vec![0xCC_u8; 20];
-    store
-        .put_block("bob", uuid, 0, 1, block_b)
-        .expect("put_block bob");
-
-    let alice_bytes = store.account_bytes("alice");
-    let bob_bytes = store.account_bytes("bob");
-
-    assert_eq!(alice_bytes, 16, "alice: 10 (block) + 6 (record) = 16");
-    assert_eq!(bob_bytes, 20, "bob: 20 (block) + 0 (records) = 20");
-}
-
-// ── Test 13: account_bytes for unknown account returns 0 ─────────────────────
-
-#[test]
-fn account_bytes_zero_for_unknown_account() {
-    let store = EngineStore::new_in_memory_tmp();
-    assert_eq!(store.account_bytes("nobody"), 0, "unknown account must have 0 bytes");
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// Task 3: auth + key-blob tests
+// Auth + key-blob tests
 // ════════════════════════════════════════════════════════════════════════════
 
 // ── Test 14: register → get_credentials roundtrip ────────────────────────────
 
 #[test]
 fn register_get_credentials_roundtrip() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     let ok = store
-        .register("alice@ifyna.de", "salt_hex_abc", "verifier_hex_def")
+        .register("alice@example.com", "salt_hex_abc", "verifier_hex_def")
         .expect("register must succeed");
     assert!(ok, "first register must return true");
 
     let creds = store
-        .get_credentials("alice@ifyna.de")
+        .get_credentials("alice@example.com")
         .expect("get_credentials must not error");
     let (salt, verifier) = creds.expect("credentials must be present");
     assert_eq!(salt, "salt_hex_abc");
@@ -479,7 +44,7 @@ fn register_get_credentials_roundtrip() {
 
 #[test]
 fn register_reject_overwrite() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     let ok1 = store
         .register("bob", "salt1", "verifier1")
@@ -505,7 +70,7 @@ fn register_reject_overwrite() {
 
 #[test]
 fn update_credentials_overwrites() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     store
         .register("carol", "old_salt", "old_verifier")
@@ -527,7 +92,7 @@ fn update_credentials_overwrites() {
 
 #[test]
 fn account_exists_reflects_register() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     assert!(
         !store.account_exists("dave").expect("account_exists"),
@@ -546,7 +111,7 @@ fn account_exists_reflects_register() {
 
 #[test]
 fn recovery_credentials_roundtrip() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     store
         .put_recovery_credentials("eve", "rec_salt", "rec_verifier")
@@ -564,7 +129,7 @@ fn recovery_credentials_roundtrip() {
 
 #[test]
 fn recovery_credentials_none_when_not_set() {
-    let store = EngineStore::new_in_memory_tmp();
+    let store = AccountStore::new_in_memory_tmp();
 
     let result = store
         .get_recovery_credentials("nobody")
@@ -576,7 +141,7 @@ fn recovery_credentials_none_when_not_set() {
 
 #[test]
 fn wrapped_key_roundtrip() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
     let blob = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33];
 
     store
@@ -594,7 +159,7 @@ fn wrapped_key_roundtrip() {
 
 #[test]
 fn recovery_blob_roundtrip() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
     let blob = vec![0xCA, 0xFE, 0xBA, 0xBE];
 
     store
@@ -612,7 +177,7 @@ fn recovery_blob_roundtrip() {
 
 #[test]
 fn wrapped_key_and_recovery_blob_none_when_not_set() {
-    let store = EngineStore::new_in_memory_tmp();
+    let store = AccountStore::new_in_memory_tmp();
 
     assert!(
         store.get_wrapped_key("nobody").expect("get_wrapped_key").is_none(),
@@ -628,7 +193,7 @@ fn wrapped_key_and_recovery_blob_none_when_not_set() {
 
 #[test]
 fn wrapped_key_and_recovery_blob_overwrite() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     store.put_wrapped_key("henry", vec![0x01]).expect("put_wrapped_key v1");
     store.put_wrapped_key("henry", vec![0x02, 0x03]).expect("put_wrapped_key v2");
@@ -645,7 +210,7 @@ fn wrapped_key_and_recovery_blob_overwrite() {
 
 #[test]
 fn auth_and_blob_per_account_isolation() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     // Account "alpha" registers and stores blobs.
     store.register("alpha", "s_alpha", "v_alpha").expect("register alpha");
@@ -681,7 +246,7 @@ fn auth_and_blob_per_account_isolation() {
 
 #[test]
 fn account_name_validation_rejects_bad_names() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     // Empty name.
     store.register("", "s", "v").expect_err("empty name must be rejected");
@@ -712,11 +277,11 @@ fn account_name_validation_rejects_bad_names() {
 
 #[test]
 fn account_name_validation_accepts_valid_names() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     // Normal email-style name must be accepted.
     let ok = store
-        .register("alice@ifyna.de", "s", "v")
+        .register("alice@example.com", "s", "v")
         .expect("email-style name must be accepted");
     assert!(ok, "first register must return true");
 
@@ -729,51 +294,36 @@ fn account_name_validation_accepts_valid_names() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// Task 4: durable on-disk path — WAL + checkpoint + restart-survives +
+// Durable on-disk path — checkpoint + restart-survives +
 //         crash-recovery tests
 // ════════════════════════════════════════════════════════════════════════════
 
-// ── Test T4-1: restart_survives_data ─────────────────────────────────────────
+// ── restart_survives_data ────────────────────────────────────────────────────
 //
-// Open an `EngineStore` at a real on-disk path (not in-memory), write a
-// variety of data (block, record frontier, credentials, wrapped blob), call
-// `checkpoint()`, drop the store, re-open the SAME path, and assert that every
-// piece of data reads back correctly.
+// Open an `AccountStore` at a real on-disk path (not in-memory), write every
+// kind of account value (credentials, recovery credentials, wrapped blob,
+// recovery blob, token table), call `checkpoint()`, drop the store, re-open the
+// SAME path, and assert that every piece of data reads back correctly.
 
 #[test]
 fn restart_survives_data() {
     let dir = tempfile::TempDir::new().expect("TempDir");
     let store_path = dir.path().join("restart-test.sfs");
 
-    let uuid = uuid_a();
-
-    // ── Phase 1: write and checkpoint ────────────────────────────────────────
+    // ── write and checkpoint ─────────────────────────────────────────────────
 
     {
-        let mut store = EngineStore::open(&store_path, &AtRest::None).expect("open (create) must succeed");
-
-        // Block.
-        let block_data = b"restart-block-payload-0123456789".to_vec();
-        store
-            .put_block("alice", uuid, 0, 1, block_data.clone())
-            .expect("put_block");
-
-        // Version-vector.
-        let mut vv = VersionVector::new();
-        vv.bump(0);
-        vv.bump(0); // {0→2}
-        store.set_vv("alice", uuid, vv.clone()).expect("set_vv");
-
-        // Record frontier.
-        let rec_blob = b"restart-record-blob".to_vec();
-        store
-            .put_record("alice", uuid, vv, rec_blob.clone())
-            .expect("put_record");
+        let mut store = AccountStore::open(&store_path, &AtRest::None).expect("open (create) must succeed");
 
         // SRP credentials.
         store
             .register("alice@restart.test", "salt-hex-restart", "verifier-hex-restart")
             .expect("register");
+
+        // Recovery SRP credentials.
+        store
+            .put_recovery_credentials("alice@restart.test", "rec-salt-restart", "rec-verifier-restart")
+            .expect("put_recovery_credentials");
 
         // Wrapped key blob.
         let wrapped = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
@@ -787,40 +337,20 @@ fn restart_survives_data() {
             .put_recovery_blob("alice@restart.test", rec_blob2.clone())
             .expect("put_recovery_blob");
 
+        // Token table (opaque blob).
+        store
+            .persist_tokens(b"restart-token-table")
+            .expect("persist_tokens");
+
         // Explicit checkpoint before drop — all writes must be in committed head.
         store.checkpoint().expect("checkpoint");
         // Drop runs another best-effort checkpoint (should be no-op).
     }
 
-    // ── Phase 2: re-open and verify ──────────────────────────────────────────
+    // ── re-open and verify ───────────────────────────────────────────────────
 
     {
-        let store = EngineStore::open(&store_path, &AtRest::None).expect("open (reopen) must succeed");
-
-        // Block.
-        let got_block = store
-            .get_block("alice", uuid, 0, 1)
-            .expect("get_block after restart");
-        assert_eq!(
-            got_block,
-            b"restart-block-payload-0123456789".to_vec(),
-            "block must survive restart"
-        );
-
-        // Version-vector.
-        let got_vv = store.have("alice", uuid).expect("have after restart");
-        assert_eq!(got_vv.get(0), 2, "VV alias-0 must be 2 after restart");
-
-        // Record frontier.
-        let got_recs = store
-            .get_records("alice", uuid)
-            .expect("get_records after restart");
-        assert_eq!(got_recs.len(), 1, "record frontier must have 1 entry after restart");
-        assert_eq!(
-            got_recs[0],
-            b"restart-record-blob".to_vec(),
-            "record blob must survive restart"
-        );
+        let store = AccountStore::open(&store_path, &AtRest::None).expect("open (reopen) must succeed");
 
         // SRP credentials.
         let creds = store
@@ -829,6 +359,14 @@ fn restart_survives_data() {
             .expect("credentials must be present");
         assert_eq!(creds.0, "salt-hex-restart");
         assert_eq!(creds.1, "verifier-hex-restart");
+
+        // Recovery SRP credentials.
+        let rec_creds = store
+            .get_recovery_credentials("alice@restart.test")
+            .expect("get_recovery_credentials after restart")
+            .expect("recovery credentials must be present");
+        assert_eq!(rec_creds.0, "rec-salt-restart");
+        assert_eq!(rec_creds.1, "rec-verifier-restart");
 
         // Wrapped key.
         let got_wrapped = store
@@ -843,114 +381,106 @@ fn restart_survives_data() {
             .expect("get_recovery_blob after restart")
             .expect("recovery blob must be present");
         assert_eq!(got_rec_blob, vec![0xCA, 0xFE, 0xBA, 0xBE]);
+
+        // Token table.
+        let tokens = store
+            .load_tokens()
+            .expect("load_tokens after restart")
+            .expect("token table must be present");
+        assert_eq!(tokens, b"restart-token-table".to_vec());
     }
 }
 
-// ── Test T4-2: crash_recovery_consistent ─────────────────────────────────────
+// ── crash_recovery_consistent ────────────────────────────────────────────────
 //
-// What this test actually proves (not a WAL-replay round-trip):
+// What this test proves:
 //
-// 1. Reopen-consistent: an `EngineStore` opened at a real path, written to,
+// 1. Reopen-consistent: an `AccountStore` opened at a real path, written to,
 //    checkpointed, and then dropped (simulated crash via
 //    `simulate_crash_before_publish`) can be re-opened cleanly — no panic,
 //    no `Err` on `open`.
 //
 // 2. Committed data survives: data that was explicitly checkpointed BEFORE
-//    the crash is present and readable on re-open.  Because every
-//    `put_*`/`set_vv`/`put_record` issues a synchronous atomic publish,
-//    the checkpoint in phase 1 guarantees those writes are durable regardless
-//    of what happens to the WAL afterward.
+//    the crash is present and readable on re-open.  Because every mutating
+//    call issues a synchronous atomic publish, the checkpoint in phase 1
+//    guarantees those writes are durable regardless of what happens
+//    afterward.
 //
-// 3. No torn state / no panic: the post-crash WAL write (block for `uuid2`)
-//    may or may not be present after re-open (WAL replay may recover it or
-//    not, depending on the crash point), but the store must never expose a
-//    torn intermediate state and must not panic on any read.
-//
-// NOTE: This is NOT testing "WAL replay recovers un-checkpointed writes";
-// the engine's WAL replay is an internal engine guarantee exercised by
-// sfs-core tests.  Here we verify EngineStore-level reopen-consistency and
-// that checkpointed data is durable.
+// 3. No torn state / no error: the post-crash write (recovery blob) may or may
+//    not be present after re-open, but reading it must not error, and if
+//    present it is exactly the value written.
 
 #[test]
 fn crash_recovery_consistent() {
     let dir = tempfile::TempDir::new().expect("TempDir");
     let store_path = dir.path().join("crash-test.sfs");
 
-    let uuid = uuid_a();
-    let uuid2 = uuid_b();
-
-    // ── Phase 1: write + checkpoint (these writes MUST survive) ──────────────
+    // ── write + checkpoint (these writes MUST survive) ───────────────────────
 
     {
-        let mut store = EngineStore::open(&store_path, &AtRest::None).expect("open (create)");
-
-        let block_survive = b"block-that-must-survive".to_vec();
-        store
-            .put_block("alice", uuid, 0, 1, block_survive)
-            .expect("put_block survive");
-
-        let mut vv = VersionVector::new();
-        vv.bump(0); // {0→1}
-        store.set_vv("alice", uuid, vv).expect("set_vv survive");
+        let mut store = AccountStore::open(&store_path, &AtRest::None).expect("open (create)");
 
         store.register("alice@crash.test", "salt-c", "verifier-c").expect("register survive");
+        store
+            .put_wrapped_key("alice@crash.test", b"wrapped-that-must-survive".to_vec())
+            .expect("put_wrapped_key survive");
 
         // Explicit checkpoint — these writes are committed.
         store.checkpoint().expect("checkpoint");
 
-        // ── Phase 2: post-checkpoint write + crash simulation ─────────────────
+        // ── post-checkpoint write + crash simulation ──────────────────────────
         //
         // Write additional data after the checkpoint, then simulate a crash
-        // (suppress the WAL's header publish).  The WAL records are on disk;
-        // Engine::open will replay them and recover these writes too.
+        // (nothing is published after it).
 
-        let block_post = b"block-after-checkpoint".to_vec();
         store
-            .put_block("alice", uuid2, 0, 2, block_post)
-            .expect("put_block post-checkpoint");
+            .put_recovery_blob("alice@crash.test", b"recovery-after-checkpoint".to_vec())
+            .expect("put_recovery_blob post-checkpoint");
 
-        // Simulate crash: WAL records are written+fsynced but the committed
-        // header is NOT advanced.  On reopen, WAL replay restores these writes.
+        // Simulate crash: the committed header is NOT advanced any more.
         store.simulate_crash_before_publish().expect("crash-sim");
 
         // A normal drop: simulate_crash_before_publish marked the store as
         // crashed, so Drop skips its checkpoint (nothing gets published) but
-        // still closes the file handle — releasing the P8.7a container lock
+        // still closes the file handle — releasing the container lock
         // exactly like a dead process.  (std::mem::forget would leak the lock
         // for the whole process lifetime and make the reopen below fail.)
         drop(store);
     }
 
-    // ── Phase 3: reopen and assert consistency ────────────────────────────────
+    // ── reopen and assert consistency ─────────────────────────────────────────
 
     {
         // Must not panic or error.
-        let store = EngineStore::open(&store_path, &AtRest::None).expect("reopen after crash must succeed");
+        let store = AccountStore::open(&store_path, &AtRest::None).expect("reopen after crash must succeed");
 
         // Pre-crash checkpointed data MUST be present.
-        let block = store
-            .get_block("alice", uuid, 0, 1)
-            .expect("checkpointed block must survive crash");
-        assert_eq!(
-            block,
-            b"block-that-must-survive".to_vec(),
-            "checkpointed block must survive crash"
-        );
-
-        let vv = store.have("alice", uuid).expect("checkpointed VV must survive crash");
-        assert_eq!(vv.get(0), 1, "checkpointed VV must survive crash");
-
         let creds = store
             .get_credentials("alice@crash.test")
             .expect("get_credentials after crash")
             .expect("checkpointed credentials must survive");
         assert_eq!(creds.0, "salt-c");
+        assert_eq!(creds.1, "verifier-c");
 
-        // The store must be internally consistent — reads must not panic.
-        // (The post-crash WAL write may or may not be present depending on
-        // whether replay recovered it, but it must not cause a torn/partial
-        // state panic.)
-        let _ = store.get_block("alice", uuid2, 0, 2);
+        let wrapped = store
+            .get_wrapped_key("alice@crash.test")
+            .expect("get_wrapped_key after crash")
+            .expect("checkpointed wrapped key must survive");
+        assert_eq!(wrapped, b"wrapped-that-must-survive".to_vec());
+
+        // The post-crash write may or may not be present, but the read must
+        // not error (no torn state) and must never return a partial value.
+        match store
+            .get_recovery_blob("alice@crash.test")
+            .expect("post-crash read must not error")
+        {
+            None => {}
+            Some(blob) => assert_eq!(
+                blob,
+                b"recovery-after-checkpoint".to_vec(),
+                "a recovered post-crash write must be exactly the value written"
+            ),
+        }
     }
 }
 
@@ -958,10 +488,12 @@ fn crash_recovery_consistent() {
 
 #[test]
 fn mutators_reject_invalid_account() {
-    let mut store = EngineStore::new_in_memory_tmp();
-    let uuid = uuid_a();
-    let mut vv = VersionVector::new();
-    vv.bump(0);
+    let mut store = AccountStore::new_in_memory_tmp();
+
+    // --- register ---
+    store
+        .register("a/evil", "s", "v")
+        .expect_err("register with '/' must be rejected");
 
     // --- put_wrapped_key ---
     store
@@ -983,22 +515,10 @@ fn mutators_reject_invalid_account() {
         .put_recovery_credentials("a\\b", "s", "v")
         .expect_err("put_recovery_credentials with '\\\\' must be rejected");
 
-    // --- put_block ---
-    store
-        .put_block("a/b", uuid, 0, 1, vec![0xFF])
-        .expect_err("put_block with '/' must be rejected");
-
-    // --- set_vv ---
-    store
-        .set_vv("a/b", uuid, vv.clone())
-        .expect_err("set_vv with '/' must be rejected");
-
-    // --- put_record ---
-    store
-        .put_record("a/b", uuid, vv, vec![0xAB])
-        .expect_err("put_record with '/' must be rejected");
-
     // A valid account name must succeed for all mutators.
+    store
+        .register("valid-account", "s", "v")
+        .expect("register with valid account must succeed");
     store
         .put_wrapped_key("valid-account", vec![0x01])
         .expect("put_wrapped_key with valid account must succeed");
@@ -1011,24 +531,13 @@ fn mutators_reject_invalid_account() {
     store
         .put_recovery_credentials("valid-account", "s", "v")
         .expect("put_recovery_credentials with valid account must succeed");
-    store
-        .put_block("valid-account", uuid, 0, 1, vec![0xFF])
-        .expect("put_block with valid account must succeed");
-    let mut vv2 = VersionVector::new();
-    vv2.bump(0);
-    store
-        .set_vv("valid-account", uuid, vv2.clone())
-        .expect("set_vv with valid account must succeed");
-    store
-        .put_record("valid-account", uuid, vv2, vec![0xAB])
-        .expect("put_record with valid account must succeed");
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// Task 4 (atomic single-publish): shrink + single-publish atomicity tests
+// Shrink + single-publish atomicity tests
 // ════════════════════════════════════════════════════════════════════════════
 
-// ── Test T4-3: update_shrink_no_stale_tail ───────────────────────────────────
+// ── update_shrink_no_stale_tail ──────────────────────────────────────────────
 //
 // Verifies that when a mutable key is updated to a SHORTER value via put_value
 // (routed through put_wrapped_key, put_recovery_credentials, etc.), the
@@ -1042,7 +551,7 @@ fn mutators_reject_invalid_account() {
 
 #[test]
 fn update_shrink_no_stale_tail() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     // ── Part A: wrapped_key (raw blob) ────────────────────────────────────────
 
@@ -1118,7 +627,7 @@ fn update_shrink_no_stale_tail() {
     );
 }
 
-// ── Test T4-4: credential_update_is_single_publish ───────────────────────────
+// ── credential_update_is_single_publish ──────────────────────────────────────
 //
 // Verifies the atomicity contract for credential updates: after a successful
 // `update_credentials` call, `get_credentials` returns the new value.
@@ -1140,7 +649,7 @@ fn update_shrink_no_stale_tail() {
 
 #[test]
 fn credential_update_is_single_publish() {
-    let mut store = EngineStore::new_in_memory_tmp();
+    let mut store = AccountStore::new_in_memory_tmp();
 
     // Register with original credentials.
     let registered = store
@@ -1197,68 +706,44 @@ fn credential_update_is_single_publish() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// Task 5: operator-selectable at-rest encryption (aead | none)
+// Operator-selectable at-rest encryption (aead | none)
 // ════════════════════════════════════════════════════════════════════════════
 
-// ── Test T5-1: at_rest_aead_roundtrip ────────────────────────────────────────
+// ── at_rest_aead_roundtrip ───────────────────────────────────────────────────
 //
-// Open an EngineStore in Aead mode, write data, checkpoint, drop, re-open with
-// the SAME passphrase → data reads back correctly.  Proves restart-survives
-// under AEAD at-rest encryption.
+// Open an AccountStore in Aead mode, write account values, checkpoint, drop,
+// re-open with the SAME passphrase → values read back correctly.  Proves
+// restart-survives under AEAD at-rest encryption.
 
 #[test]
 fn at_rest_aead_roundtrip() {
     let dir = tempfile::TempDir::new().expect("TempDir");
     let store_path = dir.path().join("aead-roundtrip.sfs");
-    let uuid = uuid_a();
 
     let at_rest = AtRest::Aead { passphrase: "correct-horse-battery-staple".to_owned() };
 
-    // ── Phase 1: create and write ─────────────────────────────────────────────
+    // ── create and write ──────────────────────────────────────────────────────
     {
-        let mut store = EngineStore::open(&store_path, &at_rest)
+        let mut store = AccountStore::open(&store_path, &at_rest)
             .expect("Aead open (create) must succeed");
-
-        let block_data = b"aead-roundtrip-block-payload".to_vec();
-        store
-            .put_block("alice", uuid, 0, 1, block_data)
-            .expect("put_block under Aead");
-
-        let mut vv = VersionVector::new();
-        vv.bump(0);
-        store.set_vv("alice", uuid, vv.clone()).expect("set_vv under Aead");
-
-        store
-            .put_record("alice", uuid, vv, b"aead-record-blob".to_vec())
-            .expect("put_record under Aead");
 
         store
             .register("eve@example.com", "salt-aead", "verifier-aead")
             .expect("register under Aead");
+        store
+            .put_wrapped_key("eve@example.com", b"aead-wrapped-blob".to_vec())
+            .expect("put_wrapped_key under Aead");
+        store
+            .put_recovery_blob("eve@example.com", b"aead-recovery-blob".to_vec())
+            .expect("put_recovery_blob under Aead");
 
         store.checkpoint().expect("checkpoint under Aead");
     }
 
-    // ── Phase 2: re-open with SAME passphrase and verify ──────────────────────
+    // ── re-open with SAME passphrase and verify ───────────────────────────────
     {
-        let store = EngineStore::open(&store_path, &at_rest)
+        let store = AccountStore::open(&store_path, &at_rest)
             .expect("Aead re-open with same passphrase must succeed");
-
-        let got_block = store
-            .get_block("alice", uuid, 0, 1)
-            .expect("get_block after Aead restart");
-        assert_eq!(got_block, b"aead-roundtrip-block-payload".to_vec(),
-            "block must survive AEAD restart");
-
-        let got_vv = store.have("alice", uuid).expect("have after Aead restart");
-        assert_eq!(got_vv.get(0), 1, "VV must survive AEAD restart");
-
-        let got_recs = store
-            .get_records("alice", uuid)
-            .expect("get_records after Aead restart");
-        assert_eq!(got_recs.len(), 1, "record frontier must survive Aead restart");
-        assert_eq!(got_recs[0], b"aead-record-blob".to_vec(),
-            "record blob must survive Aead restart");
 
         let creds = store
             .get_credentials("eve@example.com")
@@ -1266,10 +751,22 @@ fn at_rest_aead_roundtrip() {
             .expect("credentials must be present after Aead restart");
         assert_eq!(creds.0, "salt-aead");
         assert_eq!(creds.1, "verifier-aead");
+
+        let wrapped = store
+            .get_wrapped_key("eve@example.com")
+            .expect("get_wrapped_key after Aead restart")
+            .expect("wrapped key must survive Aead restart");
+        assert_eq!(wrapped, b"aead-wrapped-blob".to_vec());
+
+        let rec = store
+            .get_recovery_blob("eve@example.com")
+            .expect("get_recovery_blob after Aead restart")
+            .expect("recovery blob must survive Aead restart");
+        assert_eq!(rec, b"aead-recovery-blob".to_vec());
     }
 }
 
-// ── Test T5-2: at_rest_wrong_passphrase_fails ─────────────────────────────────
+// ── at_rest_wrong_passphrase_fails ────────────────────────────────────────────
 //
 // A container created with Aead{pw1} must NOT be openable with Aead{pw2}.
 // The wrong key causes AEAD decryption to fail — we get an Err, not garbage.
@@ -1284,23 +781,23 @@ fn at_rest_wrong_passphrase_fails() {
 
     // Create container with the correct passphrase.
     {
-        let mut store = EngineStore::open(&store_path, &at_rest_correct)
+        let mut store = AccountStore::open(&store_path, &at_rest_correct)
             .expect("create with correct passphrase must succeed");
         store
-            .put_block("alice", uuid_a(), 0, 1, b"secret-block".to_vec())
-            .expect("put_block");
+            .register("alice", "secret-salt", "secret-verifier")
+            .expect("register");
         store.checkpoint().expect("checkpoint");
     }
 
     // Attempt to reopen with the wrong passphrase — must Err, not silently succeed.
-    let result = EngineStore::open(&store_path, &at_rest_wrong);
+    let result = AccountStore::open(&store_path, &at_rest_wrong);
     assert!(
         result.is_err(),
         "opening an Aead container with the wrong passphrase must return Err, not Ok"
     );
 }
 
-// ── Test T5-3: at_rest_none_vs_aead_distinct ─────────────────────────────────
+// ── at_rest_none_vs_aead_distinct ────────────────────────────────────────────
 //
 // An Aead-mode container must NOT be openable as None (and vice-versa).
 // Mixing modes fails closed — Err, not garbage data.
@@ -1315,16 +812,16 @@ fn at_rest_none_vs_aead_distinct() {
 
     // Create an Aead container.
     {
-        let mut store = EngineStore::open(&path_aead, &aead_mode)
+        let mut store = AccountStore::open(&path_aead, &aead_mode)
             .expect("create Aead container");
         store
-            .put_block("alice", uuid_a(), 0, 1, b"aead-data".to_vec())
-            .expect("put_block in Aead container");
+            .register("alice", "aead-salt", "aead-verifier")
+            .expect("register in Aead container");
         store.checkpoint().expect("checkpoint Aead");
     }
 
     // Attempt to open the Aead container as None — must Err.
-    let result = EngineStore::open(&path_aead, &AtRest::None);
+    let result = AccountStore::open(&path_aead, &AtRest::None);
     assert!(
         result.is_err(),
         "opening an Aead container as None must return Err (cannot decrypt)"
@@ -1332,24 +829,24 @@ fn at_rest_none_vs_aead_distinct() {
 
     // Create a None container.
     {
-        let mut store = EngineStore::open(&path_none, &AtRest::None)
+        let mut store = AccountStore::open(&path_none, &AtRest::None)
             .expect("create None container");
         store
-            .put_block("alice", uuid_a(), 0, 1, b"none-data".to_vec())
-            .expect("put_block in None container");
+            .register("alice", "none-salt", "none-verifier")
+            .expect("register in None container");
         store.checkpoint().expect("checkpoint None");
     }
 
     // Attempt to open the None container as Aead — must Err (AEAD decryption on
     // unencrypted data fails the authentication tag check).
-    let result = EngineStore::open(&path_none, &aead_mode);
+    let result = AccountStore::open(&path_none, &aead_mode);
     assert!(
         result.is_err(),
         "opening a None container as Aead must return Err (AEAD tag mismatch on plaintext)"
     );
 }
 
-// ── Test T5-4: at_rest_aead_encrypts_disk ─────────────────────────────────────
+// ── at_rest_aead_encrypts_disk ────────────────────────────────────────────────
 //
 // Under Aead mode, a recognisable plaintext marker stored via put_wrapped_key
 // must NOT appear in the raw on-disk bytes (the engine encrypts every page).
@@ -1367,7 +864,7 @@ fn at_rest_aead_encrypts_disk() {
     let path_aead = dir_aead.path().join("aead-encrypt-test.sfs");
 
     {
-        let mut store = EngineStore::open(
+        let mut store = AccountStore::open(
             &path_aead,
             &AtRest::Aead { passphrase: "aead-encrypt-test-pw".to_owned() },
         )
@@ -1399,7 +896,7 @@ fn at_rest_aead_encrypts_disk() {
     let path_none = dir_none.path().join("none-encrypt-test.sfs");
 
     {
-        let mut store = EngineStore::open(&path_none, &AtRest::None)
+        let mut store = AccountStore::open(&path_none, &AtRest::None)
             .expect("create None store");
         store
             .put_wrapped_key("test", MARKER.to_vec())
@@ -1415,4 +912,158 @@ fn at_rest_aead_encrypts_disk() {
         marker_in_none,
         "marker MUST appear verbatim in raw on-disk bytes under CIPHER_NONE (no at-rest encryption)"
     );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Account/data split: an old combined server container opens as AccountStore
+// ════════════════════════════════════════════════════════════════════════════
+
+// ── account_store_ignores_old_data_keys ──────────────────────────────────────
+//
+// Before the split, one server container held both the account keys
+// (`acct/<a>/srp|recsrp|wrapped|recblob`, `sys/tokens`) and the data keys
+// (`acct/<a>/vv|rec|wset|grant|caps/…`, blocks in the `.blk` sibling).  Build
+// such a container on one file — data through `EngineStore`, the account
+// through `AccountStore` — then open it as `AccountStore`, serve it, and log
+// in as `a`.  Expected: no error, the login succeeds (F-A7: data keys are
+// ignored, not migrated).
+
+const OLD_PASSWORD: &str = "old-container-password";
+/// Ed25519 seed of the owner of the old container's Writer-Set.
+const OLD_OWNER: [u8; 32] = [0x0Au8; 32];
+
+/// The old container's Writer-Set: owner [`OLD_OWNER`], epoch 1.
+fn old_writer_set() -> Vec<u8> {
+    let (pk, sk) = sfs_core::crypto::keypair_from_seed(&OLD_OWNER);
+    sfs_core::version::WriterSet {
+        epoch: 1,
+        key_epoch: 0,
+        owner_pubkey: pk,
+        container: sfs_core::crypto::integrity::container_id(&[0x1E; 32]),
+        before_v14: false,
+        writers: vec![pk],
+        removed: Vec::new(),
+        removed_at: Vec::new(),
+    }
+    .seal(&sk)
+}
+
+#[test]
+fn account_store_ignores_old_data_keys() {
+    let dir = tempfile::TempDir::new().expect("TempDir");
+    let path = dir.path().join("old-server.sfs");
+    let uuid = [0xA1u8; 16];
+
+    // ── the old container's data keys for `a` (EngineStore) ──────────────────
+    {
+        let mut data = EngineStore::open(&path, &AtRest::None).expect("open as EngineStore");
+        let mut vv = VersionVector::new();
+        vv.bump(1).unwrap();
+        data.put_block("a", uuid, 0, 1, b"old-block-ciphertext".to_vec())
+            .expect("put_block");
+        data.set_vv("a", uuid, vv.clone()).expect("set_vv");
+        data.put_record("a", uuid, vv, b"old-record-projection".to_vec())
+            .expect("put_record");
+        // A grant needs the Writer-Set of its owner (grant v3).
+        data.put_writer_set("a", old_writer_set()).expect("put_writer_set");
+        let grant = sfs_core::crypto::key_grant::seal_key_grant_v3(
+            &[0x6B; 32],
+            0,
+            &[0x1E; 32],
+            &[0x07u8; 32],
+            &sfs_core::crypto::keypair_from_seed(&OLD_OWNER).1,
+        );
+        data.put_key_grant("a", &[0x07u8; 32], grant).expect("put_key_grant");
+        data.put_caps("a", "peer-1", &[]).expect("put_caps");
+        data.checkpoint().expect("checkpoint data");
+    }
+
+    // ── the old container's account keys for `a` (AccountStore) ──────────────
+    let salt_hex = "a1a2a3a4";
+    let x = srp::compute_x(salt_hex, "a", OLD_PASSWORD);
+    let verifier = srp::compute_verifier(&x);
+    {
+        let mut accounts =
+            AccountStore::open(&path, &AtRest::None).expect("open combined container as AccountStore");
+        assert!(accounts.register("a", salt_hex, &verifier).expect("register a"));
+        accounts
+            .put_wrapped_key("a", b"old-wrapped-blob".to_vec())
+            .expect("put_wrapped_key a");
+        accounts.checkpoint().expect("checkpoint accounts");
+    }
+
+    // ── pin the old layout by literal key, read raw from the engine ───────────
+    // `acct/a/srp` holds `total_len u32 LE | salt_len u32 LE | salt |
+    // ver_len u32 LE | verifier`; the data key `acct/a/vv/<uuid-hex>` sits in
+    // the same container.  A change of either key name or framing breaks
+    // compatibility with existing server containers.
+    {
+        let engine = Engine::open(&path).expect("open the container raw");
+        let raw = engine
+            .read_raw_key(b"acct/a/srp")
+            .expect("literal key acct/a/srp must exist");
+        let mut expected_payload = Vec::new();
+        expected_payload.extend_from_slice(&(salt_hex.len() as u32).to_le_bytes());
+        expected_payload.extend_from_slice(salt_hex.as_bytes());
+        expected_payload.extend_from_slice(&(verifier.len() as u32).to_le_bytes());
+        expected_payload.extend_from_slice(verifier.as_bytes());
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&(expected_payload.len() as u32).to_le_bytes());
+        expected.extend_from_slice(&expected_payload);
+        assert!(
+            raw.len() >= expected.len(),
+            "acct/a/srp shorter than the framed credential ({} < {})",
+            raw.len(),
+            expected.len()
+        );
+        assert_eq!(
+            &raw[..expected.len()],
+            expected.as_slice(),
+            "acct/a/srp must hold the written salt + verifier in the old framing"
+        );
+        let vv_key = format!("acct/a/vv/{}", hex::encode(uuid));
+        assert!(
+            engine.read_raw_key(vv_key.as_bytes()).is_ok(),
+            "the old data key {vv_key} must sit in the same container"
+        );
+    }
+
+    // ── open the old container as AccountStore ───────────────────────────────
+    let accounts = AccountStore::open(&path, &AtRest::None).expect("reopen as AccountStore");
+    assert!(
+        accounts.account_exists("a").expect("account_exists a"),
+        "account a must be present in the old container"
+    );
+    let (stored_salt, stored_verifier) = accounts
+        .get_credentials("a")
+        .expect("get_credentials a")
+        .expect("credentials of a");
+    assert_eq!(stored_salt, salt_hex);
+    assert_eq!(stored_verifier, verifier);
+
+    // ── serve it and log in as `a` ───────────────────────────────────────────
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .expect("self-signed cert");
+    let cert_der = cert.cert.der().to_vec();
+    let key_der = cert.key_pair.serialize_der();
+    let handle = rt
+        .block_on(server::serve_tls(accounts, cert_der.clone(), key_der))
+        .expect("serve_tls on the old container");
+
+    let t = NetTransport::login(&handle.base_url, &cert_der, "a", OLD_PASSWORD)
+        .expect("login of a must succeed on the old container");
+    assert_eq!(
+        t.get_wrapped().expect("GET /v1/wrapped for a"),
+        b"old-wrapped-blob".to_vec(),
+        "a's wrapped key is served from the old container"
+    );
+
+    rt.block_on(handle.shutdown());
 }

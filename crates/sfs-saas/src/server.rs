@@ -1,4 +1,4 @@
-//! HTTP/HTTPS service (axum + tokio, optionally rustls) wrapping [`EngineStore`].
+//! HTTP/HTTPS service (axum + tokio, optionally rustls) wrapping [`AccountStore`].
 //!
 //! This module is only compiled when the `server` feature is enabled (which is
 //! part of the default feature set). The CLI depends on `sfs-saas` with
@@ -31,15 +31,16 @@
 //!
 //! # HTTP/3 (QUIC) — direct mode only
 //!
-//! [`serve_quic`] / the combined [`serve`] start a QUIC/UDP listener using quinn +
-//! h3 + h3-quinn with **ALPN = ["h3"]**.  This is available **only** in the
-//! `in-server-tls` deploy mode.  The `behind-proxy` mode does not bind a QUIC
+//! [`serve_direct`] starts a QUIC/UDP listener using quinn +
+//! h3 + h3-quinn with **ALPN = ["h3"]** next to the TCP one, on the same port.
+//! This is available **only** in the `in-server-tls` deploy mode.  The `behind-proxy` mode does not bind a QUIC
 //! endpoint — h3/QUIC requires in-process TLS termination.
 //!
 //! # Alt-Svc advertising
 //!
-//! `in-server-tls` h2 responses carry `Alt-Svc: h3=":<port>"; ma=86400` so
-//! browsers / clients can upgrade to HTTP/3 on subsequent requests.
+//! h2 responses carry `Alt-Svc: h3=":<port>"; ma=86400` when the server also
+//! listens on QUIC, so browsers / clients can upgrade to HTTP/3 on subsequent
+//! requests.
 //!
 //! # Shared dispatch
 //!
@@ -47,21 +48,58 @@
 //! called by the axum (h1/h2 over TCP) layer and the h3 (QUIC/UDP) loop.
 //! This ensures byte-identical behaviour across protocol versions and deploy modes.
 //!
+//! # Routes
+//!
+//! The service serves the account routes (register, SRP login, recovery login,
+//! credential update, wrapped key, recovery blob) over an [`AccountStore`].  It
+//! holds no sync data: the former account-token data routes (`/v1/block`,
+//! `/v1/record(s)`, `/v1/units`, …) answer 404.
+//!
+//! The relay routes under `/v1/ch/<hex64>/…` (channel join and ring, SaaS
+//! peering) are served by [`crate::relay`]; their state lives in RAM only.
+//!
+//! With `SFS_READER_PATH` the server keeps the relay's reading client
+//! ([`crate::reader`], F-A6).  `PUT /v1/reader` (body one byte, 0 or 1)
+//! switches it on or off for the token's account, `GET /v1/reader` answers the
+//! byte 0, or the byte 1 and the 16-byte id of the account's copy; both answer
+//! 501 without `SFS_READER_PATH`.  Switching off deletes the copy.  The reading
+//! client's data routes lie under `/v1/ch/<hex64>/store/…` (channel token).
+//!
 //! # Client-side encryption & isolation
 //!
-//! Transport endpoints require `Authorization: Bearer <token>`; the account is
-//! derived **from the token**, never from the client-supplied path/body, so a
-//! token for account A can never touch account B's data over the wire.  Blobs
-//! are stored verbatim — the server never decrypts anything.
+//! Authenticated endpoints require `Authorization: Bearer <token>`; the account
+//! is derived **from the token**, never from the client-supplied path/body, so a
+//! token for account A can never touch account B's data over the wire.  This
+//! holds for the reading client's data routes too: the account comes from the
+//! channel token's binding, and the storage key is derived from that account
+//! and the channel id (`reader::reader_account_key`), so two accounts
+//! with the same channel id share nothing.  Blobs are stored verbatim — the
+//! server never decrypts anything.
+//!
+//! # Sessions
+//!
+//! A credential update (`POST /v1/credential-update`) ends every other session
+//! of the account: its bearer tokens, its channel tokens and open logins.  The
+//! token that made the update stays when it is password-scoped.
+//!
+//! # Limits
+//!
+//! Handlers run on blocking threads, `MAX_HANDLERS` at once and
+//! `MAX_ACCOUNT_HANDLERS` per account; further ones wait.  Request bodies and
+//! responses in memory are bounded by `MAX_BODIES` and `MAX_RESPONSES`
+//! (503 beyond); a body or a receiver that stops is given up
+//! (`crate::transfer`).  Without a valid token a body is kept up to
+//! `MAX_ANONYMOUS_BODY`.
 //!
 //! # Wire format
 //!
 //! All bodies/headers use the serde-free framing in [`crate::wire`].  No JSON.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 // ── Rate-limiter map size cap ─────────────────────────────────────────────────
 
@@ -87,13 +125,17 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
     Router,
 };
+use tokio::sync::Semaphore;
 
-use crate::config::RateLimiterConfig;
+use crate::account::AccountStore;
+use crate::config::{RateLimiterConfig, RuntimeOptions};
+use crate::reader::{AccountCopy, Gate, Reader, ReaderId};
+use crate::relay::ChannelRegistry;
 use crate::srp::SrpServerSession;
-use crate::store::EngineStore;
+use crate::transfer::{BodyCollector, Budget};
 use crate::wire::{self, HEADER_VV, HSTS_VALUE};
 use sfs_sync::{SyncError, VersionVector};
 
@@ -102,11 +144,11 @@ use sfs_sync::{SyncError, VersionVector};
 /// A panic in one request handler while it holds a state mutex would otherwise
 /// poison the lock and make **every** subsequent `.lock().expect(...)` panic too
 /// — a single failed request cascading into a dead server. The server's
-/// persistent state is transactional (the `EngineStore` publishes atomically),
+/// persistent state is transactional (the stores publish atomically),
 /// and the in-memory maps are only mutated by non-panicking String ops, so
 /// recovering the guard (`PoisonError::into_inner`) and carrying on is the safe,
 /// available choice; the original panic is still logged.
-trait LockRecover<T> {
+pub(crate) trait LockRecover<T> {
     fn lock_recover(&self) -> std::sync::MutexGuard<'_, T>;
 }
 
@@ -259,41 +301,58 @@ pub fn make_token_bucket(capacity: f64, per_min: f64, tokens: f64) -> TokenBucke
 
 /// The shared service state behind an [`Arc`].
 ///
-/// * `store` — the authoritative opaque-blob [`EngineStore`] behind a `Mutex`.
+/// * `accounts` — the durable [`AccountStore`] (credentials, wrapped keys,
+///   recovery material, token table) behind a `Mutex`.
 /// * `tokens` — opaque bearer-token → account map (populated on successful auth).
-/// * `pending` — per-account in-flight SRP server session (holds the secret `b`)
-///   created during `/v1/auth/step1` and consumed at `/v1/auth/step2`.
+///   Changed only with `accounts` locked, so the persisted table and the one in
+///   memory go through the same states.
+/// * `handshakes` — SRP server sessions (each holds its secret `b`) between
+///   `/v1/auth/step1` and `/v1/auth/step2`.
+///
+/// Locks are taken in this order: the switch of an account's reading client,
+/// `accounts`, then any other.
 pub struct AppState {
-    store: Mutex<EngineStore>,
+    accounts: Mutex<AccountStore>,
     tokens: Mutex<HashMap<String, TokenInfo>>,
-    pending: Mutex<HashMap<String, SrpServerSession>>,
-    // In-flight SRP server sessions for the **recovery** handshake, keyed by
-    // account, kept separate from `pending` so a password handshake and a
-    // recovery handshake for the same account cannot clobber each other.
-    pending_recovery: Mutex<HashMap<String, SrpServerSession>>,
+    handshakes: Mutex<Handshakes>,
+    /// The same for the **recovery** handshake.
+    recovery_handshakes: Mutex<Handshakes>,
+    /// Handlers running at once, all accounts together ([`MAX_HANDLERS`]).
+    handlers: Arc<Semaphore>,
+    /// Handlers running at once per account ([`MAX_ACCOUNT_HANDLERS`]).
+    account_handlers: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// Memory for request bodies ([`MAX_BODIES`]).
+    pub(crate) bodies: Budget,
+    /// Memory for responses on their way out ([`MAX_RESPONSES`]).
+    pub(crate) responses: Budget,
     /// Bearer token time-to-live (seconds).  Set when minting tokens.
     token_ttl_secs: u64,
     /// Per-IP token buckets for auth endpoints.
     rate_ip: Mutex<HashMap<String, TokenBucket>>,
-    /// Per-account token buckets for transport endpoints.
+    /// Per-account token buckets for bearer-authenticated endpoints.
     rate_account: Mutex<HashMap<String, TokenBucket>>,
     /// Rate-limit configuration (capacities + refill rates).
     rate_cfg: RateLimiterConfig,
-    /// When `true`, `PUT /v1/record` verifies the cleartext trailer against the
-    /// account's stored Writer-Set (HTTP 403 on failure). Default `false` (least server parsing).
-    enforce_writer_signatures: bool,
     /// Aggregate service metrics (DH-2).
     metrics: Metrics,
     /// When `false`, `GET /metrics` returns 404 (`SFS_METRICS=off`).  `/healthz`
     /// and `/readyz` are always served (orchestrators need them; both are
     /// content-free).  Default `true`.
     metrics_enabled: bool,
+    /// Whether `/v1/register` takes new accounts.
+    registration: bool,
     /// Peers (by CIDR) whose `X-Forwarded-For` header is trusted for real-client
     /// IP extraction (DH-4).  Empty ⇒ always use the direct peer IP.
     trusted_proxies: Vec<crate::config::Cidr>,
-    /// Persist the (hashed) token table to the store for restart survival and
-    /// durable revocation (DH-3).  `false` ⇒ in-memory only.
+    /// Persist the (hashed) token table to the account store for restart
+    /// survival and durable revocation (DH-3).  `false` ⇒ in-memory only.
     token_persist: bool,
+    /// Relay channels and their rings (SaaS peering); RAM only.
+    pub(crate) channels: ChannelRegistry,
+    /// The relay's reading client; `None` without `SFS_READER_PATH`.
+    pub(crate) reader: Option<Reader>,
+    /// The replicas that are there, for each other (SaaS peering); RAM only.
+    pub(crate) mediator: crate::mediator::Mediator,
 }
 
 /// The scope a bearer token was issued under.
@@ -322,56 +381,127 @@ struct TokenInfo {
     expires_at: std::time::SystemTime,
 }
 
-impl AppState {
-    fn new(store: EngineStore, token_ttl_secs: u64) -> Self {
-        Self::new_with_rate_cfg(store, token_ttl_secs, RateLimiterConfig::default())
+/// How long a client has between the two steps of an SRP handshake.
+const HANDSHAKE_TTL: Duration = Duration::from_secs(60);
+/// Open handshakes per account; one more replaces the oldest.
+const MAX_ACCOUNT_HANDSHAKES: usize = 32;
+/// Open handshakes of the server; one more is refused (503).
+const MAX_HANDSHAKES: usize = 4096;
+
+/// An SRP handshake between its two steps.
+struct Handshake {
+    /// Hash of the client's public key A, which both steps carry.
+    a: String,
+    started: Instant,
+    /// The credentials the session was made from.
+    salt: String,
+    verifier: String,
+    session: SrpServerSession,
+}
+
+/// The open SRP handshakes, by account and the client's A.
+///
+/// Anyone can start a handshake for any account name.  Kept by A, it does not
+/// replace the one the account's owner has open.
+#[derive(Default)]
+struct Handshakes {
+    by_account: HashMap<String, VecDeque<Handshake>>,
+    open: usize,
+}
+
+impl Handshakes {
+    /// Drop the handshakes past [`HANDSHAKE_TTL`].
+    fn expire(&mut self) {
+        self.by_account.retain(|_, open| {
+            open.retain(|h| h.started.elapsed() < HANDSHAKE_TTL);
+            !open.is_empty()
+        });
+        self.open = self.by_account.values().map(VecDeque::len).sum();
     }
 
+    /// Keep `handshake` for step 2; `false` when the server holds too many.
+    fn start(&mut self, account: &str, handshake: Handshake) -> bool {
+        if self.open >= MAX_HANDSHAKES {
+            self.expire();
+            if self.open >= MAX_HANDSHAKES {
+                return false;
+            }
+        }
+        let open = self.by_account.entry(account.to_owned()).or_default();
+        let before = open.len();
+        open.retain(|h| h.a != handshake.a && h.started.elapsed() < HANDSHAKE_TTL);
+        if open.len() >= MAX_ACCOUNT_HANDSHAKES {
+            open.pop_front();
+        }
+        open.push_back(handshake);
+        self.open = self.open - before + open.len();
+        true
+    }
+
+    /// Take out the handshake of `account` for the client key hash `a`: a
+    /// handshake has one attempt.
+    fn take(&mut self, account: &str, a: &str) -> Option<Handshake> {
+        let open = self.by_account.get_mut(account)?;
+        let at = open.iter().position(|h| h.a == a)?;
+        let found = open.remove(at)?;
+        if open.is_empty() {
+            self.by_account.remove(account);
+        }
+        self.open -= 1;
+        (found.started.elapsed() < HANDSHAKE_TTL).then_some(found)
+    }
+
+    fn forget(&mut self, account: &str) {
+        if let Some(open) = self.by_account.remove(account) {
+            self.open -= open.len();
+        }
+    }
+}
+
+/// Handlers running at once.  They block on the stores' files, so they run on
+/// threads of their own; one more waits.
+const MAX_HANDLERS: usize = 32;
+
+/// Handlers of one account running at once: requests for one channel wait for
+/// each other, and must not take the threads from the other accounts.
+const MAX_ACCOUNT_HANDLERS: usize = 8;
+
+/// Memory the bodies of all requests take together; one more is refused (503).
+const MAX_BODIES: usize = 256 * 1024 * 1024;
+
+/// Memory the responses being sent take together; one more is refused (503).
+const MAX_RESPONSES: usize = 256 * 1024 * 1024;
+
+/// Longest request body without a valid token: the account routes need less.
+const MAX_ANONYMOUS_BODY: usize = 64 * 1024;
+
+impl AppState {
     fn new_with_rate_cfg(
-        store: EngineStore,
+        accounts: AccountStore,
         token_ttl_secs: u64,
         rate_cfg: RateLimiterConfig,
     ) -> Self {
         Self {
-            store: Mutex::new(store),
+            accounts: Mutex::new(accounts),
             tokens: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
-            pending_recovery: Mutex::new(HashMap::new()),
+            handshakes: Mutex::new(Handshakes::default()),
+            recovery_handshakes: Mutex::new(Handshakes::default()),
+            handlers: Arc::new(Semaphore::new(MAX_HANDLERS)),
+            account_handlers: Mutex::new(HashMap::new()),
+            bodies: Budget::new(MAX_BODIES),
+            responses: Budget::new(MAX_RESPONSES),
             token_ttl_secs,
             rate_ip: Mutex::new(HashMap::new()),
             rate_account: Mutex::new(HashMap::new()),
             rate_cfg,
-            enforce_writer_signatures: false,
             metrics: Metrics::new(),
             metrics_enabled: true,
+            registration: true,
             trusted_proxies: Vec::new(),
             token_persist: true,
-        }
-    }
-
-    /// Create an `AppState` with an explicit writer-signature enforcement flag.
-    ///
-    /// Used by [`serve_tls_enforcing`] (tests) and future production paths that
-    /// read from [`crate::config::ServerConfig::enforce_writer_signatures`].
-    fn new_enforcing(
-        store: EngineStore,
-        token_ttl_secs: u64,
-        enforce_writer_signatures: bool,
-    ) -> Self {
-        Self {
-            store: Mutex::new(store),
-            tokens: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
-            pending_recovery: Mutex::new(HashMap::new()),
-            token_ttl_secs,
-            rate_ip: Mutex::new(HashMap::new()),
-            rate_account: Mutex::new(HashMap::new()),
-            rate_cfg: RateLimiterConfig::default(),
-            enforce_writer_signatures,
-            metrics: Metrics::new(),
-            metrics_enabled: true,
-            trusted_proxies: Vec::new(),
-            token_persist: true,
+            channels: ChannelRegistry::default(),
+            reader: None,
+            mediator: Default::default(),
         }
     }
 
@@ -406,53 +536,86 @@ impl AppState {
     }
 
     /// Insert a freshly minted token (keyed by its hash) and, if persistence is
-    /// enabled, write the updated table to the store (DH-3).
-    fn insert_token(&self, raw_token: &str, info: TokenInfo) {
-        {
-            let mut map = self.tokens.lock_recover();
-            map.insert(hash_token(raw_token), info);
-        }
-        self.persist_tokens();
-    }
-
-    /// Revoke a token by its raw value (hash-keyed removal) and persist.
-    fn revoke_token(&self, raw_token: &str) {
-        {
-            let mut map = self.tokens.lock_recover();
-            map.remove(&hash_token(raw_token));
-        }
-        self.persist_tokens();
-    }
-
-    /// Serialize the current token table and write it to the store, if
-    /// `token_persist` is on.  Takes a snapshot under the tokens lock, then
-    /// releases it before locking the store (no nested lock).  A store write
-    /// error is logged but not fatal — persistence is best-effort durability,
-    /// not a correctness precondition for the in-memory token.
-    fn persist_tokens(&self) {
-        if !self.token_persist {
-            return;
-        }
+    /// enabled, write the updated table to the account store (DH-3).  A write
+    /// error is logged but not fatal: the token holds until a restart.
+    fn insert_token(&self, accounts: &mut AccountStore, raw_token: &str, info: TokenInfo) {
         let blob = {
-            let map = self.tokens.lock_recover();
+            let now = std::time::SystemTime::now();
+            let mut map = self.tokens.lock_recover();
+            map.retain(|_, held| held.expires_at > now);
+            map.insert(hash_token(raw_token), info);
             serialize_tokens(&map)
         };
-        let mut store = self.store.lock_recover();
-        if let Err(e) = store.persist_tokens(&blob) {
-            tracing::warn!(error = %e, "failed to persist token table");
+        if self.token_persist {
+            if let Err(e) = accounts.persist_tokens(&blob) {
+                tracing::warn!(error = %e, "failed to persist token table");
+            }
         }
     }
 
-    /// Restore the token table from the store on startup (DH-3).  Expired
-    /// entries are dropped during parse.  No-op when `token_persist` is off or
-    /// no table was ever written.
+    /// Revoke every token `gone(hash, info)` names.  Persisted before it takes
+    /// effect: on `Err` nothing is revoked, and no token comes back with a
+    /// restart after `Ok`.
+    fn revoke_tokens(
+        &self,
+        accounts: &mut AccountStore,
+        gone: impl Fn(&str, &TokenInfo) -> bool,
+    ) -> crate::Result<()> {
+        let mut left = self.tokens.lock_recover().clone();
+        left.retain(|hash, info| !gone(hash, info));
+        if self.token_persist {
+            accounts.persist_tokens(&serialize_tokens(&left))?;
+        }
+        *self.tokens.lock_recover() = left;
+        Ok(())
+    }
+
+    /// Resolve the account a request belongs to, by its account or channel
+    /// token; `None` without a valid one.
+    fn caller(&self, headers: &HeaderMap) -> Option<String> {
+        if let Some(info) = authed_token(self, headers) {
+            return Some(info.account);
+        }
+        Some(self.channels.token(bearer(headers)?)?.account().to_owned())
+    }
+
+    /// Start collecting the body of a request to `path`.  Without a valid token
+    /// only a short one is kept; a longer one is read and dropped, and the
+    /// answer is the one the route gives without a token.
+    fn collect_body(&self, path: &str, headers: &HeaderMap) -> BodyCollector<'_> {
+        if self.caller(headers).is_some() {
+            return BodyCollector::new(&self.bodies, MAX_BODY_BYTES, StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let open = path == "/v1/register" || path.starts_with("/v1/auth/") || path.starts_with("/v1/recovery-auth/");
+        let refusal = if open { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::UNAUTHORIZED };
+        BodyCollector::new(&self.bodies, MAX_ANONYMOUS_BODY, refusal)
+    }
+
+    /// The handler permits of `account`.
+    fn handlers_of(&self, account: &str) -> Arc<Semaphore> {
+        let mut held = self.account_handlers.lock_recover();
+        if let Some(permits) = held.get(account) {
+            return Arc::clone(permits);
+        }
+        if held.len() >= 1024 {
+            // Only those a request holds are in use.
+            held.retain(|_, permits| Arc::strong_count(permits) > 1);
+        }
+        let permits = Arc::new(Semaphore::new(MAX_ACCOUNT_HANDLERS));
+        held.insert(account.to_owned(), Arc::clone(&permits));
+        permits
+    }
+
+    /// Restore the token table from the account store on startup (DH-3).
+    /// Expired entries are dropped during parse.  No-op when `token_persist` is
+    /// off or no table was ever written.
     fn restore_tokens(&self) {
         if !self.token_persist {
             return;
         }
         let blob = {
-            let store = self.store.lock_recover();
-            match store.load_tokens() {
+            let accounts = self.accounts.lock_recover();
+            match accounts.load_tokens() {
                 Ok(Some(b)) => b,
                 Ok(None) => return,
                 Err(e) => {
@@ -491,7 +654,9 @@ impl AppState {
         bucket.check_and_consume()
     }
 
-    /// Check and consume one token from the per-account transport bucket.
+    /// Check and consume one token from the per-account bucket (applied to
+    /// requests carrying a password-scoped bearer token; see
+    /// [`check_token_rate`](Self::check_token_rate)).
     ///
     /// Returns `true` if the request is within the rate limit (allowed),
     /// `false` if the bucket is empty (should be rejected with 429).
@@ -499,7 +664,7 @@ impl AppState {
     /// Before inserting a new key the map is opportunistically swept of idle
     /// (full-capacity) buckets.  If the map is still at [`MAX_RATE_KEYS`] after
     /// sweeping, the new account is rejected with 429 (fail-closed).
-    fn check_account_rate(&self, account: &str) -> bool {
+    pub(crate) fn check_account_rate(&self, account: &str) -> bool {
         let mut map = self.rate_account.lock_recover();
         if !evict_idle_and_check_cap(&mut map, account, MAX_RATE_KEYS) {
             return false;
@@ -513,21 +678,85 @@ impl AppState {
         bucket.check_and_consume()
     }
 
-    /// Flush and checkpoint the underlying store.
+    /// Per-account rate limit by token scope.
     ///
-    /// Called on graceful shutdown after all request handling has stopped.
-    /// Holds the store mutex for the duration.
-    pub fn checkpoint(&self) -> crate::Result<()> {
-        self.store.lock_recover().checkpoint()
+    /// A password-scoped token consumes from the account's bucket
+    /// ([`check_account_rate`](Self::check_account_rate)).  A recovery-scoped
+    /// token is exempt: otherwise anyone holding a password-scoped token could
+    /// drain the bucket and lock the recovery flow out with 429.  The recovery
+    /// path stays bounded by the per-IP limit on its SRP steps.
+    ///
+    /// Returns `true` if the request is allowed.
+    fn check_token_rate(&self, info: &TokenInfo) -> bool {
+        match info.scope {
+            TokenScope::Password => self.check_account_rate(&info.account),
+            TokenScope::Recovery => true,
+        }
     }
 
-    /// TEST-ONLY: scan every stored byte across ALL accounts (crosses the
-    /// per-account isolation boundary on purpose) to assert no plaintext marker
-    /// leaked into the store.  Never part of the production request surface.
+    /// Run `f` with the copy the reading client keeps for `account`: `None`
+    /// when the server has no reading client or the account switched it off.
+    /// The switch stays as it is until `f` returns.  A read error of the switch
+    /// is `Err`, never taken as "off".
+    pub(crate) fn with_reader<R>(
+        &self,
+        account: &str,
+        f: impl FnOnce(Option<AccountCopy<'_>>) -> R,
+    ) -> crate::Result<R> {
+        let Some(reader) = &self.reader else {
+            return Ok(f(None));
+        };
+        let gate = reader.gate(account);
+        reader.with_copy(&gate, || self.accounts.lock_recover().reader_id(account), f)
+    }
+
+    /// Switch the reading client of `account` on or off.
+    fn switch_reader(&self, reader: &Reader, account: &str, on: bool) -> crate::Result<Option<ReaderId>> {
+        let gate: Arc<Gate> = reader.gate(account);
+        let stored = || self.accounts.lock_recover().reader_id(account);
+        // A value that does not decode names no copy; switching replaces it.
+        let load = || {
+            Ok(stored().unwrap_or_else(|e| {
+                tracing::error!(error = %e, "reading client: switch unreadable, replaced");
+                None
+            }))
+        };
+        let store = || self.accounts.lock_recover().set_reader(account, on);
+        reader.switch(account, &gate, load, store, on)
+    }
+
+    /// Flush and checkpoint the account store and the reading client's store.
+    ///
+    /// Called on graceful shutdown after all request handling has stopped.
+    /// Holds each store's mutex for the duration of its checkpoint.  The two
+    /// checkpoints run independently: a failure of one does not skip the
+    /// other.  Every failure is returned, together in one
+    /// [`SyncError::Io`].
+    pub fn checkpoint(&self) -> crate::Result<()> {
+        let accounts = self.accounts.lock_recover().checkpoint();
+        let reader = match &self.reader {
+            Some(reader) => reader.checkpoint(),
+            None => Ok(()),
+        };
+        let failures: Vec<String> = [("account store", accounts), ("reading client", reader)]
+            .into_iter()
+            .filter_map(|(what, result)| result.err().map(|e| format!("{what}: {e}")))
+            .collect();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(SyncError::Io(format!("checkpoint failed: {}", failures.join("; "))))
+        }
+    }
+
+    /// TEST-ONLY: scan every stored byte of the account container across ALL
+    /// accounts (crosses the per-account isolation boundary on purpose) to
+    /// assert no plaintext marker leaked into it.  Never part of the production
+    /// request surface.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn contains_marker(&self, marker: &[u8]) -> bool {
-        let store = self.store.lock_recover();
-        store.contains_bytes(marker)
+        let accounts = self.accounts.lock_recover();
+        accounts.contains_bytes(marker)
     }
 
     /// TEST-ONLY: return `true` if the given bearer token is still present in
@@ -574,11 +803,9 @@ pub type Shared = Arc<AppState>;
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-/// Maximum accepted request-body size (16 MiB).
-///
-/// 4 MiB max fragment (sfs-core `MAX_FRAGSIZE_EXP=22`) × headroom for the AEAD
-/// tag, length-prefix framing, and future fragment-size growth.
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+// Maximum accepted request-body size (16 MiB); defined in `config` next to
+// the ring limits it also caps.
+pub(crate) use crate::config::MAX_BODY_BYTES;
 
 // ── Shared request dispatch ──────────────────────────────────────────────────
 
@@ -588,15 +815,19 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Returns `(status_code, response_headers, body_bytes)`.  The caller is
 /// responsible for stitching these into the appropriate protocol response.
 ///
-/// **Note:** `path` is the URL path only (e.g. `/v1/units`); `query` is the
+/// **Note:** `path` is the URL path only (e.g. `/v1/wrapped`); `query` is the
 /// raw query string (without the `?`), if any.
+///
+/// A ring read waits here, without a thread.  Every other request works on
+/// files and runs on a blocking thread, at most `MAX_HANDLERS` at once and
+/// `MAX_ACCOUNT_HANDLERS` per account; the others wait their turn.
 pub async fn dispatch(
     method: &Method,
     path: &str,
-    _query: Option<&str>,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: Bytes,
-    state: &AppState,
+    state: &Shared,
     peer_ip: IpAddr,
 ) -> (StatusCode, HeaderMap, Vec<u8>) {
     // ── Observability (DH-2): no auth, no rate-limit, aggregate-only ─────────
@@ -604,7 +835,10 @@ pub async fn dispatch(
     // inflate request metrics.
     match (method, path) {
         (&Method::GET, "/healthz") => return plain_text_ok("ok\n"),
-        (&Method::GET, "/readyz") => return readiness(state),
+        (&Method::GET, "/readyz") => {
+            let state = Arc::clone(state);
+            return on_a_thread(move || readiness(&state)).await;
+        }
         (&Method::GET, "/metrics") => {
             return if state.metrics_enabled {
                 metrics_text(state)
@@ -615,8 +849,22 @@ pub async fn dispatch(
         _ => {}
     }
 
-    let (status, resp_headers, body) =
-        dispatch_inner(method, path, headers, body, state, peer_ip).await;
+    let (status, resp_headers, body) = if crate::relay::is_ring_read(method, path) {
+        crate::relay::read_ring(path, query, headers, state).await
+    } else {
+        let account_permit = match state.caller(headers) {
+            Some(account) => state.handlers_of(&account).acquire_owned().await.ok(),
+            None => None,
+        };
+        let permit = Arc::clone(&state.handlers).acquire_owned().await.ok();
+        let (method, path, headers) = (method.clone(), path.to_owned(), headers.clone());
+        let state = Arc::clone(state);
+        on_a_thread(move || {
+            let _permits = (account_permit, permit);
+            dispatch_blocking(&method, &path, &headers, body, &state, peer_ip)
+        })
+        .await
+    };
 
     // Centralized aggregate counters (no per-account/per-IP data).
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -633,6 +881,17 @@ pub async fn dispatch(
     (status, resp_headers, body)
 }
 
+/// Run a handler on a blocking thread.  One that panics answers 500.
+async fn on_a_thread<F>(handler: F) -> (StatusCode, HeaderMap, Vec<u8>)
+where
+    F: FnOnce() -> (StatusCode, HeaderMap, Vec<u8>) + Send + 'static,
+{
+    tokio::task::spawn_blocking(handler).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "request handler failed");
+        plain_err(StatusCode::INTERNAL_SERVER_ERROR, "")
+    })
+}
+
 /// Plain-text 200 OK (for `/healthz`).
 fn plain_text_ok(body: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut h = HeaderMap::new();
@@ -643,12 +902,13 @@ fn plain_text_ok(body: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
     (StatusCode::OK, h, body.as_bytes().to_vec())
 }
 
-/// Readiness probe: exercise the store read path cheaply.  `200` when the store
-/// answers, `503` otherwise.  Uses a lookup for a reserved never-registered
-/// account so it neither mutates state nor reveals any real account.
+/// Readiness probe: exercise the account-store read path cheaply.  `200` when
+/// the store answers, `503` otherwise.  Uses a lookup for a reserved
+/// never-registered account so it neither mutates state nor reveals any real
+/// account.
 fn readiness(state: &AppState) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let store = state.store.lock_recover();
-    match store.get_credentials("\u{0}readyz-probe") {
+    let accounts = state.accounts.lock_recover();
+    match accounts.get_credentials("\u{0}readyz-probe") {
         Ok(_) => plain_text_ok("ready\n"),
         Err(_) => plain_err(StatusCode::SERVICE_UNAVAILABLE, ""),
     }
@@ -698,7 +958,8 @@ fn metrics_text(state: &AppState) -> (StatusCode, HeaderMap, Vec<u8>) {
     (StatusCode::OK, h, out.into_bytes())
 }
 
-async fn dispatch_inner(
+/// Serve every request but ring reads.
+fn dispatch_blocking(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -716,16 +977,19 @@ async fn dispatch_inner(
             if !state.check_ip_rate(peer_ip) {
                 return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
             }
+            if !state.registration {
+                return plain_err(StatusCode::FORBIDDEN, "registration is off");
+            }
             let Some(req) = wire::parse_register(&body) else {
                 return plain_err(StatusCode::BAD_REQUEST, "malformed register body");
             };
-            let mut store = state.store.lock_recover();
+            let mut accounts = state.accounts.lock_recover();
             // Insert-only: refuse to overwrite an existing account.  An
             // unauthenticated register that clobbered an existing verifier would
             // be an account-takeover vector.  Existing accounts must change
             // credentials via the authenticated `/v1/credential-update` path.
             // (First-time signup of a *fresh* account stays open — normal.)
-            let registered = match store.register(&req.account, &req.salt, &req.verifier) {
+            let registered = match accounts.register(&req.account, &req.salt, &req.verifier) {
                 Ok(r) => r,
                 Err(_) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error"),
             };
@@ -733,130 +997,19 @@ async fn dispatch_inner(
                 return plain_err(StatusCode::CONFLICT, "account already exists");
             }
             if let Some(wrapped) = req.wrapped {
-                if store.put_wrapped_key(&req.account, wrapped).is_err() {
+                if accounts.put_wrapped_key(&req.account, wrapped).is_err() {
                     return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error");
                 }
             }
             empty_ok()
         }
 
-        (&Method::POST, "/v1/auth/step1") => {
-            if !state.check_ip_rate(peer_ip) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some((account, a_hex)) = wire::parse_step1(&body) else {
-                return plain_err(StatusCode::BAD_REQUEST, "malformed step1 body");
-            };
-            let (salt, verifier) = {
-                let store = state.store.lock_recover();
-                match store.get_credentials(&account) {
-                    Ok(Some((s, v))) => (s, v),
-                    Ok(None) => return plain_err(StatusCode::UNAUTHORIZED, ""),
-                    Err(_) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error"),
-                }
-            };
-            let session = match SrpServerSession::new(&salt, &verifier) {
-                Ok(s) => s,
-                Err(_) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "srp error"),
-            };
-            let b_hex = session.step1();
-            let _ = a_hex;
-            state
-                .pending
-                .lock_recover()
-                .insert(account.clone(), session);
-            bin_ok(wire::frame_step1_resp(&salt, &b_hex))
-        }
-
-        (&Method::POST, "/v1/auth/step2") => {
-            if !state.check_ip_rate(peer_ip) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some((account, a_hex, m1)) = wire::parse_step2(&body) else {
-                return plain_err(StatusCode::BAD_REQUEST, "malformed step2 body");
-            };
-            let session = {
-                let mut pending = state.pending.lock_recover();
-                match pending.remove(&account) {
-                    Some(s) => s,
-                    None => return plain_err(StatusCode::UNAUTHORIZED, ""),
-                }
-            };
-            let m2 = match session.step2(&a_hex, &m1) {
-                Ok(m2) => m2,
-                Err(_) => return plain_err(StatusCode::UNAUTHORIZED, ""),
-            };
-            let token = mint_token();
-            state.insert_token(
-                &token,
-                TokenInfo {
-                    account,
-                    scope: TokenScope::Password,
-                    expires_at: token_expiry(state.token_ttl_secs),
-                },
-            );
-            bin_ok(wire::frame_step2_resp(&m2, &token))
-        }
+        (&Method::POST, "/v1/auth/step1") => start_handshake(state, TokenScope::Password, &body, peer_ip),
+        (&Method::POST, "/v1/auth/step2") => finish_handshake(state, TokenScope::Password, &body, peer_ip),
 
         // ── Recovery-scoped auth (code-authenticated, never the password) ────
-
-        (&Method::POST, "/v1/recovery-auth/step1") => {
-            if !state.check_ip_rate(peer_ip) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some((account, a_hex)) = wire::parse_step1(&body) else {
-                return plain_err(StatusCode::BAD_REQUEST, "malformed recovery step1 body");
-            };
-            let (salt, verifier) = {
-                let store = state.store.lock_recover();
-                match store.get_recovery_credentials(&account) {
-                    Ok(Some((s, v))) => (s, v),
-                    Ok(None) => return plain_err(StatusCode::UNAUTHORIZED, ""),
-                    Err(_) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error"),
-                }
-            };
-            let session = match SrpServerSession::new(&salt, &verifier) {
-                Ok(s) => s,
-                Err(_) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "srp error"),
-            };
-            let b_hex = session.step1();
-            let _ = a_hex;
-            state
-                .pending_recovery
-                .lock_recover()
-                .insert(account.clone(), session);
-            bin_ok(wire::frame_step1_resp(&salt, &b_hex))
-        }
-
-        (&Method::POST, "/v1/recovery-auth/step2") => {
-            if !state.check_ip_rate(peer_ip) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some((account, a_hex, m1)) = wire::parse_step2(&body) else {
-                return plain_err(StatusCode::BAD_REQUEST, "malformed recovery step2 body");
-            };
-            let session = {
-                let mut pending = state.pending_recovery.lock_recover();
-                match pending.remove(&account) {
-                    Some(s) => s,
-                    None => return plain_err(StatusCode::UNAUTHORIZED, ""),
-                }
-            };
-            let m2 = match session.step2(&a_hex, &m1) {
-                Ok(m2) => m2,
-                Err(_) => return plain_err(StatusCode::UNAUTHORIZED, ""),
-            };
-            let token = mint_token();
-            state.insert_token(
-                &token,
-                TokenInfo {
-                    account,
-                    scope: TokenScope::Recovery,
-                    expires_at: token_expiry(state.token_ttl_secs),
-                },
-            );
-            bin_ok(wire::frame_step2_resp(&m2, &token))
-        }
+        (&Method::POST, "/v1/recovery-auth/step1") => start_handshake(state, TokenScope::Recovery, &body, peer_ip),
+        (&Method::POST, "/v1/recovery-auth/step2") => finish_handshake(state, TokenScope::Recovery, &body, peer_ip),
 
         // ── Recovery credential upload (authenticated; sets the recovery
         //    verifier derived from the recovery code) ──────────────────────────
@@ -866,14 +1019,26 @@ async fn dispatch_inner(
             let Some(account) = authed_account(state, headers) else {
                 return plain_err(StatusCode::UNAUTHORIZED, "");
             };
+            if !state.check_account_rate(&account) {
+                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+            }
             let Some((salt, verifier)) = wire::parse_salt_verifier(&body) else {
                 return plain_err(StatusCode::BAD_REQUEST, "malformed recovery-credential body");
             };
-            let mut store = state.store.lock_recover();
-            if store.put_recovery_credentials(&account, &salt, &verifier).is_err() {
+            let mut accounts = state.accounts.lock_recover();
+            if accounts.put_recovery_credentials(&account, &salt, &verifier).is_err() {
                 return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error");
             }
-            empty_ok()
+            // What the replaced code opened ends with it.
+            state.recovery_handshakes.lock_recover().forget(&account);
+            let of_old_code = |_: &str, t: &TokenInfo| t.account == account && t.scope == TokenScope::Recovery;
+            match state.revoke_tokens(&mut accounts, of_old_code) {
+                Ok(()) => empty_ok(),
+                Err(e) => {
+                    tracing::error!(error = %e, "recovery credential replaced, tokens not revoked");
+                    plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error")
+                }
+            }
         }
 
         // ── Credential update (authenticated; replaces the password SRP
@@ -885,67 +1050,78 @@ async fn dispatch_inner(
             let Some(token_info) = authed_token(state, headers) else {
                 return plain_err(StatusCode::UNAUTHORIZED, "");
             };
-            let account = token_info.account.clone();
-            let is_recovery = token_info.scope == TokenScope::Recovery;
+            // Password scope only; a recovery-scoped reset is exempt.
+            if !state.check_token_rate(&token_info) {
+                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+            }
             let Some(req) = wire::parse_credential_update(&body) else {
                 return plain_err(StatusCode::BAD_REQUEST, "malformed credential-update body");
             };
-            let mut store = state.store.lock_recover();
+            let account = &token_info.account;
+            let mut accounts = state.accounts.lock_recover();
             // The account must already exist (update, not create).
-            let exists = match store.account_exists(&account) {
-                Ok(e) => e,
+            match accounts.account_exists(account) {
+                Ok(true) => {}
+                Ok(false) => return plain_err(StatusCode::NOT_FOUND, ""),
                 Err(_) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error"),
-            };
-            if !exists {
-                return plain_err(StatusCode::NOT_FOUND, "");
             }
-            if store.update_credentials(&account, &req.salt, &req.verifier).is_err() {
+            if accounts.update_credentials(account, &req.salt, &req.verifier).is_err() {
                 return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error");
             }
-            if let Some(wrapped) = req.wrapped {
-                if store.put_wrapped_key(&account, wrapped).is_err() {
-                    return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error");
+            let wrapped = match req.wrapped {
+                Some(wrapped) => accounts.put_wrapped_key(account, wrapped),
+                None => Ok(()),
+            };
+            // Whoever logged in with the replaced password is out: every token
+            // of the account, its channel tokens and open handshakes.  Only the
+            // password-scoped token of this request stays; a recovery-scoped
+            // one is good for a single reset.
+            state.handshakes.lock_recover().forget(account);
+            state.recovery_handshakes.lock_recover().forget(account);
+            let own = bearer(headers).map(hash_token);
+            let revoked = state.revoke_tokens(&mut accounts, |hash, t| {
+                t.account == *account && !(t.scope == TokenScope::Password && own.as_deref() == Some(hash))
+            });
+            state.channels.revoke_tokens(account);
+            state.mediator.close(account);
+            match wrapped.and(revoked) {
+                Ok(()) => empty_ok(),
+                Err(e) => {
+                    tracing::error!(error = %e, "credential update incomplete");
+                    plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error")
                 }
             }
-            drop(store);
-            // Single-use revocation: a recovery-scoped token used for
-            // credential-update is revoked immediately after success so it
-            // cannot be replayed to perform a second reset.  A password-scoped
-            // token is NOT revoked — a logged-in user may change their password
-            // again with the same session token.
-            if is_recovery {
-                if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-                    if let Some(raw_token) = auth.strip_prefix("Bearer ") {
-                        state.revoke_token(raw_token);
-                    }
-                }
-            }
-            empty_ok()
         }
 
         (&Method::GET, "/v1/wrapped") => {
             let Some(account) = authed_account(state, headers) else {
                 return plain_err(StatusCode::UNAUTHORIZED, "");
             };
-            let store = state.store.lock_recover();
-            match store.get_wrapped_key(&account) {
+            if !state.check_account_rate(&account) {
+                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+            }
+            let accounts = state.accounts.lock_recover();
+            match accounts.get_wrapped_key(&account) {
                 Ok(Some(blob)) => bin_ok(blob),
                 Ok(None) => plain_err(StatusCode::NOT_FOUND, ""),
                 Err(_) => plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error"),
             }
         }
 
-        // ── Recovery blob (T9): PUT/GET /v1/recovery ─────────────────────
+        // ── Recovery blob: PUT/GET /v1/recovery ──────────────────────────
 
         (&Method::PUT, "/v1/recovery") => {
             let Some(account) = authed_account(state, headers) else {
                 return plain_err(StatusCode::UNAUTHORIZED, "");
             };
+            if !state.check_account_rate(&account) {
+                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+            }
             if body.len() > MAX_BODY_BYTES {
                 return plain_err(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
             }
-            let mut store = state.store.lock_recover();
-            if store.put_recovery_blob(&account, body.to_vec()).is_err() {
+            let mut accounts = state.accounts.lock_recover();
+            if accounts.put_recovery_blob(&account, body.to_vec()).is_err() {
                 return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error");
             }
             empty_ok()
@@ -954,474 +1130,169 @@ async fn dispatch_inner(
         (&Method::GET, "/v1/recovery") => {
             // A recovery-scoped token (the whole point of recovery) OR a
             // password-scoped token may read the recovery blob.
-            let Some(account) = authed_account_any_scope(state, headers) else {
+            let Some(token_info) = authed_token(state, headers) else {
                 return plain_err(StatusCode::UNAUTHORIZED, "");
             };
-            let store = state.store.lock_recover();
-            match store.get_recovery_blob(&account) {
+            // Password scope only; a recovery-scoped read is exempt.
+            if !state.check_token_rate(&token_info) {
+                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+            }
+            let accounts = state.accounts.lock_recover();
+            match accounts.get_recovery_blob(&token_info.account) {
                 Ok(Some(blob)) => bin_ok(blob),
                 Ok(None) => plain_err(StatusCode::NOT_FOUND, ""),
                 Err(_) => plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error"),
             }
         }
 
-        // ── Transport (block, record, vv, units, have) ────────────────────
-
-        // PUT /v1/block/:uuid/:frag/:version
-        (&Method::PUT, p) if p.starts_with("/v1/block/") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some((uuid, frag, version)) = parse_block_path(p) else {
-                return plain_err(StatusCode::BAD_REQUEST, "bad path");
-            };
-            if body.len() > MAX_BODY_BYTES {
-                return plain_err(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
-            }
-            // `x-sfs-overwrite: 1` selects the SOLE sanctioned same-version
-            // overwrite (re-cipher backend refresh); absent → insert-if-absent.
-            let overwrite = headers
-                .get("x-sfs-overwrite")
-                .map(|v| v.as_bytes() == b"1")
-                .unwrap_or(false);
-            let mut store = state.store.lock_recover();
-            let res = if overwrite {
-                store.overwrite_block(&account, uuid, frag, version, body.to_vec())
-            } else {
-                store.put_block(&account, uuid, frag, version, body.to_vec())
-            };
-            match res {
-                Ok(()) => empty_ok(),
-                Err(e) => sync_err(e),
-            }
+        // ── Reading client switch ──────────────────────────────────
+        (&Method::PUT, "/v1/reader") | (&Method::GET, "/v1/reader") => {
+            reader_switch(method, headers, &body, state)
         }
 
-        // GET /v1/block/:uuid/:frag/:version
-        (&Method::GET, p) if p.starts_with("/v1/block/") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some((uuid, frag, version)) = parse_block_path(p) else {
-                return plain_err(StatusCode::BAD_REQUEST, "bad path");
-            };
-            let store = state.store.lock_recover();
-            match store.get_block(&account, uuid, frag, version) {
-                Ok(ct) => bin_ok(ct),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // POST /v1/blocks-put — batched insert-if-absent of many blocks in one
-        // request (Transport::put_blocks).  Body: wire::frame_block_puts.
-        (&Method::POST, "/v1/blocks-put") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            if body.len() > MAX_BODY_BYTES {
-                return plain_err(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
-            }
-            let Some(blocks) = wire::parse_block_puts(&body) else {
-                return plain_err(StatusCode::BAD_REQUEST, "bad block batch");
-            };
-            let mut store = state.store.lock_recover();
-            match apply_block_puts(blocks, |uuid, frag, version, ct| {
-                store.put_block(&account, uuid, frag, version, ct)
-            }) {
-                Ok(()) => empty_ok(),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // POST /v1/blocks-get — batched fetch of many blocks in one request
-        // (Transport::get_blocks).  Body: wire::frame_block_keys.  Response:
-        // wire::frame_blobs, one blob per key in order, EMPTY for a missing
-        // block (a framed block always carries a ≥2-byte suite prefix, so an
-        // empty blob is an unambiguous "absent" sentinel).
-        (&Method::POST, "/v1/blocks-get") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            if body.len() > MAX_BODY_BYTES {
-                return plain_err(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
-            }
-            let Some(keys) = wire::parse_block_keys(&body) else {
-                return plain_err(StatusCode::BAD_REQUEST, "bad block batch");
-            };
-            let store = state.store.lock_recover();
-            match collect_block_gets(keys, |uuid, frag, version| {
-                match store.get_block(&account, uuid, frag, version) {
-                    Ok(ct) => Ok(Some(ct)),
-                    Err(SyncError::NotFound) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            }) {
-                Ok(blobs) => bin_ok(wire::frame_blobs(&blobs)),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // PUT /v1/record/:uuid
-        (&Method::PUT, p) if p.starts_with("/v1/record/") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some(uuid) = parse_uuid_path(p, "/v1/record/") else {
-                return plain_err(StatusCode::BAD_REQUEST, "bad uuid");
-            };
-            let Some(vv) = vv_from_headers(headers) else {
-                return plain_err(StatusCode::BAD_REQUEST, "missing/invalid X-Sfs-VV header");
-            };
-            if body.len() > MAX_BODY_BYTES {
-                return plain_err(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
-            }
-
-            // Enforcement: when ON, verify the cleartext trailer against the account's
-            // stored Writer-Set.  Strip the trailer and store only the bare projection.
-            // When OFF, store the body as-is (opaque blob; no server parsing).
-            if state.enforce_writer_signatures {
-                let ws_blob = {
-                    let store = state.store.lock_recover();
-                    match store.get_writer_set(&account) {
-                        Ok(Some(blob)) => blob,
-                        Ok(None) => {
-                            return plain_err(
-                                StatusCode::FORBIDDEN,
-                                "enforcement on but no writer set stored for this account",
-                            );
-                        }
-                        Err(_) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error"),
-                    }
-                };
-                let ws = match sfs_core::version::WriterSet::open(&ws_blob) {
-                    Ok(ws) => ws,
-                    Err(_) => {
-                        return plain_err(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "stored writer set is invalid",
-                        );
-                    }
-                };
-                if sfs_core::version::verify_trailer::verify_record_trailer(&body, &ws).is_err() {
-                    return plain_err(StatusCode::FORBIDDEN, "record signature verification failed");
-                }
-                // Verification passed: strip the trailer and store only the bare projection.
-                // Wire: proj_len:u32LE(4) | projection(proj_len) | trailer
-                // verify_record_trailer already checked that proj_len fits in body.
-                let proj_len =
-                    u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-                let projection = body[4..4 + proj_len].to_vec();
-                // Bind the URL-path uuid to the (signature-covered) projection uuid so a
-                // validly-signed projection for uuid V cannot be mis-filed under URL slot U.
-                // verify_record_trailer already proved projection[0..16] == the signed
-                // trailer uuid; require it to also equal the storage key.
-                if projection.len() < 16 || projection[0..16] != uuid {
-                    return plain_err(
-                        StatusCode::FORBIDDEN,
-                        "record uuid does not match request path",
-                    );
-                }
-                // H2 — bind the frontier VV to the signed Content-stream VV (Sub-6).
-                // Extract the signing_payload from the already-verified framed blob and
-                // require the X-Sfs-VV header to equal the VV the member actually signed.
-                // Prevents forging a high VV header to evict legitimate frontier records.
-                // Every slice access uses `get` — never panics on attacker-supplied input.
-                //
-                // Wire: proj_len:u32(4) | projection(proj_len) | writer_pubkey(32) |
-                //       signature(64) | payload_len:u32(4) | signing_payload
-                // Offset of payload_len field = 4 + proj_len + 32 + 64 = 4 + proj_len + 96.
-                let plen_off =
-                    match 4usize.checked_add(proj_len).and_then(|o| o.checked_add(96)) {
-                        Some(o) => o,
-                        None => {
-                            return plain_err(
-                                StatusCode::FORBIDDEN,
-                                "record VV does not match signed payload",
-                            )
-                        }
-                    };
-                let plen_end = match plen_off.checked_add(4) {
-                    Some(e) => e,
-                    None => {
-                        return plain_err(
-                            StatusCode::FORBIDDEN,
-                            "record VV does not match signed payload",
-                        )
-                    }
-                };
-                let signing_payload = body.get(plen_off..plen_end).and_then(|b| {
-                    let pl = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
-                    plen_end.checked_add(pl).and_then(|end| body.get(plen_end..end))
-                });
-                let signing_payload = match signing_payload {
-                    Some(s) => s,
-                    None => {
-                        return plain_err(
-                            StatusCode::FORBIDDEN,
-                            "record VV does not match signed payload",
-                        )
-                    }
-                };
-                let parsed = match sfs_core::unit::parse_signing_payload(signing_payload) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        return plain_err(
-                            StatusCode::FORBIDDEN,
-                            "record VV does not match signed payload",
-                        )
-                    }
-                };
-                let content_sig = match parsed.content {
-                    Some(cs) => cs,
-                    None => {
-                        return plain_err(
-                            StatusCode::FORBIDDEN,
-                            "enforced record must carry a Content stream",
-                        )
-                    }
-                };
-                if vv.to_bytes() != content_sig.vv_bytes {
-                    return plain_err(
-                        StatusCode::FORBIDDEN,
-                        "record VV does not match signed payload",
-                    );
-                }
-                let mut store = state.store.lock_recover();
-                return match store.put_record(&account, uuid, vv, projection) {
-                    Ok(()) => empty_ok(),
-                    Err(e) => sync_err(e),
-                };
-            }
-
-            // Enforcement OFF: store the body as-is (opaque; no server parsing).
-            let mut store = state.store.lock_recover();
-            match store.put_record(&account, uuid, vv, body.to_vec()) {
-                Ok(()) => empty_ok(),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // GET /v1/records/:uuid
-        (&Method::GET, p) if p.starts_with("/v1/records/") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some(uuid) = parse_uuid_path(p, "/v1/records/") else {
-                return plain_err(StatusCode::BAD_REQUEST, "bad uuid");
-            };
-            let store = state.store.lock_recover();
-            match store.get_records(&account, uuid) {
-                Ok(blobs) => bin_ok(wire::frame_blobs(&blobs)),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // GET /v1/records  (list)
-        (&Method::GET, "/v1/records") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let store = state.store.lock_recover();
-            match store.list_records(&account) {
-                Ok(uuids) => bin_ok(wire::frame_uuids(&uuids)),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // GET /v1/have/:uuid
-        (&Method::GET, p) if p.starts_with("/v1/have/") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some(uuid) = parse_uuid_path(p, "/v1/have/") else {
-                return plain_err(StatusCode::BAD_REQUEST, "bad uuid");
-            };
-            let store = state.store.lock_recover();
-            match store.have(&account, uuid) {
-                Ok(vv) => bin_ok(vv.to_bytes()),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // PUT /v1/vv/:uuid
-        (&Method::PUT, p) if p.starts_with("/v1/vv/") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some(uuid) = parse_uuid_path(p, "/v1/vv/") else {
-                return plain_err(StatusCode::BAD_REQUEST, "bad uuid");
-            };
-            let Ok(vv) = VersionVector::from_bytes(&body) else {
-                return plain_err(StatusCode::BAD_REQUEST, "bad vv body");
-            };
-            let mut store = state.store.lock_recover();
-            match store.set_vv(&account, uuid, vv) {
-                Ok(()) => empty_ok(),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // GET /v1/units
-        (&Method::GET, "/v1/units") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let store = state.store.lock_recover();
-            match store.list_units(&account) {
-                Ok(units) => bin_ok(wire::frame_units(&units)),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // ── Capability exchange ───────────────────────────────────────────
-
-        // PUT /v1/caps — publish this peer's ranked CapSet for the account.
-        // Body: peer_id (length-prefixed) + ranked-capset framing.
-        // Account derived from bearer token; NEVER from body.
-        (&Method::PUT, "/v1/caps") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some(req) = wire::parse_put_caps(&body) else {
-                return plain_err(StatusCode::BAD_REQUEST, "malformed caps body");
-            };
-            let mut store = state.store.lock_recover();
-            match store.put_caps(&account, &req.peer_id, &req.caps) {
-                Ok(()) => empty_ok(),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // GET /v1/caps — fetch all peers' ranked CapSets for the account.
-        // Returns framed list of (peer_id, ranked_caps).
-        (&Method::GET, "/v1/caps") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let store = state.store.lock_recover();
-            match store.get_caps(&account) {
-                Ok(entries) => bin_ok(wire::frame_caps_list(&entries)),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // PUT /v1/writerset — store sealed Writer-Set blob for the account.
-        (&Method::PUT, "/v1/writerset") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            if body.len() > MAX_BODY_BYTES {
-                return plain_err(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
-            }
-            let mut store = state.store.lock_recover();
-            match store.put_writer_set(&account, body.to_vec()) {
-                Ok(()) => empty_ok(),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // GET /v1/writerset — retrieve sealed Writer-Set blob for the account.
-        (&Method::GET, "/v1/writerset") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let store = state.store.lock_recover();
-            match store.get_writer_set(&account) {
-                Ok(Some(blob)) => bin_ok(blob),
-                Ok(None) => plain_err(StatusCode::NOT_FOUND, ""),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // PUT /v1/keygrant/<grantee-hex> — store a sealed key-grant blob
-        // addressed to the 32-byte X25519 public key encoded as 64 hex chars.
-        (&Method::PUT, p) if p.starts_with("/v1/keygrant/") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some(grantee_pub) = parse_grantee_hex(p) else {
-                return plain_err(
-                    StatusCode::BAD_REQUEST,
-                    "bad grantee hex (need 64 hex chars = 32 bytes)",
-                );
-            };
-            if body.len() > MAX_BODY_BYTES {
-                return plain_err(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
-            }
-            let mut store = state.store.lock_recover();
-            match store.put_key_grant(&account, &grantee_pub, body.to_vec()) {
-                Ok(()) => empty_ok(),
-                Err(e) => sync_err(e),
-            }
-        }
-
-        // GET /v1/keygrant/<grantee-hex> — retrieve sealed key-grant blob or 404.
-        (&Method::GET, p) if p.starts_with("/v1/keygrant/") => {
-            let Some(account) = authed_account(state, headers) else {
-                return plain_err(StatusCode::UNAUTHORIZED, "");
-            };
-            if !state.check_account_rate(&account) {
-                return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-            }
-            let Some(grantee_pub) = parse_grantee_hex(p) else {
-                return plain_err(
-                    StatusCode::BAD_REQUEST,
-                    "bad grantee hex (need 64 hex chars = 32 bytes)",
-                );
-            };
-            let store = state.store.lock_recover();
-            match store.get_key_grant(&account, &grantee_pub) {
-                Ok(Some(blob)) => bin_ok(blob),
-                Ok(None) => plain_err(StatusCode::NOT_FOUND, ""),
-                Err(e) => sync_err(e),
-            }
+        // ── Relay: channel join, ring and the reading client's data routes
+        //    (SaaS peering, F-A2..F-A6) ──────────────────────────────────────
+        (_, p) if p.starts_with("/v1/ch/") => {
+            crate::relay::dispatch_channel(method, p, headers, body, state)
         }
 
         _ => plain_err(StatusCode::NOT_FOUND, ""),
+    }
+}
+
+/// The account's stored salt and verifier for `scope`.
+fn credentials(
+    accounts: &AccountStore,
+    scope: TokenScope,
+    account: &str,
+) -> crate::Result<Option<(String, String)>> {
+    match scope {
+        TokenScope::Password => accounts.get_credentials(account),
+        TokenScope::Recovery => accounts.get_recovery_credentials(account),
+    }
+}
+
+impl AppState {
+    fn handshakes(&self, scope: TokenScope) -> &Mutex<Handshakes> {
+        match scope {
+            TokenScope::Password => &self.handshakes,
+            TokenScope::Recovery => &self.recovery_handshakes,
+        }
+    }
+}
+
+/// `POST /v1/auth/step1` and `/v1/recovery-auth/step1`: answer salt and B.
+fn start_handshake(
+    state: &AppState,
+    scope: TokenScope,
+    body: &[u8],
+    peer_ip: IpAddr,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    if !state.check_ip_rate(peer_ip) {
+        return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
+    let Some((account, a_hex)) = wire::parse_step1(body) else {
+        return plain_err(StatusCode::BAD_REQUEST, "malformed step1 body");
+    };
+    let found = credentials(&state.accounts.lock_recover(), scope, &account);
+    let (salt, verifier) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return plain_err(StatusCode::UNAUTHORIZED, ""),
+        Err(_) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error"),
+    };
+    let Ok(session) = SrpServerSession::new(&salt, &verifier) else {
+        return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "srp error");
+    };
+    let answer = wire::frame_step1_resp(&salt, &session.step1());
+    let handshake = Handshake { a: hash_token(&a_hex), started: Instant::now(), salt, verifier, session };
+    if !state.handshakes(scope).lock_recover().start(&account, handshake) {
+        return plain_err(StatusCode::SERVICE_UNAVAILABLE, "too many open handshakes");
+    }
+    bin_ok(answer)
+}
+
+/// `POST /v1/auth/step2` and `/v1/recovery-auth/step2`: check the client's
+/// proof, answer the server's and a token.
+fn finish_handshake(
+    state: &AppState,
+    scope: TokenScope,
+    body: &[u8],
+    peer_ip: IpAddr,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    if !state.check_ip_rate(peer_ip) {
+        return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
+    let Some((account, a_hex, m1)) = wire::parse_step2(body) else {
+        return plain_err(StatusCode::BAD_REQUEST, "malformed step2 body");
+    };
+    let Some(open) = state.handshakes(scope).lock_recover().take(&account, &hash_token(&a_hex)) else {
+        return plain_err(StatusCode::UNAUTHORIZED, "");
+    };
+    let Ok(m2) = open.session.step2(&a_hex, &m1) else {
+        return plain_err(StatusCode::UNAUTHORIZED, "");
+    };
+    // The proof is one for the credentials of step 1.  Replaced since, they
+    // open nothing; the lock keeps them until the token is in the table.
+    let mut accounts = state.accounts.lock_recover();
+    match credentials(&accounts, scope, &account) {
+        Ok(Some((salt, verifier))) if salt == open.salt && verifier == open.verifier => {}
+        Ok(_) => return plain_err(StatusCode::UNAUTHORIZED, ""),
+        Err(_) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error"),
+    }
+    let token = mint_token();
+    let info = TokenInfo { account, scope, expires_at: token_expiry(state.token_ttl_secs) };
+    state.insert_token(&mut accounts, &token, info);
+    bin_ok(wire::frame_step2_resp(&m2, &token))
+}
+
+/// `PUT /v1/reader` (body one byte: 1 on, 0 off) and `GET /v1/reader`
+/// (answer the byte 0, or the byte 1 and the copy's 16-byte id) for the
+/// token's account.
+///
+/// Switching off deletes the account's copy before the answer.
+///
+/// Password-scoped token (401), then the account's rate (429, via
+/// [`AppState::check_token_rate`]), then 501 when the server runs without
+/// `SFS_READER_PATH`.  A body other than one byte 0 or 1 is 400.
+fn reader_switch(
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    state: &AppState,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let Some(token_info) = authed_token(state, headers) else {
+        return plain_err(StatusCode::UNAUTHORIZED, "");
+    };
+    if token_info.scope != TokenScope::Password {
+        return plain_err(StatusCode::UNAUTHORIZED, "");
+    }
+    if !state.check_token_rate(&token_info) {
+        return plain_err(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
+    let Some(reader) = &state.reader else {
+        return plain_err(StatusCode::NOT_IMPLEMENTED, "no reading client (SFS_READER_PATH)");
+    };
+    let account = &token_info.account;
+    let result = if *method == Method::PUT {
+        let on = match body {
+            [0] => false,
+            [1] => true,
+            _ => return plain_err(StatusCode::BAD_REQUEST, "reader body must be one byte, 0 or 1"),
+        };
+        state.switch_reader(reader, account, on).map(|_| Vec::new())
+    } else {
+        state.with_reader(account, |copy| match copy {
+            Some(copy) => [&[1][..], &copy.id()].concat(),
+            None => vec![0],
+        })
+    };
+    match result {
+        Ok(answer) if answer.is_empty() => empty_ok(),
+        Ok(answer) => bin_ok(answer),
+        Err(e) => {
+            tracing::error!(error = %e, "reading client: switch failed");
+            plain_err(StatusCode::INTERNAL_SERVER_ERROR, "store error")
+        }
     }
 }
 
@@ -1445,30 +1316,6 @@ pub(crate) fn parse_uuid_path(path: &str, prefix: &str) -> Option<sfs_sync::Uuid
     // Strip any trailing components (there should be none, but be defensive).
     let uuid_hex = rest.split('/').next()?;
     wire::uuid_from_hex(uuid_hex)
-}
-
-/// Parse a 32-byte X25519 public key from a `/v1/keygrant/<grantee-hex>` path.
-///
-/// The `<grantee-hex>` segment must be exactly 64 lowercase hex characters
-/// (= 32 bytes).  Any other length or invalid hex character → `None` (→ 400).
-///
-/// Bounds-checked and panic-free: an invalid or truncated hex string returns
-/// `None` rather than panicking or producing a wrong-length array.
-fn parse_grantee_hex(path: &str) -> Option<[u8; 32]> {
-    let rest = path.strip_prefix("/v1/keygrant/")?;
-    // Take only the first path segment (no sub-paths allowed).
-    let hex_str = rest.split('/').next()?;
-    // Must be exactly 64 hex chars = 32 bytes.
-    if hex_str.len() != 64 {
-        return None;
-    }
-    let bytes = hex::decode(hex_str).ok()?;
-    if bytes.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    Some(out)
 }
 
 // ── Response builder helpers (protocol-neutral) ──────────────────────────────
@@ -1542,22 +1389,46 @@ where
     Ok(out)
 }
 
+/// The answer for a [`SyncError`] of a data route.  A refusal of a pushed
+/// record or block carries its cause in the body ([`wire::frame_refusal`]);
+/// the other bodies are empty, but for the limit of an entry too large.
 pub(crate) fn sync_err(e: SyncError) -> (StatusCode, HeaderMap, Vec<u8>) {
-    match e {
-        SyncError::NotFound => plain_err(StatusCode::NOT_FOUND, "not found"),
-        SyncError::Io(m) => plain_err(StatusCode::INTERNAL_SERVER_ERROR, &m),
-        SyncError::WriterSetDowngrade(m) => plain_err(StatusCode::CONFLICT, &m),
-    }
+    let status = match &e {
+        SyncError::NotFound => StatusCode::NOT_FOUND,
+        SyncError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        SyncError::WriterSetDowngrade(_)
+        | SyncError::PathConflict(_)
+        | SyncError::KeyUnavailable { .. }
+        | SyncError::GrantV1 { .. }
+        | SyncError::GrantUnreadable(_)
+        | SyncError::GrantRefused(_) => StatusCode::CONFLICT,
+        SyncError::RecordRejected(_) | SyncError::BlockRejected { .. } | SyncError::BlockUnreadable { .. } => {
+            StatusCode::FORBIDDEN
+        }
+        // The body names the limit, so the client can report it.
+        SyncError::EntryTooLarge { limit } => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, HeaderMap::new(), limit.to_le_bytes().to_vec())
+        }
+        // A refusal the ring client received; the server answers with the
+        // status it names.
+        SyncError::EntryRefused { status } => {
+            StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    };
+    (status, HeaderMap::new(), wire::frame_refusal(&e).unwrap_or_default())
 }
 
 // ── Common request helpers ───────────────────────────────────────────────────
 
+/// The raw token in `Authorization: Bearer …`.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
 /// Resolve the bearer token in `Authorization` to its `TokenInfo` (account +
 /// scope), or `None` when absent/invalid/expired.
 fn authed_token(state: &AppState, headers: &HeaderMap) -> Option<TokenInfo> {
-    let auth = headers.get("authorization")?.to_str().ok()?;
-    let token = auth.strip_prefix("Bearer ")?;
-    let key = hash_token(token);
+    let key = hash_token(bearer(headers)?);
     let mut map = state.tokens.lock_recover();
     let info = map.get(&key).cloned()?;
     if std::time::SystemTime::now() > info.expires_at {
@@ -1573,20 +1444,13 @@ fn authed_token(state: &AppState, headers: &HeaderMap) -> Option<TokenInfo> {
 /// token.  Recovery-scoped tokens are rejected here — they may only touch the
 /// recovery-read and credential-update endpoints.  Returns `None` (→ 401) when
 /// absent/invalid/wrong-scope.
-fn authed_account(state: &AppState, headers: &HeaderMap) -> Option<String> {
+pub(crate) fn authed_account(state: &AppState, headers: &HeaderMap) -> Option<String> {
     let info = authed_token(state, headers)?;
     if info.scope == TokenScope::Password {
         Some(info.account)
     } else {
         None
     }
-}
-
-/// Resolve the bearer token to its account, accepting **either** a password- or
-/// recovery-scoped token.  Used by the recovery-blob read and the
-/// credential-update endpoint (both of which a recovery flow must reach).
-fn authed_account_any_scope(state: &AppState, headers: &HeaderMap) -> Option<String> {
-    authed_token(state, headers).map(|info| info.account)
 }
 
 pub(crate) fn vv_from_headers(headers: &HeaderMap) -> Option<VersionVector> {
@@ -1769,27 +1633,14 @@ async fn h2_catchall(
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
     let headers = req.headers().clone();
-    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response(),
+    let collector = state.collect_body(&path, &headers);
+    let (status, resp_headers, body) = match crate::transfer::read_body(req.into_body(), collector).await {
+        Ok(body) => dispatch(&method, &path, query.as_deref(), &headers, body, &state, peer_ip).await,
+        Err(status) => plain_err(status, ""),
     };
-
-    let (status, resp_headers, body) = dispatch(
-        &method,
-        &path,
-        query.as_deref(),
-        &headers,
-        body,
-        &state,
-        peer_ip,
-    )
-    .await;
-
-    let mut builder = axum::response::Response::builder().status(status);
-    for (k, v) in &resp_headers {
-        builder = builder.header(k, v);
-    }
-    builder.body(axum::body::Body::from(body)).unwrap()
+    let mut resp = crate::transfer::respond(&state.responses, status, body);
+    resp.headers_mut().extend(resp_headers);
+    resp
 }
 
 // ── TLS server bootstrap ─────────────────────────────────────────────────────
@@ -1829,10 +1680,7 @@ impl ServerHandle {
     }
 }
 
-/// Start the TLS-mandatory HTTPS service on an **ephemeral** port (`127.0.0.1:0`).
-///
-/// This is a convenience wrapper for tests.  Production code should call
-/// [`serve_tls_with_ttl`] directly, passing `cfg.bind_addr`.
+/// Start the HTTPS service on an **ephemeral** port (`127.0.0.1:0`), for tests.
 ///
 /// `cert_der` / `key_der` are the DER-encoded self-signed certificate and its
 /// PKCS#8 private key (generated by the caller — e.g. via `rcgen` in tests, which
@@ -1841,131 +1689,47 @@ impl ServerHandle {
 ///
 /// ALPN advertises `["h2", "http/1.1"]`; there is no plaintext listener.
 pub async fn serve_tls(
-    store: EngineStore,
+    accounts: AccountStore,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
 ) -> std::io::Result<ServerHandle> {
-    // Tests always want an ephemeral local port.
-    let ephemeral: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
-    serve_tls_with_ttl(store, cert_der, key_der, 3600, ephemeral).await
+    let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
+    serve_tls_with_ttl(accounts, cert_der, key_der, 3600, ephemeral).await
 }
 
-/// Start the TLS-mandatory HTTPS service with a configurable token TTL and bind address.
-///
-/// Used by the server binary (which reads `SFS_TOKEN_TTL_SECS` and `SFS_BIND_ADDR`
-/// from the environment) and by tests (which pass `127.0.0.1:0` for an ephemeral
-/// port).
-///
-/// `bind_addr` is the [`SocketAddr`] the TCP listener is bound to.  Pass
-/// `"127.0.0.1:0".parse().unwrap()` from tests to get an OS-assigned ephemeral port.
+/// [`serve_tls`] with a token TTL and a bind address.
 pub async fn serve_tls_with_ttl(
-    store: EngineStore,
+    accounts: AccountStore,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
     token_ttl_secs: u64,
     bind_addr: SocketAddr,
 ) -> std::io::Result<ServerHandle> {
-    // Ensure a process-wide rustls crypto provider is installed (idempotent).
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let mut tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(cert_der.clone())],
-            rustls::pki_types::PrivateKeyDer::try_from(key_der)
-                .expect("valid PKCS#8 private key"),
-        )
-        .expect("valid rustls server config");
-    tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls_config));
-
-    // Bind the caller-supplied address (tests use 127.0.0.1:0 for ephemeral ports;
-    // the binary passes cfg.bind_addr so the operator-configured address is honoured).
-    let listener = std::net::TcpListener::bind(bind_addr)?;
-    listener.set_nonblocking(true)?;
-    let addr = listener.local_addr()?;
-    let port = addr.port();
-
-    let state = Arc::new(AppState::new(store, token_ttl_secs));
-    // in-server-tls: QUIC listener is running — advertise h3.
-    let router = build_router(state.clone(), port, true);
-
-    let handle = axum_server::Handle::new();
-    let server_handle = handle.clone();
-    let join = tokio::spawn(async move {
-        let _ = axum_server::from_tcp_rustls(listener, rustls_config)
-            .handle(server_handle)
-            .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-            .await;
-    });
-    let _ = handle.listening().await;
-
-    Ok(ServerHandle {
-        base_url: format!("https://{addr}"),
-        addr,
-        cert_der,
-        state,
-        handle,
-        join: Some(join),
-    })
+    let (rate_cfg, runtime) = (RateLimiterConfig::default(), RuntimeOptions::default());
+    serve_tls_with_config(accounts, cert_der, key_der, token_ttl_secs, bind_addr, rate_cfg, runtime).await
 }
 
-/// Start the TLS-mandatory HTTPS service with a fully custom [`RateLimiterConfig`].
+/// Start the HTTPS service over TCP only (h2 and h1), with rate limits and
+/// runtime options.
 ///
-/// Used by integration tests that need tiny rate limits to verify 429 responses
-/// without running for minutes.  Production code should use [`serve_tls_with_ttl`]
-/// (which picks up limits from env vars).
+/// For tests and embedders that need no HTTP/3; the server binary uses
+/// [`serve_direct`].  Without a QUIC listener no response carries `Alt-Svc`.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_tls_with_config(
-    store: EngineStore,
+    accounts: AccountStore,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
     token_ttl_secs: u64,
     bind_addr: SocketAddr,
     rate_cfg: RateLimiterConfig,
-    enforce_writer_signatures: bool,
-    runtime: crate::config::RuntimeOptions,
+    runtime: RuntimeOptions,
 ) -> std::io::Result<ServerHandle> {
-    // Ensure a process-wide rustls crypto provider is installed (idempotent).
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let mut tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(cert_der.clone())],
-            rustls::pki_types::PrivateKeyDer::try_from(key_der)
-                .expect("valid PKCS#8 private key"),
-        )
-        .expect("valid rustls server config");
-    tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls_config));
-
+    let state = shared_state(accounts, token_ttl_secs, rate_cfg, runtime)?;
+    let tls = tls_config(std::slice::from_ref(&cert_der), &key_der, &[b"h2", b"http/1.1"])?;
     let listener = std::net::TcpListener::bind(bind_addr)?;
-    listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
-    let port = addr.port();
-
-    let mut app_state = AppState::new_with_rate_cfg(store, token_ttl_secs, rate_cfg);
-    app_state.enforce_writer_signatures = enforce_writer_signatures;
-    app_state.metrics_enabled = runtime.metrics_enabled;
-    app_state.trusted_proxies = runtime.trusted_proxies;
-    app_state.token_persist = runtime.token_persist;
-    let state = Arc::new(app_state);
-    // Restore any persisted bearer tokens (DH-3) before serving.
-    state.restore_tokens();
-    // in-server-tls: QUIC listener is running — advertise h3.
-    let router = build_router(state.clone(), port, true);
-
-    let handle = axum_server::Handle::new();
-    let server_handle = handle.clone();
-    let join = tokio::spawn(async move {
-        let _ = axum_server::from_tcp_rustls(listener, rustls_config)
-            .handle(server_handle)
-            .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-            .await;
-    });
-    let _ = handle.listening().await;
-
+    let router = build_router(state.clone(), addr.port(), false);
+    let (handle, join) = spawn_h2(listener, tls, router).await?;
     Ok(ServerHandle {
         base_url: format!("https://{addr}"),
         addr,
@@ -1976,63 +1740,89 @@ pub async fn serve_tls_with_config(
     })
 }
 
-/// Start the TLS-mandatory HTTPS service on an **ephemeral** port with an explicit
-/// writer-signature enforcement flag.
-///
-/// Used by enforcement e2e tests.  Production code uses [`serve_tls_with_ttl`] or
-/// [`serve_tls_with_config`]; the production binary sets the enforcement flag via
-/// [`crate::config::ServerConfig::enforce_writer_signatures`].
-///
-/// When `enforce_writer_signatures` is `true`, `PUT /v1/record` verifies the
-/// cleartext trailer against the account's stored Writer-Set (HTTP 403 on failure).
-/// When `false`, blobs are stored opaquely without server-side parsing.
-pub async fn serve_tls_enforcing(
-    store: EngineStore,
-    cert_der: Vec<u8>,
-    key_der: Vec<u8>,
-    enforce_writer_signatures: bool,
-) -> std::io::Result<ServerHandle> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+/// The state all listeners of a server share.  Refuses invalid limits and a
+/// reading client that does not open before anything is bound.
+fn shared_state(
+    accounts: AccountStore,
+    token_ttl_secs: u64,
+    rate_cfg: RateLimiterConfig,
+    runtime: RuntimeOptions,
+) -> std::io::Result<Shared> {
+    let channels = ring_registry(&runtime)?;
+    let reader = open_reader(&runtime)?;
+    if let Some(reader) = &reader {
+        reader
+            .finish_removals(|account| accounts.reader_id(account))
+            .map_err(|e| std::io::Error::other(format!("reading client: {e}")))?;
+    }
+    let mut state = AppState::new_with_rate_cfg(accounts, token_ttl_secs, rate_cfg);
+    state.metrics_enabled = runtime.metrics_enabled;
+    state.registration = runtime.registration;
+    state.trusted_proxies = runtime.trusted_proxies;
+    state.token_persist = runtime.token_persist;
+    state.channels = channels;
+    state.reader = reader;
+    // Restore any persisted bearer tokens (DH-3) before serving.
+    state.restore_tokens();
+    Ok(Arc::new(state))
+}
 
-    let mut tls_config = rustls::ServerConfig::builder()
+/// A TLS configuration for `chain` (the server's certificate first) and its
+/// PKCS#8 key.
+fn tls_config(chain: &[Vec<u8>], key_der: &[u8], alpn: &[&[u8]]) -> std::io::Result<rustls::ServerConfig> {
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("TLS certificate or key: {e}"));
+    crate::tls::install_provider();
+    let certs = chain.iter().map(|cert| rustls::pki_types::CertificateDer::from(cert.clone())).collect();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key_der.to_vec()).map_err(|e| invalid(e.to_owned()))?;
+    let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(cert_der.clone())],
-            rustls::pki_types::PrivateKeyDer::try_from(key_der)
-                .expect("valid PKCS#8 private key"),
-        )
-        .expect("valid rustls server config");
-    tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls_config));
+        .with_single_cert(certs, key)
+        .map_err(|e| invalid(e.to_string()))?;
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    Ok(config)
+}
 
-    let ephemeral: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
-    let listener = std::net::TcpListener::bind(ephemeral)?;
+/// Serve `router` over TLS on `listener` until the handle is shut down.
+async fn spawn_h2(
+    listener: std::net::TcpListener,
+    tls: rustls::ServerConfig,
+    router: Router,
+) -> std::io::Result<(axum_server::Handle, tokio::task::JoinHandle<()>)> {
     listener.set_nonblocking(true)?;
-    let addr = listener.local_addr()?;
-    let port = addr.port();
-
-    let state = Arc::new(AppState::new_enforcing(store, 3600, enforce_writer_signatures));
-    // in-server-tls: QUIC listener is running — advertise h3.
-    let router = build_router(state.clone(), port, true);
-
+    let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
     let handle = axum_server::Handle::new();
     let server_handle = handle.clone();
     let join = tokio::spawn(async move {
-        let _ = axum_server::from_tcp_rustls(listener, rustls_config)
+        let served = axum_server::from_tcp_rustls(listener, tls)
             .handle(server_handle)
             .serve(router.into_make_service_with_connect_info::<SocketAddr>())
             .await;
+        if let Err(e) = served {
+            tracing::error!(error = %e, "TLS listener ended");
+        }
     });
     let _ = handle.listening().await;
+    Ok((handle, join))
+}
 
-    Ok(ServerHandle {
-        base_url: format!("https://{addr}"),
-        addr,
-        cert_der,
-        state,
-        handle,
-        join: Some(join),
-    })
+/// The relay's channel registry for `runtime.ring`, after
+/// [`RingConfig::validate`](crate::config::RingConfig::validate); an invalid
+/// configuration is an [`std::io::ErrorKind::InvalidInput`] error.
+fn ring_registry(runtime: &RuntimeOptions) -> std::io::Result<ChannelRegistry> {
+    ChannelRegistry::new(runtime.ring)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+}
+
+/// The reading client of `runtime.reader`, opened in its at-rest
+/// mode; `None` when not configured.  A failed open is an error: the server
+/// does not start without the reading client it was configured with.
+fn open_reader(runtime: &RuntimeOptions) -> std::io::Result<Option<Reader>> {
+    let Some(cfg) = &runtime.reader else {
+        return Ok(None);
+    };
+    Reader::open(cfg)
+        .map(Some)
+        .map_err(|e| std::io::Error::other(format!("reading client at {}: {e}", cfg.path.display())))
 }
 
 // ── Plain-HTTP server (behind-proxy mode) ────────────────────────────────────
@@ -2078,22 +1868,21 @@ impl HttpHandle {
 /// `in-server-tls` path.
 ///
 /// HTTP/3 (QUIC) is **not** available in this mode — h3 requires in-process TLS
-/// termination (see [`serve_tls_with_ttl`] / [`serve`]).
+/// termination (see [`serve_direct`]).
 ///
 /// The HSTS header is still added to every response (the upstream proxy may rely
 /// on it; it is harmless on the plain-HTTP hop).
 pub async fn serve_http_with_ttl(
-    store: EngineStore,
+    accounts: AccountStore,
     token_ttl_secs: u64,
     bind_addr: SocketAddr,
 ) -> std::io::Result<HttpHandle> {
     serve_http_with_config(
-        store,
+        accounts,
         token_ttl_secs,
         bind_addr,
         RateLimiterConfig::default(),
-        false,
-        crate::config::RuntimeOptions::default(),
+        RuntimeOptions::default(),
     )
     .await
 }
@@ -2103,21 +1892,13 @@ pub async fn serve_http_with_ttl(
 /// Used by the production binary (via `cfg.rate`) and integration tests that
 /// need custom rate limits in behind-proxy / plain-HTTP mode.
 pub async fn serve_http_with_config(
-    store: EngineStore,
+    accounts: AccountStore,
     token_ttl_secs: u64,
     bind_addr: SocketAddr,
     rate_cfg: RateLimiterConfig,
-    enforce_writer_signatures: bool,
-    runtime: crate::config::RuntimeOptions,
+    runtime: RuntimeOptions,
 ) -> std::io::Result<HttpHandle> {
-    let mut app_state = AppState::new_with_rate_cfg(store, token_ttl_secs, rate_cfg);
-    app_state.enforce_writer_signatures = enforce_writer_signatures;
-    app_state.metrics_enabled = runtime.metrics_enabled;
-    app_state.trusted_proxies = runtime.trusted_proxies;
-    app_state.token_persist = runtime.token_persist;
-    let state = Arc::new(app_state);
-    // Restore any persisted bearer tokens (DH-3) before serving.
-    state.restore_tokens();
+    let state = shared_state(accounts, token_ttl_secs, rate_cfg, runtime)?;
 
     // Bind the caller-supplied address (tests use 127.0.0.1:0 for ephemeral ports).
     let tcp_listener = std::net::TcpListener::bind(bind_addr)?;
@@ -2174,6 +1955,11 @@ pub struct CombinedHandle {
 }
 
 impl CombinedHandle {
+    /// Checkpoint the store without shutting down.
+    pub fn checkpoint(&self) -> crate::Result<()> {
+        self.state.checkpoint()
+    }
+
     /// Gracefully stop both listeners and join their background tasks.
     pub async fn shutdown(mut self) {
         self.h2_handle.shutdown();
@@ -2187,154 +1973,101 @@ impl CombinedHandle {
     }
 }
 
-/// Start BOTH the TCP/TLS (h2) and UDP/QUIC (h3) listeners on the same `addr`,
-/// sharing a single [`AppState`].
-///
-/// `cert_der` and `key_der` are the DER-encoded self-signed cert + PKCS#8 key
-/// used for both listeners.  The h3 listener uses **ALPN = ["h3"]**.
-///
-/// Pass `"127.0.0.1:0".parse().unwrap()` from tests to get an OS-assigned
-/// ephemeral port.
+/// [`serve_direct`] with one certificate and the default limits, for tests.
 pub async fn serve(
-    store: EngineStore,
+    accounts: AccountStore,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
     bind_addr: SocketAddr,
 ) -> std::io::Result<CombinedHandle> {
-    // Install the ring crypto provider (idempotent).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (rate_cfg, runtime) = (RateLimiterConfig::default(), RuntimeOptions::default());
+    serve_direct(accounts, vec![cert_der], key_der, 3600, bind_addr, rate_cfg, runtime).await
+}
 
-    // ── Shared state ──────────────────────────────────────────────────────
-    let state = Arc::new(AppState::new(store, 3600));
-
-    // ── Bind UDP (QUIC) and TCP (h2) on the SAME port ────────────────────
-    // Alt-Svc advertises h3 on the h2 port, so both sockets must share the
-    // port number. The UDP socket is bound FIRST: with an ephemeral request
-    // the OS-chosen TCP port can lie in a UDP excluded-port range (Windows
-    // Hyper-V reservations → WSAEACCES 10013) and the h3 endpoint would
-    // silently never come up. Letting the OS pick a UDP-bindable port and
-    // then taking the same TCP port avoids that; a few retries cover a
-    // taken TCP side. The socket is handed to quinn (no rebind race).
-    let (udp_socket, tcp_listener) = {
-        let mut picked = None;
-        let mut last_err = std::io::Error::other("bind not attempted");
-        for _ in 0..8 {
-            let udp = std::net::UdpSocket::bind(bind_addr)?;
-            match std::net::TcpListener::bind(udp.local_addr()?) {
-                Ok(tcp) => {
-                    picked = Some((udp, tcp));
-                    break;
-                }
-                Err(e) => {
-                    last_err = e;
-                    // Fixed port: the pair either binds or the caller must know.
-                    if bind_addr.port() != 0 {
-                        break;
-                    }
-                }
-            }
-        }
-        match picked {
-            Some(p) => p,
-            None => return Err(last_err),
-        }
-    };
-    tcp_listener.set_nonblocking(true)?;
+/// Start the `in-server-tls` mode: a TCP/TLS (h2, h1) and a UDP/QUIC (h3)
+/// listener on the same `bind_addr`, sharing one [`AppState`].
+///
+/// `chain` is the DER-encoded certificate chain, the server's own certificate
+/// first, and `key_der` its PKCS#8 key; both listeners use them.  The h3
+/// listener uses **ALPN = ["h3"]**, and `sfs-mediation/1` for the connections of
+/// replicas ([`crate::mediation`]).  A listener that cannot be started is an
+/// error, so the `Alt-Svc` header names one that runs.
+///
+/// Pass `"127.0.0.1:0".parse().unwrap()` from tests to get an OS-assigned
+/// ephemeral port.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_direct(
+    accounts: AccountStore,
+    chain: Vec<Vec<u8>>,
+    key_der: Vec<u8>,
+    token_ttl_secs: u64,
+    bind_addr: SocketAddr,
+    rate_cfg: RateLimiterConfig,
+    runtime: RuntimeOptions,
+) -> std::io::Result<CombinedHandle> {
+    let state = shared_state(accounts, token_ttl_secs, rate_cfg, runtime)?;
+    let h2_tls = tls_config(&chain, &key_der, &[b"h2", b"http/1.1"])?;
+    let h3_tls = tls_config(&chain, &key_der, &[b"h3", crate::mediation::ALPN])?;
+    let (udp_socket, tcp_listener) = bind_pair(bind_addr)?;
     let addr = tcp_listener.local_addr()?;
-    let port = addr.port();
 
-    // ── h2 TLS config (ALPN h2 + http/1.1) ──────────────────────────────
-    let mut h2_tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(cert_der.clone())],
-            rustls::pki_types::PrivateKeyDer::try_from(key_der.clone())
-                .expect("valid PKCS#8 private key for h2"),
-        )
-        .expect("valid h2 rustls config");
-    h2_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(h2_tls));
+    let endpoint = quic_endpoint(udp_socket, h3_tls)?;
+    let (h3_shutdown, h3_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let h3_join = tokio::spawn(run_quic_server(endpoint, state.clone(), h3_shutdown_rx));
 
-    // in-server-tls with h3: QUIC listener is running — advertise h3.
-    let router = build_router(state.clone(), port, true);
-    let h2_axum_handle = axum_server::Handle::new();
-    let h2_axum_handle_clone = h2_axum_handle.clone();
-    let h2_join = tokio::spawn(async move {
-        let _ = axum_server::from_tcp_rustls(tcp_listener, rustls_config)
-            .handle(h2_axum_handle_clone)
-            .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-            .await;
-    });
-    let _ = h2_axum_handle.listening().await;
-
-    // ── h3 QUIC config (ALPN h3) ─────────────────────────────────────────
-    let mut h3_tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(cert_der.clone())],
-            rustls::pki_types::PrivateKeyDer::try_from(key_der)
-                .expect("valid PKCS#8 private key for h3"),
-        )
-        .expect("valid h3 rustls config");
-    h3_tls.alpn_protocols = vec![b"h3".to_vec()];
-    let h3_tls = Arc::new(h3_tls);
-
-    let (h3_shutdown_tx, h3_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let h3_state = state.clone();
-    let h3_join = tokio::spawn(run_quic_server(
-        udp_socket,
-        h3_tls,
-        h3_state,
-        h3_shutdown_rx,
-    ));
+    let router = build_router(state.clone(), addr.port(), true);
+    let (h2_handle, h2_join) = spawn_h2(tcp_listener, h2_tls, router).await?;
 
     Ok(CombinedHandle {
         base_url: format!("https://{addr}"),
         addr,
-        cert_der,
+        cert_der: chain.into_iter().next().unwrap_or_default(),
         state,
-        h2_handle: h2_axum_handle,
+        h2_handle,
         h2_join: Some(h2_join),
-        h3_shutdown: h3_shutdown_tx,
+        h3_shutdown,
         h3_join: Some(h3_join),
     })
 }
 
-/// Run the QUIC/h3 accept loop until `shutdown_rx` fires.
+/// Bind UDP (QUIC) and TCP (h2) on the SAME port.
 ///
-/// Takes the pre-bound UDP socket from [`serve`] (same port as the h2
-/// listener) instead of binding here — the bind already succeeded, so a
-/// port-range conflict cannot silently swallow the h3 endpoint.
+/// Alt-Svc advertises h3 on the h2 port, so both sockets must share the
+/// port number. The UDP socket is bound FIRST: with an ephemeral request
+/// the OS-chosen TCP port can lie in a UDP excluded-port range (Windows
+/// Hyper-V reservations → WSAEACCES 10013) and the h3 endpoint would
+/// never come up. Letting the OS pick a UDP-bindable port and
+/// then taking the same TCP port avoids that; a few retries cover a
+/// taken TCP side. The socket is handed to quinn (no rebind race).
+fn bind_pair(bind_addr: SocketAddr) -> std::io::Result<(std::net::UdpSocket, std::net::TcpListener)> {
+    // Fixed port: the pair either binds or the caller must know.
+    let attempts = if bind_addr.port() == 0 { 8 } else { 1 };
+    let mut last_err = std::io::Error::other("bind not attempted");
+    for _ in 0..attempts {
+        let udp = std::net::UdpSocket::bind(bind_addr)?;
+        match std::net::TcpListener::bind(udp.local_addr()?) {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// The QUIC endpoint on the pre-bound `udp_socket`.
+fn quic_endpoint(udp_socket: std::net::UdpSocket, tls: rustls::ServerConfig) -> std::io::Result<quinn::Endpoint> {
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("QUIC TLS: {e}")))?;
+    let runtime = quinn::default_runtime().ok_or_else(|| std::io::Error::other("QUIC: no async runtime"))?;
+    let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(config), udp_socket, runtime)
+}
+
+/// Run the QUIC/h3 accept loop until `shutdown_rx` fires.
 async fn run_quic_server(
-    udp_socket: std::net::UdpSocket,
-    tls_config: Arc<rustls::ServerConfig>,
+    endpoint: quinn::Endpoint,
     state: Shared,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
-    // Convert the rustls ServerConfig into a quinn QuicServerConfig via TryFrom.
-    let quinn_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
-        .expect("quinn rustls config");
-    let server_config = quinn::ServerConfig::with_crypto(Arc::new(quinn_crypto));
-    let runtime = match quinn::default_runtime() {
-        Some(r) => r,
-        None => {
-            eprintln!("h3: no async runtime for QUIC endpoint");
-            return;
-        }
-    };
-    let endpoint = match quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        Some(server_config),
-        udp_socket,
-        runtime,
-    ) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("h3: failed to create QUIC endpoint: {e}");
-            return;
-        }
-    };
-
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => {
@@ -2343,20 +2076,19 @@ async fn run_quic_server(
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                let state_clone = state.clone();
-                tokio::spawn(async move {
-                    handle_quic_connection(incoming, state_clone).await;
-                });
+                tokio::spawn(handle_quic_connection(incoming, state.clone()));
             }
         }
     }
 }
 
-/// Handle a single QUIC connection: accept h3 request streams, call `dispatch`,
-/// write back the response.
+/// Handle a single QUIC connection: one of a replica goes to
+/// [`crate::mediator::attend`]; on the others accept h3 request streams, call
+/// `dispatch`, write back the response.
 ///
-/// All request handling is done inline (no sub-task spawn per request) so we
-/// avoid the need to name the complex generic type returned by h3's accept loop.
+/// Every request runs in a task of its own, like the streams of an h2
+/// connection: a ring read that waits holds up no other request.  QUIC bounds
+/// the streams a client has open at once.
 async fn handle_quic_connection(
     incoming: quinn::Incoming,
     state: Shared,
@@ -2369,6 +2101,10 @@ async fn handle_quic_connection(
         Err(_) => return,
     };
 
+    if alpn_of(&quinn_conn).as_deref() == Some(crate::mediation::ALPN) {
+        return crate::mediator::attend(quinn_conn, state).await;
+    }
+
     let h3_conn_res = h3::server::builder()
         .build::<_, bytes::Bytes>(h3_quinn::Connection::new(quinn_conn))
         .await;
@@ -2377,91 +2113,79 @@ async fn handle_quic_connection(
         Err(_) => return,
     };
 
-    loop {
-        let resolver = match h3_conn.accept().await {
-            Ok(Some(r)) => r,
-            Ok(None) | Err(_) => break,
-        };
+    while let Ok(Some(resolver)) = h3_conn.accept().await {
+        let state = state.clone();
+        tokio::spawn(async move {
+            // A request that does not resolve ends its own stream only.
+            if let Ok((req, stream)) = resolver.resolve_request().await {
+                serve_h3_request(req, stream, &state, peer_ip).await;
+            }
+        });
+    }
+}
 
-        let (req, mut stream) = match resolver.resolve_request().await {
-            Ok(r) => r,
-            Err(_) => break,
-        };
+/// The protocol the client chose.
+fn alpn_of(conn: &quinn::Connection) -> Option<Vec<u8>> {
+    conn.handshake_data()?.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?.protocol
+}
 
-        // Collect the request body up to MAX_BODY_BYTES.
-        let mut body_bytes = bytes::BytesMut::new();
-        let mut body_ok = true;
-        loop {
-            match stream.recv_data().await {
-                Ok(Some(mut chunk)) => {
-                    use bytes::Buf as _;
-                    while chunk.has_remaining() {
-                        let slice = chunk.chunk();
-                        let len = slice.len();
-                        body_bytes.extend_from_slice(slice);
-                        chunk.advance(len);
-                    }
-                    if body_bytes.len() > MAX_BODY_BYTES {
-                        body_ok = false;
-                        break;
-                    }
+/// Answer one h3 request.  A client that stops sending or reading is given up:
+/// dropping the stream resets it.
+async fn serve_h3_request<S>(
+    req: axum::http::Request<()>,
+    mut stream: h3::server::RequestStream<S, Bytes>,
+    state: &Shared,
+    peer_ip: IpAddr,
+) where
+    S: h3::quic::BidiStream<Bytes>,
+{
+    use bytes::Buf as _;
+
+    let (parts, ()) = req.into_parts();
+    let path = parts.uri.path();
+    let mut collector = state.collect_body(path, &parts.headers);
+    let body = loop {
+        match tokio::time::timeout(crate::transfer::BODY_IDLE, stream.recv_data()).await {
+            Err(_) => break Err(StatusCode::REQUEST_TIMEOUT),
+            Ok(Err(_)) => return,
+            Ok(Ok(None)) => break collector.finish(),
+            Ok(Ok(Some(mut part))) => {
+                let mut more = true;
+                while more && part.has_remaining() {
+                    let len = part.chunk().len();
+                    more = collector.push(part.chunk());
+                    part.advance(len);
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    body_ok = false;
-                    break;
+                if !more {
+                    break collector.finish();
                 }
             }
         }
-
-        if !body_ok {
-            let resp = axum::http::Response::builder()
-                .status(StatusCode::PAYLOAD_TOO_LARGE)
-                .body(())
-                .unwrap();
-            let _ = stream.send_response(resp).await;
-            let _ = stream.finish().await;
-            continue;
-        }
-
-        let body: Bytes = Bytes::copy_from_slice(&body_bytes);
-
-        // Extract method / path / headers from the http::Request.
-        let (parts, _) = req.into_parts();
-        let method = parts.method;
-        let path = parts.uri.path().to_owned();
-        let query = parts.uri.query().map(str::to_owned);
-        let req_headers = parts.headers;
-
-        let (status, mut resp_headers, resp_body) =
-            dispatch(&method, &path, query.as_deref(), &req_headers, body, &state, peer_ip).await;
-
-        // Always add HSTS on h3 responses too.
-        resp_headers.insert(
-            "strict-transport-security",
-            HeaderValue::from_static(HSTS_VALUE),
-        );
-
-        // Build the http::Response and send it.
-        let mut resp_builder = axum::http::Response::builder().status(status);
-        for (k, v) in &resp_headers {
-            resp_builder = resp_builder.header(k, v);
-        }
-        let h3_resp = resp_builder.body(()).unwrap();
-
-        if stream.send_response(h3_resp).await.is_err() {
-            break;
-        }
-        if !resp_body.is_empty()
-            && stream
-                .send_data(bytes::Bytes::from(resp_body))
-                .await
-                .is_err()
-        {
-            break;
-        }
-        let _ = stream.finish().await;
+    };
+    let (mut status, headers, mut body) = match body {
+        Ok(body) => dispatch(&parts.method, path, parts.uri.query(), &parts.headers, body, state, peer_ip).await,
+        Err(status) => plain_err(status, ""),
+    };
+    // Held until the last part is taken over by the connection.
+    let held = state.responses.take(body.len());
+    if held.is_none() {
+        (status, body) = (StatusCode::SERVICE_UNAVAILABLE, Vec::new());
     }
+    let mut resp = axum::http::Response::new(());
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
+    // Always add HSTS on h3 responses too.
+    resp.headers_mut().insert("strict-transport-security", HeaderValue::from_static(HSTS_VALUE));
+
+    let sent = async {
+        stream.send_response(resp).await.ok()?;
+        for part in body.chunks(crate::transfer::CHUNK) {
+            let part = stream.send_data(Bytes::copy_from_slice(part));
+            tokio::time::timeout(crate::transfer::SEND_IDLE, part).await.ok()?.ok()?;
+        }
+        stream.finish().await.ok()
+    };
+    let _ = sent.await;
 }
 
 // ── DH-2 / DH-4 unit tests ────────────────────────────────────────────────────
@@ -2469,12 +2193,12 @@ async fn handle_quic_connection(
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+    use crate::account::AccountStore;
     use crate::config::{Cidr, RateLimiterConfig};
-    use crate::store::EngineStore;
 
     fn state_with_proxies(cidrs: &[&str]) -> AppState {
         let mut st = AppState::new_with_rate_cfg(
-            EngineStore::new_in_memory_tmp(),
+            AccountStore::new_in_memory_tmp(),
             3600,
             RateLimiterConfig::default(),
         );

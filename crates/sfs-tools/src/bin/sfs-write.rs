@@ -1,6 +1,6 @@
-//! sfs-write — mutate an sfs container via the Rust Engine (WS6 6.2).
+//! sfs-write — mutate an sfs container via the Rust Engine.
 //!
-//! The both-directions interop step of the roundtrip harness (write-06): after
+//! The both-directions interop step of the roundtrip harness: after
 //! the kernel object code (sfs_mut) has written a container, the Rust Engine
 //! opens the SAME container, applies a mutation, and persists it — the kernel
 //! parsers then re-read it. Deterministic seeded payloads (byte i = i*31 + seed,
@@ -38,6 +38,14 @@ fn main() -> ExitCode {
     }
     let container = &args[1];
     let op = &args[2];
+    // Before the container is opened: a number that is none changes nothing.
+    let numbers: Vec<u64> = match args.iter().skip(4).map(|a| a.parse::<u64>().map_err(|e| format!("{a}: {e}"))).collect() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("sfs-write: {e}\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let mut eng = match Engine::open_with_key(Path::new(container), [0x42u8; 32]) {
         Ok(e) => e,
@@ -47,30 +55,15 @@ fn main() -> ExitCode {
         }
     };
 
-    let res = match op.as_str() {
-        "write" if args.len() == 7 => {
-            let path = &args[3];
-            let off: u64 = args[4].parse().unwrap_or(0);
-            let len: usize = args[5].parse().unwrap_or(0);
-            let seed: u8 = args[6].parse().unwrap_or(0);
-            eng.write(path, off, &pat(len, seed))
-        }
-        "create" if args.len() == 6 => {
-            let path = &args[3];
-            let len: usize = args[4].parse().unwrap_or(0);
-            let seed: u8 = args[5].parse().unwrap_or(0);
-            eng.write(path, 0, &pat(len, seed))
-        }
-        "truncate" if args.len() == 5 => {
-            let path = &args[3];
-            let size: u64 = args[4].parse().unwrap_or(0);
-            eng.truncate(path, size)
-        }
-        "extend" if args.len() == 5 => {
-            let path = &args[3];
-            let size: u64 = args[4].parse().unwrap_or(0);
-            eng.extend(path, size)
-        }
+    let pattern = |len: u64, seed: u64| pat(len as usize, seed as u8);
+    let res = match (op.as_str(), args.get(3), numbers.as_slice()) {
+        ("write", Some(path), &[off, len, seed @ 0..=255]) => eng.write(path, off, &pattern(len, seed)),
+        ("create", Some(path), &[len, seed @ 0..=255]) => eng.transaction(|e| {
+            e.create_unit(path)?;
+            e.write(path, 0, &pattern(len, seed))
+        }),
+        ("truncate", Some(path), &[size]) => eng.truncate(path, size),
+        ("extend", Some(path), &[size]) => eng.extend(path, size),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::FAILURE;

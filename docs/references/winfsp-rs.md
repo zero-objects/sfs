@@ -51,7 +51,7 @@ The binding code lives in `crates/sfs-mount/src/winfsp_win.rs` behind
 `#[cfg(all(windows, feature = "winfsp"))]`. The OS-agnostic `FsAdapter` has no
 dependency on `winfsp` at all.
 
-## build.rs needed (Task 7)
+## build.rs needed
 
 When the `winfsp` feature is active, `crates/sfs-mount/build.rs` must call:
 
@@ -62,7 +62,7 @@ fn main() {
 }
 ```
 
-## Trait to implement (Task 7)
+## Trait to implement
 
 ```rust
 impl winfsp::filesystem::FileSystemContext for WinFspFs {
@@ -80,18 +80,17 @@ impl winfsp::filesystem::FileSystemContext for WinFspFs {
 }
 ```
 
-## Path convention (Decision D2-1 / Task 7)
+## Path convention
 
 WinFsp passes Windows-style paths with backslashes (`\foo\bar`). The sfs-core
 keyspace uses forward-slash paths (`/foo/bar`). The `winfsp_win.rs` binding is
 responsible for converting between the two conventions before delegating to
 `FsAdapter`.
 
-## Decision D2-1 status
+## Choice of the binding
 
 `winfsp` (not `dokan`) is the chosen Windows binding. Rationale: WinFsp is the
-more actively maintained, better documented option for Rust. `dokan` is an
-alternative to revisit at Task 9 if integration proves problematic.
+more actively maintained, better documented option for Rust.
 
 ## Key transitive dependencies
 

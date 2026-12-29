@@ -1,4 +1,4 @@
-//! Tests for the O(1) read path (Task 10, D-5, D-14).
+//! Tests for the O(1) read path (D-5, D-14).
 //!
 //! All tests use `Engine::read_at(&self, path, offset, len)`.
 //!
@@ -192,12 +192,7 @@ fn read_at_exact_eof_offset_returns_empty() {
 ///
 /// Note on the `streams[Content].is_none()` branch: the public API
 /// (`Engine::create_unit`) always initialises a content stream, so that `None`
-/// arm is unreachable through the public API in Phase 1.  The branch is
-/// exercised conceptually by any unit record hand-crafted without a content
-/// stream (e.g. future meta-only directories via an internal record write), but
-/// no current Phase-1 public surface can produce one.  The branch is retained
-/// for forward-compatibility and is documented here as architecturally correct
-/// but not reachable via the public API.
+/// arm belongs to units without content (directories).
 #[test]
 fn read_at_empty_content_stream_returns_empty() {
     let dir = tempdir().unwrap();

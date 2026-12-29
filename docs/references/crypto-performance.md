@@ -415,3 +415,6 @@ levers. Recommendation order: (R-a) cache derived cipher / decrypt-in-place [log
 no dep risk]; (R-b) `--cfg aes_armv8` build flag [free 4×, no dep change]; (R-c) move
 to the aes-0.9 line when `aes-gcm` 0.11 stabilises (full ~25× + GHASH); (R-d) ChaCha
 fallback for non-AES hardware; (R-e) ring/aws-lc-rs only if a backend trait is added.
+
+**Status (2026-12-27): (R-c) is done.** sfs uses `aes-gcm` 0.11.1 and `aes` 0.9.4, both
+stable; no build flag is needed on aarch64.

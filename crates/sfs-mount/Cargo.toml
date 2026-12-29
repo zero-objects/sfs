@@ -35,7 +35,7 @@ commit_profile = ["sfs-core/commit_profile"]
 # Enable the fuser-based FUSE binding (Linux + macFUSE). Requires libfuse3-dev
 # (Linux) or macFUSE (macOS) to be installed on the build host.  Also pulls in
 # `ctrlc` so the `sfs-mount` binary unmounts cleanly on Ctrl-C / SIGTERM.
-fuse = ["dep:fuser", "dep:ctrlc"]
+fuse = ["dep:fuser", "dep:ctrlc", "dep:nix"]
 
 # Enable the winfsp-based Windows binding. Requires WinFsp to be installed and
 # a build.rs calling winfsp_link_delayload().  Also pulls in `ctrlc` for the
@@ -47,8 +47,13 @@ name = "sfs-mount"
 path = "src/bin/sfs-mount.rs"
 
 [dependencies]
-sfs-core  = { path = "../sfs-core", version = "1.0.0-rc.1", package = "zero-sfs-core" }
+sfs-core  = { path = "../sfs-core", version = "=1.0.0-rc.3", package = "zero-sfs-core" }
 crc32fast = { workspace = true }
+# Fair locks (src/sync.rs); MIT OR Apache-2.0.
+parking_lot = "0.12"
+# Free space of the file system the container lies in (statfs), on unix and
+# Windows; MIT OR Apache-2.0.
+fs4 = { version = "1.0", default-features = false }
 
 # Optional FUSE binding — compiled only when the `fuse` feature is enabled.
 # fuser 0.17.0; MIT licence; wraps libfuse (Linux) / macFUSE (macOS).
@@ -59,6 +64,11 @@ fuser = { version = "0.17", optional = true }
 # mount binding feature is on.  ctrlc 3.x; MIT OR Apache-2.0; cross-platform
 # (SIGINT/SIGTERM/SIGHUP on unix, Ctrl-C/Ctrl-Break on Windows).
 ctrlc = { version = "3", optional = true, features = ["termination"] }
+
+# The user and group of the mounting process, who own the mount root.  MIT; the
+# version `fuser` itself uses.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", optional = true, default-features = false, features = ["user"] }
 
 # ── Windows-only deps ─────────────────────────────────────────────────────────
 # Optional Windows binding — compiled only on Windows when the `winfsp` feature

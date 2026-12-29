@@ -114,10 +114,14 @@ fn set_last_error(msg: impl Into<Vec<u8>>) {
 fn map_err(e: &CoreError) -> c_int {
     let code = match e {
         CoreError::NotFound(_) => SFS_ERR_NOT_FOUND,
-        CoreError::Integrity(_) => SFS_ERR_INTEGRITY,
-        CoreError::Crypto(_) => SFS_ERR_CRYPTO,
+        CoreError::Integrity(_)
+        | CoreError::BlockRejected { .. }
+        | CoreError::BlockUnreadable { .. }
+        | CoreError::RecordRejected { .. } => SFS_ERR_INTEGRITY,
+        CoreError::Crypto(_) | CoreError::KeyUnavailable { .. } => SFS_ERR_CRYPTO,
         CoreError::Io(_) => SFS_ERR_IO,
         CoreError::UnsupportedVersion(_) => SFS_ERR_UNSUPPORTED_VERSION,
+        CoreError::TooLarge { .. } => SFS_ERR_GENERIC,
     };
     set_last_error(e.to_string());
     code
@@ -739,7 +743,7 @@ pub unsafe extern "C" fn sfs_write(
 /// `buf=NULL` and `buf_len=0`), returns `SFS_ERR_BUFFER_TOO_SMALL` and writes
 /// the **required** buffer size to `*out_read`.  `SFS_OK` is returned only
 /// when the data fit entirely into `buf`.  Callers should re-allocate and
-/// retry.
+/// retry, or read the content in parts with [`sfs_read_part`].
 ///
 /// The caller retains ownership of `buf`; the library does not free it.
 ///
@@ -783,42 +787,105 @@ pub unsafe extern "C" fn sfs_read(
         // SAFETY: h is non-null.
         let engine = unsafe { &(*h).0 };
 
-        // We use a large read (usize::MAX clamped to a sane upper bound) to
-        // discover how many bytes exist, then check if buf_len is sufficient.
-        // A read with len=usize::MAX would be clamped by Engine::read_at to
-        // the actual unit size, so this is safe.
-        let data = match engine.read_at(path_str, offset, usize::MAX) {
-            Ok(d) => d,
+        // The length alone tells whether the rest fits.  Before, every call
+        // read the whole rest of the content into memory.
+        let needed = match engine.content_len(path_str) {
+            Ok(len) => len.saturating_sub(offset),
             Err(e) => return map_err(&e),
         };
-
-        let needed = data.len();
-
-        if needed > buf_len {
+        if needed > buf_len as u64 {
             // SAFETY: out_read is non-null.
-            unsafe { *out_read = needed };
+            unsafe { *out_read = usize::try_from(needed).unwrap_or(usize::MAX) };
             set_last_error(format!(
                 "sfs_read: buffer too small: need {needed}, have {buf_len}"
             ));
             return SFS_ERR_BUFFER_TOO_SMALL;
         }
-
-        // SAFETY: we only reach this point when `needed <= buf_len` (the
-        // `needed > buf_len` branch above returns early).  When `needed > 0`
-        // it follows that `buf_len > 0`, and the `buf.is_null() && buf_len > 0`
-        // check at entry already rejected a null buf in that case — so buf is
-        // non-null and valid for at least `needed` (≤ buf_len) writable bytes.
-        if needed > 0 {
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf, needed) };
-        }
-        // SAFETY: out_read non-null.
-        unsafe { *out_read = needed };
-        SFS_OK
+        // SAFETY: buf is valid for buf_len bytes, or null when buf_len is 0.
+        unsafe { read_into(engine, path_str, offset, buf, buf_len, out_read) }
     }))
     .unwrap_or_else(|_| {
         set_last_error("sfs_read: internal panic");
         SFS_ERR_PANIC
     })
+}
+
+/// Read up to `buf_len` bytes from `path` starting at byte `offset` into `buf`,
+/// for a content read in parts.
+///
+/// On success (`SFS_OK`), `*out_read` is the number of bytes written into
+/// `buf`; fewer than `buf_len` means the content ends there, 0 that `offset`
+/// is at or past its end.  Unlike [`sfs_read`], content after the part is no
+/// error.
+///
+/// # Safety
+///
+/// Same contracts as [`sfs_read`].
+#[no_mangle]
+pub unsafe extern "C" fn sfs_read_part(
+    h: *mut SfsHandle,
+    path: *const c_char,
+    offset: u64,
+    buf: *mut u8,
+    buf_len: usize,
+    out_read: *mut usize,
+) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        if h.is_null() {
+            set_last_error("sfs_read_part: handle is null");
+            return SFS_ERR_NULL_PTR;
+        }
+        if out_read.is_null() {
+            set_last_error("sfs_read_part: out_read is null");
+            return SFS_ERR_NULL_PTR;
+        }
+        // SAFETY: out_read is non-null.
+        unsafe { *out_read = 0 };
+        let path_str = match unsafe { cstr_to_str(path, "path") } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if buf.is_null() && buf_len > 0 {
+            set_last_error("sfs_read_part: buf is null but buf_len > 0");
+            return SFS_ERR_NULL_PTR;
+        }
+        // SAFETY: h is non-null.
+        let engine = unsafe { &(*h).0 };
+        // SAFETY: buf is valid for buf_len bytes, or null when buf_len is 0.
+        unsafe { read_into(engine, path_str, offset, buf, buf_len, out_read) }
+    }))
+    .unwrap_or_else(|_| {
+        set_last_error("sfs_read_part: internal panic");
+        SFS_ERR_PANIC
+    })
+}
+
+/// Reads up to `buf_len` bytes of `path` from `offset` on into `buf` and puts
+/// their number into `out_read`.
+///
+/// # Safety
+///
+/// `buf` is valid for `buf_len` bytes or `buf_len` is 0; `out_read` is valid.
+unsafe fn read_into(engine: &Engine, path: &str, offset: u64, buf: *mut u8, buf_len: usize, out_read: *mut usize) -> c_int {
+    // One part of the caller's buffer at a time, so that a large one is not
+    // needed twice.
+    const STEP: usize = 4 << 20;
+    let mut done = 0;
+    while done < buf_len {
+        let data = match engine.read_at(path, offset.saturating_add(done as u64), STEP.min(buf_len - done)) {
+            Ok(data) => data,
+            Err(e) => return map_err(&e),
+        };
+        if data.is_empty() {
+            break;
+        }
+        // SAFETY: done + data.len() <= buf_len: `read_at` gives at most what is asked for.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf.add(done), data.len()) };
+        done += data.len();
+    }
+    // SAFETY: out_read is valid (caller contract).
+    unsafe { *out_read = done };
+    SFS_OK
 }
 
 /// List all paths with the given `prefix` in the container.
@@ -1157,12 +1224,21 @@ pub unsafe extern "C" fn sfs_checkout(
 
         // SAFETY: h is non-null.
         let engine = unsafe { &(*h).0 };
-        let data = match engine.checkout(path_str, at) {
-            Ok(d) => d,
-            Err(e) => return map_err(&e),
-        };
-
-        let needed = data.len();
+        // Piece by piece into the buffer, as long as they fit; the rest only
+        // counts.  Before, the whole content was in memory as well.
+        let mut needed = 0usize;
+        let copied = engine.checkout_to(path_str, at, &mut |piece| {
+            let end = needed.saturating_add(piece.len());
+            if end <= buf_len && !buf.is_null() {
+                // SAFETY: buf is valid for buf_len bytes; end ≤ buf_len.
+                unsafe { std::ptr::copy_nonoverlapping(piece.as_ptr(), buf.add(needed), piece.len()) };
+            }
+            needed = end;
+            Ok(())
+        });
+        if let Err(e) = copied {
+            return map_err(&e);
+        }
         // SAFETY: out_read is non-null.
         unsafe { *out_read = needed };
 
@@ -1171,11 +1247,6 @@ pub unsafe extern "C" fn sfs_checkout(
                 "sfs_checkout: buffer too small: need {needed}, have {buf_len}"
             ));
             return SFS_ERR_BUFFER_TOO_SMALL;
-        }
-
-        if needed > 0 && !buf.is_null() {
-            // SAFETY: buf is valid for buf_len bytes; needed ≤ buf_len.
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf, needed) };
         }
         SFS_OK
     }))
@@ -1453,6 +1524,43 @@ mod tests {
         unsafe { sfs_close(h) };
     }
 
+    /// A file far longer than any memory: the length alone answers `sfs_read`,
+    /// and its parts and an old version read into small buffers.
+    #[test]
+    fn a_long_file_reads_in_parts() {
+        let dir = tempdir().unwrap();
+        let h = unsafe { create_handle(dir.path()) };
+        let p = to_cstr("/long");
+        let content: Vec<u8> = (0..9u32 << 20).map(|i| (i ^ (i >> 9)).to_le_bytes()[0]).collect();
+        let len = content.len();
+        let engine = unsafe { &mut (*h).0 };
+        engine.create_unit("/long").unwrap();
+        engine.write("/long", 0, &content).unwrap();
+        // A growth into another fragment size keeps what a commit holds.
+        engine.commit(&["/long"], "long", "").unwrap();
+        let version = engine.history("/long").unwrap()[0];
+        engine.extend("/long", 1 << 40).unwrap();
+
+        let (mut buf, mut n) = (vec![0u8; len], 0);
+        let rc = unsafe { sfs_read(h, p.as_ptr(), 5, buf.as_mut_ptr(), len, &raw mut n) };
+        assert_eq!((rc, n), (SFS_ERR_BUFFER_TOO_SMALL, (1 << 40) - 5));
+        let rc = unsafe { sfs_read_part(h, p.as_ptr(), 0, buf.as_mut_ptr(), len, &raw mut n) };
+        assert_eq!((rc, n), (SFS_OK, len));
+        assert_eq!(buf.iter().zip(&content).position(|(a, b)| a != b), None);
+        let rc = unsafe { sfs_read(h, p.as_ptr(), (1 << 40) - 3, buf.as_mut_ptr(), len, &raw mut n) };
+        assert_eq!((rc, n, &buf[..3]), (SFS_OK, 3, &[0u8; 3][..]));
+        let rc = unsafe { sfs_read_part(h, p.as_ptr(), 1 << 40, buf.as_mut_ptr(), len, &raw mut n) };
+        assert_eq!((rc, n), (SFS_OK, 0));
+
+        buf.fill(0);
+        let rc = unsafe { sfs_checkout(h, p.as_ptr(), version, buf.as_mut_ptr(), len, &raw mut n) };
+        assert_eq!((rc, n), (SFS_OK, len));
+        assert_eq!(buf.iter().zip(&content).position(|(a, b)| a != b), None);
+        let rc = unsafe { sfs_checkout(h, p.as_ptr(), version, std::ptr::null_mut(), 0, &raw mut n) };
+        assert_eq!((rc, n), (SFS_ERR_BUFFER_TOO_SMALL, len));
+        unsafe { sfs_close(h) };
+    }
+
     // ── OK roundtrip (write + read) ───────────────────────────────────────
 
     #[test]
@@ -1632,7 +1740,7 @@ mod tests {
         let file_path = to_cstr("/wireup_test");
         let payload = b"sfs C-ABI wireup test payload";
 
-        // Phase 1: create + write.
+        // Create + write.
         {
             let mut h: *mut SfsHandle = std::ptr::null_mut();
             assert_eq!(
@@ -1650,7 +1758,7 @@ mod tests {
             unsafe { sfs_close(h) };
         }
 
-        // Phase 2: open + read.
+        // Open + read.
         {
             let mut h: *mut SfsHandle = std::ptr::null_mut();
             assert_eq!(

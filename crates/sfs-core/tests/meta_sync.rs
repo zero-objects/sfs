@@ -4,8 +4,9 @@
 //!
 //! Before the fix, `export_record`/`project_record` required a Content stream
 //! and `sync_manifest` skipped meta-only units, so directories and chmod/xattr
-//! changes stayed local and were invisible to peers — violating D-4b ("unabhängige
-//! Lineage pro Stream") and D-13 ("Folder … versioniert/gesynct wie alles").
+//! changes stayed local and were invisible to peers — violating D-4b (each
+//! stream has its own lineage) and D-13 (directories are versioned and synced
+//! like everything else).
 //!
 //! These tests drive the sync primitives directly (export_record/import_record,
 //! + content export_block/import_block where a content stream exists), mirroring

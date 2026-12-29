@@ -21,34 +21,45 @@
 //! of the HKDF info together with `ctx_bytes`. See the constants below; the
 //! golden vectors (docs/kernel-driver/04-crypto.md §10) are authoritative.
 //!
-//! # Security invariant
+//! # A nonce must not repeat under a key
 //!
-//! **A (key, nonce) pair MUST NOT be reused for GCM.** With one key per
-//! container the ctx36-bound nonce is the sole uniqueness anchor: each
-//! `(uuid, frag, version, key_epoch)` tuple is encrypted exactly once.
-//! `version` alone is insufficient — a `sync_id` can roll back under the
-//! same `root_key`; the `key_epoch` component (Security-Fix #4), bumped on
-//! every restore/rotation, keeps the derived nonce unique. Callers must uphold
-//! this invariant. If it were violated, GCM nonce reuse would completely
-//! compromise both confidentiality and integrity.
+//! Two plaintexts under one (key, nonce) pair reveal their XOR and the
+//! authentication key.  The derived nonce repeats when a
+//! `(uuid, frag, version, key_epoch)` tuple is sealed twice with different
+//! content, and that happens: after a crash or a failed operation the version
+//! falls back to the committed one and the next write assigns it again, and two
+//! copies of a container go on from the same version.  Whoever holds both
+//! images has both ciphertexts.
 //!
-//! Accepted D4c trade-off: the NIST nonce-birthday ceiling (~2³² sealed
-//! fragments) now applies container-wide per `key_epoch` instead of
-//! per-fragment (write-24 D4c, „Preis").
+//! Suites 1 and 3 with the derived nonce are therefore read, not written.  New
+//! content is sealed under suite 4 ([`AeadAes256GcmNt`]):
+//!
+//! ```text
+//! nonce  = 12 random bytes
+//! sealed = AES-256-GCM(K_content_gcm, nonce, aad = ctx_bytes, plaintext) = ciphertext || tag
+//! form   = ciphertext || nonce || tag
+//! ```
+//!
+//! With random nonces the probability of any repetition under one key stays
+//! below 2⁻³² up to 2³² sealed fragments (NIST SP 800-38D §8.3); the derived
+//! nonces, a 96-bit hash, had the same bound.  A re-key starts a new key.
+//! The archive format ([`crate::archive`]) derives its versions from the content
+//! and seals each archive once; it stays with suite 1.
 //!
 //! # Output format
 //!
-//! `seal` output: `ciphertext_and_tag` (no prepended nonce — nonce is always
-//! re-derived from `BlockCtx` on `open`).
+//! `seal` of suites 1 and 3: `ciphertext || tag` (the nonce is derived from
+//! `BlockCtx` on `open`); of suite 4: `ciphertext || nonce || tag`.
 
 use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
-    Aes256Gcm, Key, Nonce,
+    aead::{Aead, AeadInOut, KeyInit, Payload},
+    Aes256Gcm,
 };
 use hkdf::Hkdf;
 use sha2::Sha256;
 
-use super::{BlockCtx, CipherSuite, CipherSuiteId, CIPHER_AES256_GCM};
+use super::tag::{split, NONCE_LEN, NONCE_TAG_LEN};
+use super::{BlockCtx, CipherSuite, CipherSuiteId, CIPHER_AES256_GCM, CIPHER_AES256_GCM_NT, CIPHER_AES256_GCM_RT};
 use crate::{Error, Result};
 
 /// AES-256-GCM authenticated cipher suite.
@@ -78,9 +89,8 @@ const SALT_CONTENT_KEY: &[u8] = b"sfs-gcm-content-key-salt-v1";
 ///
 /// # Safety
 ///
-/// The nonce is unique iff `(key, ctx)` is unique. Because `ctx.version` is
-/// immutable in sfs, and `(uuid, frag, version, key_epoch)` tuples are never
-/// reused, the nonce is unique per `(key, ctx)` pair.
+/// The nonce is unique iff `(key, ctx)` is unique, which content fragments do
+/// not guarantee (see the module docs).
 fn derive_nonce(key: &[u8; 32], ctx: &BlockCtx) -> [u8; 12] {
     let hk = Hkdf::<Sha256>::new(Some(SALT_NONCE), key);
     let mut info = [0u8; NONCE_INFO.len() + 36];
@@ -98,8 +108,8 @@ fn derive_nonce(key: &[u8; 32], ctx: &BlockCtx) -> [u8; 12] {
 ///
 /// Ctx-independent by design: ONE content key per (suite, container). Agility
 /// and uniqueness are carried by the suite label, the per-fragment ctx36-bound
-/// nonce, and per-suite domain separation — not by per-fragment keys (write-24
-/// D4c). The kernel derives this once at mount and keys its GCM tfm with it.
+/// nonce, and per-suite domain separation — not by per-fragment keys
+/// (D4c). The kernel derives this once at mount and keys its GCM tfm with it.
 pub(crate) fn derive_content_key(root_key: &[u8; 32]) -> [u8; 32] {
     let hk = Hkdf::<Sha256>::new(Some(SALT_CONTENT_KEY), root_key);
     let mut out = [0u8; 32];
@@ -135,12 +145,8 @@ impl AeadAes256Gcm {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Vec<u8> {
-        let aes_key = Key::<Aes256Gcm>::from_slice(key);
-        let cipher = Aes256Gcm::new(aes_key);
-        let gcm_nonce = Nonce::from_slice(nonce);
-
-        cipher
-            .encrypt(gcm_nonce, Payload { msg: plaintext, aad })
+        Aes256Gcm::new(key.into())
+            .encrypt(nonce.into(), Payload { msg: plaintext, aad })
             .expect("AES-256-GCM encryption must not fail for valid key and nonce")
     }
 
@@ -161,12 +167,8 @@ impl AeadAes256Gcm {
         aad: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>> {
-        let aes_key = Key::<Aes256Gcm>::from_slice(key);
-        let cipher = Aes256Gcm::new(aes_key);
-        let gcm_nonce = Nonce::from_slice(nonce);
-
-        cipher
-            .decrypt(gcm_nonce, Payload { msg: ciphertext, aad })
+        Aes256Gcm::new(key.into())
+            .decrypt(nonce.into(), Payload { msg: ciphertext, aad })
             .map_err(|_| {
                 Error::Integrity(
                     "AES-256-GCM authentication failed: tag mismatch, wrong nonce, or AAD mismatch"
@@ -189,25 +191,103 @@ impl CipherSuite for AeadAes256Gcm {
         let content_key = derive_content_key(key);
         let nonce_bytes = derive_nonce(&content_key, ctx);
 
-        let aes_key = Key::<Aes256Gcm>::from_slice(&content_key);
-        let cipher = Aes256Gcm::new(aes_key);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        Ok(cipher
-            .encrypt(nonce, plaintext)
+        Ok(Aes256Gcm::new((&content_key).into())
+            .encrypt((&nonce_bytes).into(), plaintext)
             .expect("AES-256-GCM encryption must not fail for valid key and nonce"))
     }
 
     fn open(&self, key: &[u8; 32], ctx: &BlockCtx, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let mut buf = ciphertext.to_vec();
+        self.open_in_place(key, ctx, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn open_in_place(&self, key: &[u8; 32], ctx: &BlockCtx, buf: &mut Vec<u8>) -> Result<()> {
         let content_key = derive_content_key(key);
         let nonce_bytes = derive_nonce(&content_key, ctx);
 
-        let aes_key = Key::<Aes256Gcm>::from_slice(&content_key);
-        let cipher = Aes256Gcm::new(aes_key);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        Aes256Gcm::new((&content_key).into())
+            .decrypt_in_place((&nonce_bytes).into(), b"", buf)
+            .map_err(|_| Error::Crypto("AES-256-GCM authentication tag verification failed".into()))
+    }
+}
 
+/// AES-256-GCM, "tag in the record" (format v14): the same AEAD as
+/// [`AeadAes256Gcm`] under suite ID [`CIPHER_AES256_GCM_RT`] (`3`).  `seal`
+/// returns `ciphertext || tag` as before; the caller splits the tag off
+/// ([`super::tag`]) because [`CipherSuite::detached_tag_len`] of this suite
+/// is 16.
+pub struct AeadAes256GcmRt;
+
+impl CipherSuite for AeadAes256GcmRt {
+    fn id(&self) -> CipherSuiteId {
+        CIPHER_AES256_GCM_RT
+    }
+
+    fn authenticated(&self) -> bool {
+        true
+    }
+
+    fn seal(&self, key: &[u8; 32], ctx: &BlockCtx, plaintext: &[u8]) -> Result<Vec<u8>> {
+        AeadAes256Gcm.seal(key, ctx, plaintext)
+    }
+
+    fn open(&self, key: &[u8; 32], ctx: &BlockCtx, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        AeadAes256Gcm.open(key, ctx, ciphertext)
+    }
+
+    fn open_in_place(&self, key: &[u8; 32], ctx: &BlockCtx, buf: &mut Vec<u8>) -> Result<()> {
+        AeadAes256Gcm.open_in_place(key, ctx, buf)
+    }
+}
+
+/// AES-256-GCM with a random nonce, nonce and tag in the record (format v14),
+/// suite ID [`CIPHER_AES256_GCM_NT`] (`4`).  `seal` returns
+/// `ciphertext || nonce || tag`; the caller keeps the last
+/// [`NONCE_TAG_LEN`] bytes in the record ([`super::tag`]).  Sealing the same
+/// fragment twice gives two different ciphertexts.
+pub struct AeadAes256GcmNt;
+
+impl CipherSuite for AeadAes256GcmNt {
+    fn id(&self) -> CipherSuiteId {
+        CIPHER_AES256_GCM_NT
+    }
+
+    fn authenticated(&self) -> bool {
+        true
+    }
+
+    fn seal(&self, key: &[u8; 32], ctx: &BlockCtx, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| Error::Crypto(format!("no random bytes for a nonce: {e}")))?;
+        let mut out = Vec::with_capacity(plaintext.len() + NONCE_TAG_LEN);
+        out.extend_from_slice(plaintext);
+        let cipher = Aes256Gcm::new((&derive_content_key(key)).into());
+        let tag = cipher
+            .encrypt_inout_detached((&nonce).into(), &ctx.to_bytes(), out.as_mut_slice().into())
+            .map_err(|_| Error::Crypto("AES-256-GCM: plaintext too long".into()))?;
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    fn open(&self, key: &[u8; 32], ctx: &BlockCtx, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let mut buf = ciphertext.to_vec();
+        self.open_in_place(key, ctx, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn open_in_place(&self, key: &[u8; 32], ctx: &BlockCtx, buf: &mut Vec<u8>) -> Result<()> {
+        let (ct, nonce_tag) = split(buf, NONCE_TAG_LEN).map_err(|e| Error::Crypto(e.to_string()))?;
+        let ct_len = ct.len();
+        let (nonce, tag) = nonce_tag.split_at(NONCE_LEN);
+        let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("split at NONCE_TAG_LEN");
+        let tag: [u8; NONCE_TAG_LEN - NONCE_LEN] = tag.try_into().expect("split at NONCE_TAG_LEN");
+        buf.truncate(ct_len);
+        let cipher = Aes256Gcm::new((&derive_content_key(key)).into());
         cipher
-            .decrypt(nonce, ciphertext)
+            .decrypt_inout_detached((&nonce).into(), &ctx.to_bytes(), buf.as_mut_slice().into(), (&tag).into())
             .map_err(|_| Error::Crypto("AES-256-GCM authentication tag verification failed".into()))
     }
 }
@@ -215,6 +295,40 @@ impl CipherSuite for AeadAes256Gcm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Suite 4 is AES-256-GCM under the container's content key with the nonce
+    /// it carries and the context as additional data; every seal takes a new
+    /// nonce, and the block opens at its own place alone.
+    #[test]
+    fn random_nonce_suite() {
+        let c = BlockCtx { uuid: [7u8; 16], frag: 3, version: 42, key_epoch: 9 };
+        for pt in [&b""[..], b"x", b"content of a fragment"] {
+            let a = AeadAes256GcmNt.seal(KEY, &c, pt).unwrap();
+            let b = AeadAes256GcmNt.seal(KEY, &c, pt).unwrap();
+            assert_eq!(a.len(), pt.len() + NONCE_TAG_LEN);
+            let nonce = |s: &[u8]| -> [u8; NONCE_LEN] { s[pt.len()..pt.len() + NONCE_LEN].try_into().unwrap() };
+            assert_ne!(nonce(&a), nonce(&b), "a new nonce per seal");
+            let want = AeadAes256Gcm::seal_with_nonce(&derive_content_key(KEY), &nonce(&a), &c.to_bytes(), pt);
+            assert_eq!([&a[..pt.len()], &a[pt.len() + NONCE_LEN..]].concat(), want);
+            for s in [&a, &b] {
+                assert_eq!(AeadAes256GcmNt.open(KEY, &c, s).unwrap(), pt);
+            }
+            for other in [
+                BlockCtx { uuid: [8u8; 16], ..c.clone() },
+                BlockCtx { frag: 4, ..c.clone() },
+                BlockCtx { version: 43, ..c.clone() },
+                BlockCtx { key_epoch: 8, ..c.clone() },
+            ] {
+                assert!(AeadAes256GcmNt.open(KEY, &other, &a).is_err(), "{other:?}");
+            }
+            for i in 0..a.len() {
+                let mut bad = a.clone();
+                bad[i] ^= 1;
+                assert!(AeadAes256GcmNt.open(KEY, &c, &bad).is_err(), "byte {i}");
+            }
+        }
+        assert!(AeadAes256GcmNt.open(KEY, &c, &[0u8; NONCE_TAG_LEN - 1]).is_err(), "too short");
+    }
 
     const KEY: &[u8; 32] = b"aead-unit-test-key-32-bytes-xxxx";
 

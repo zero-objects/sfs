@@ -1,4 +1,4 @@
-//! P8.8b — adversarial robustness of the NoSQL codecs (release gate).
+//! Adversarial robustness of the NoSQL codecs (release gate).
 //!
 //! `Value::decode` and `Record::decode_content` parse bytes that (via sync)
 //! may originate from another replica: they must be total — malformed input

@@ -1,52 +1,36 @@
 #!/usr/bin/env bash
-# WS6 6.2 — end-to-end roundtrip harness.
+# Scripted changes to a container, checked by both sides.
 #
-# For each cipher × scenario:
-#   1. build a base container (a Rust-written golden of that cipher);
-#   2. apply a scripted mutation batch via sfs_mut (the SAME portable core the
-#      kernel compiles), emitting a manifest + a cowcheck .expect;
-#   3. (i)   sfs_verify --image: manifest diff (size+sha + #type + name-level
-#            readdir + #attr) through the kernel object code;
-#   4. (ii)  sfs-fsck: the Rust engine's structural check must be green;
-#   5. (iii) sfs_cowcheck.sh: Rust sfs-cat SHA of every file + MVCC history
-#            (`sfs-cat --version`) + sfs-stat attr + negative lookups;
-#   6. (iv)  BOTH DIRECTIONS (write-06): the Rust engine opens the SAME
-#            container, writes Y, and the kernel object code re-reads it —
-#            sfs-cat(rust) SHA == sfs_verify --cat(kernel) SHA.
+# For each fixture and script:
+#   1. sfs_mut applies the script with the portable code of the module. At every
+#      publish it compares the names a mount would show, and then the committed
+#      container, with its model;
+#   2. sfs_verify reads the container and compares it with the manifest;
+#   3. sfs-fsck and sfs_cowcheck.sh: the Rust engine finds the container in order
+#      and reads the same names, contents and attributes;
+#   4. the Rust engine writes the same container, and the code of the module
+#      finds it in order and reads the same content. sfs-write has no signing
+#      key, so not for a signed container.
 #
-# The scenarios deliberately batch many namespace + content ops into ONE
-# publish (no intermediate publish): sfs_mut asserts, for every publish, that
-# the live overlay readdir (trie ∪ ns) already equals the shadow AND that the
-# committed trie + content equals the shadow afterwards — the check that makes
-# the WS4 ns-smoke "always remount, never test the live overlay" blind spot
-# impossible to reintroduce.
+# A script puts many operations into one commit on purpose: a test that looks
+# only after a new mount does not see errors in what a mount shows before.
 #
-# Usage: roundtrip.sh [golden-dir] [rust-release-bin-dir]
+# Usage: [OUT=<dir of the programs>] roundtrip.sh <fixtures> <Rust programs>
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-GOLDEN="${1:-/tmp/sfs-golden}"
-BINS="${2:-$here/../../target/release}"
+[ $# = 2 ] || { echo "usage: [OUT=<dir>] $0 <fixtures> <Rust programs>"; exit 2; }
+GOLDEN="$(cd "$1" && pwd)"
+BINS="$(cd "$2" && pwd)"
+OUT="$(cd "${OUT:-$here}" && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/sfs-roundtrip.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-
-MUT="$here/sfs_mut"
-VERIFY="$here/sfs_verify"
-COWCHECK="$here/sfs_cowcheck.sh"
 fail=0
 
-sha() { "$BINS/sfs-cat" "$1" "$2" | shasum -a 256 | cut -d' ' -f1; }
-
-# ── scenario scripts ─────────────────────────────────────────────────────────
-# A "flat" batch (many ops, ONE publish) and a "deep" batch exercising nested
-# paths + directory-prefix rename (the deep-readdir path the count-only smoke
-# could not see).
-# rt_regrow / rt_a_moved regrow a COMMITTED-EMPTY unit across a fragsize
-# band: with nfrags==0 nothing froze the exponent, the engine derives it
-# from the fold's final size — the harness must mirror that (found by the
-# xts seed=6 soak).
-scen_flat="$WORK/flat.script"
-cat > "$scen_flat" <<'EOF'
+# Many operations on few files. A committed file of length 0 has no fragment
+# size yet: the one it gets comes from what is written then (rt_regrow,
+# rt_a_moved).
+cat > "$WORK/flat" <<'END'
 create /rt_a 5000 11
 create /rt_b 200000 12
 create /rt_regrow 0 13
@@ -56,7 +40,7 @@ write /rt_a 100 300 21
 write /rt_b 65000 8000 22
 chmod /hello.txt 0640
 publish
-overwrite /rt_a 0 40 31
+write /rt_a 0 40 31
 truncate /rt_b 3000
 extend /rt_b 90000
 rename /rt_a /rt_a_moved
@@ -69,10 +53,10 @@ publish
 defrag
 trim
 verify
-EOF
+END
 
-scen_deep="$WORK/deep.script"
-cat > "$scen_deep" <<'EOF'
+# Directories in directories, moved with what is in them.
+cat > "$WORK/deep" <<'END'
 mkdir /deep
 mkdir /deep/x
 create /deep/x/f1 4096 41
@@ -85,71 +69,104 @@ write /deep/x/f2 50000 20000 44
 truncate /deep/x/f2 12000
 rename /deep/x/f1 /deep/x/f1r
 unlink /deep/x/y/f3
+rename /deep/x /moved
+mkdir /deep/x
+create /deep/x/f1 10 45
+publish
+rename /moved/y /deep/x/y
 publish
 verify
-EOF
+END
 
-run_scenario() { # <cipher-variant> <base-golden> <scenario-file> <sign-seed|"">
-	local variant="$1" base="$2" script="$3" seed="$4"
-	local tag="$variant-$(basename "$script" .script)"
-	local img="$WORK/$tag.sfs" man="$WORK/$tag.manifest" exp="$WORK/$tag.sfs.expect"
-	local seedarg=()
+# Names of one unit, and replacing a file by another.
+cat > "$WORK/links" <<'END'
+mkdir /l
+create /l/one 9000 51
+link /l/one /l/two
+link /l/one /three
+publish
+write /three 100 50 52
+unlink /l/one
+publish
+create /l/new 300 53
+rename /l/new /l/two
+publish
+unlink /three
+publish
+verify
+END
+
+# Closed and opened again, power cuts, and the maintenance of a mount.
+cat > "$WORK/life" <<'END'
+create /c1 300000 61
+create /c2 5000 62
+publish
+reopen
+write /c1 1000 90000 63
+crash 3
+write /c1 1000 90000 64
+create /c3 70000 65
+crash 40
+write /c1 200000 5000 66
+write /c2 0 5000 67
+publish
+write /c1 200000 5000 68
+publish
+evict 0
+evict 400000000 1
+defrag
+reopen
+trim
+verify
+END
+
+run_script() { # <fixture> <script> [<seed to sign with>]
+	local tag="$1-$2" seed="${3:-}"
+	local img="$WORK/$1-$2.sfs" key=() probe at rust kernel
 
 	printf '\n=== roundtrip: %s ===\n' "$tag"
-	cp "$GOLDEN/golden-$base.sfs" "$img"
-	[ -n "$seed" ] && seedarg=(--sign-seed "$seed")
+	cp "$GOLDEN/golden-$1.sfs" "$img"
+	[ -n "$seed" ] && key=(--sign-seed "$seed")
 
-	# (mutate) — sfs_mut runs the live==committed==shadow assertions itself.
-	if ! "$MUT" "$img" ${seedarg[@]+"${seedarg[@]}"} --script "$script" \
-		--manifest "$man" --expect "$exp"; then
-		echo "  FAIL: sfs_mut ($tag)"; fail=1; return
-	fi
-	# (i) kernel-objectcode manifest diff
-	if ! "$VERIFY" --image "$img" "$man" "$tag"; then
-		echo "  FAIL: sfs_verify --image ($tag)"; fail=1; return
-	fi
-	# (ii) Rust structural check
-	if ! "$BINS/sfs-fsck" "$img" >/dev/null; then
-		echo "  FAIL: sfs-fsck ($tag)"; fail=1; return
-	fi
-	# (iii) Rust content + history + attr + negatives
-	if ! "$COWCHECK" "$img" "$BINS" >/dev/null; then
-		echo "  FAIL: sfs_cowcheck ($tag)"; "$COWCHECK" "$img" "$BINS" | tail; fail=1; return
-	fi
-	# (iv) both directions — Rust writes, kernel object code re-reads.
+	"$OUT/sfs_mut" "$img" ${key[@]+"${key[@]}"} --script "$WORK/$2" \
+		--manifest "$img.manifest" --expect "$img.expect" ||
+		{ echo "  FAIL: sfs_mut ($tag)"; fail=1; return; }
+	"$OUT/sfs_verify" --image "$img" "$img.manifest" ||
+		{ echo "  FAIL: sfs_verify ($tag)"; fail=1; return; }
+	"$here/sfs_cowcheck.sh" "$img" "$BINS" > "$img.log" ||
+		{ grep -v '^  ok' "$img.log"; echo "  FAIL: Rust ($tag)"; fail=1; return; }
+
 	if [ -z "$seed" ]; then
-		# pick a plain file the scenario left live
-		local probe
-		probe=$("$BINS/sfs-ls" "$img" | grep -E '^/(hello|len|big|sparse)' | head -1)
-		if [ -n "$probe" ]; then
-			"$BINS/sfs-write" "$img" write "$probe" 0 64 200
-			local rsha csha
-			rsha=$(sha "$img" "$probe")
-			csha=$("$VERIFY" --cat "$img" "$probe")
-			if [ "$rsha" != "$csha" ]; then
-				echo "  FAIL: both-directions $probe (rust=$rsha kernel=$csha)"; fail=1; return
-			fi
-			echo "  ok  both-directions: rust-write($probe) == kernel-read"
-		fi
-	else
-		echo "  (both-directions skipped: signed container — Rust write needs the signing key)"
+		probe=/big.bin at=5000
+		# 300 bytes long: sfs-write leaves no gaps.
+		[ "$1" = merged ] && probe=/l/two at=100
+		"$BINS/sfs-write" "$img" write "$probe" "$at" 640 200 &&
+		"$BINS/sfs-write" "$img" create /from/rust 20000 7 &&
+		"$BINS/sfs-write" "$img" extend "$probe" 3000000 &&
+		"$OUT/sfs_verify" --check "$img" ||
+			{ echo "  FAIL: after a change by Rust ($tag)"; fail=1; return; }
+		for probe in "$probe" /from/rust; do
+			rust=$("$BINS/sfs-cat" "$img" "$probe" | shasum -a 256 | cut -d' ' -f1)
+			kernel=$("$OUT/sfs_verify" --cat "$img" "$probe")
+			[ "$rust" = "$kernel" ] ||
+				{ echo "  FAIL: $probe: Rust $rust, kernel $kernel ($tag)"; fail=1; return; }
+		done
 	fi
 	echo "  == roundtrip $tag: PASS =="
+	rm -f "$img" "$img".*
 }
 
-for cfg in "none none" "xts xts" "gcm gcm"; do
-	set -- $cfg
-	run_scenario "$1" "$2" "$scen_flat" ""
-	run_scenario "$1" "$2" "$scen_deep" ""
+for v in none xts gcm; do
+	for s in flat deep links life; do
+		run_script "$v" "$s"
+	done
 done
-# Signed container (Fresh-signing through the same core).
-run_scenario "signed-gcm" "signed-gcm" "$scen_flat" \
-	5151515151515151515151515151515151515151515151515151515151515151
+run_script merged links
+for s in flat links life; do
+	run_script signed-gcm "$s" \
+		5151515151515151515151515151515151515151515151515151515151515151
+done
 
 echo
-if [ "$fail" = 0 ]; then
-	echo "== roundtrip: ALL PASS =="
-else
-	echo "== roundtrip: FAIL =="
-fi
+[ "$fail" = 0 ] && echo "== roundtrip: ALL PASS ==" || echo "== roundtrip: FAIL =="
 exit "$fail"

@@ -1,6 +1,6 @@
-//! Defragmentation / cold-front compaction for the sfs container (Phase 4, Task 10).
+//! Defragmentation / cold-front compaction for the sfs container.
 //!
-//! The core operation is [`Engine::defrag`], implemented in `version::store`.
+//! The core operation is `Engine::defrag`, implemented in `version::store`.
 //! This module exports only the [`DefragReport`] return type.
 //!
 //! # Semantics: what defrag does and does NOT do
@@ -17,7 +17,7 @@
 //! entirely** — their block addresses are not touched, their parent chain is not
 //! severed, and their blocks are never freed.  This guarantees that
 //! `history()`/`checkout()` always return correct data before and after defrag,
-//! and that commit-pinned "Sourcesave" versions (Task 12/13 guarantee) are never
+//! and that commit-pinned "Sourcesave" versions are never
 //! destroyed.
 //!
 //! # What is reclaimed
@@ -45,8 +45,8 @@
 //! the new catalog roots point to the relocated blocks.  The old blocks (at
 //! higher addresses) are now unreachable orphans.
 
-/// Report returned by [`Engine::defrag`] and
-/// [`Engine::defrag_simulate_crash_before_commit`].
+/// Report returned by `Engine::defrag` and
+/// `Engine::defrag_simulate_crash_before_commit`.
 ///
 /// # Crash-safety scope
 ///

@@ -1,9 +1,6 @@
-//! Write-back cache for open file handles — **dirty-range buffering** (Phase 4 T6).
+//! Write-back cache for open files — **dirty-range buffering**.
 //!
-//! # What changed from Phase 2 (whole-file buffering)
-//!
-//! Phase 2 buffered the entire file as a single `Vec<u8>` (`base` + `buffer`).
-//! Phase 4 replaces that with **coalesced dirty-range buffering**:
+//! # What is buffered
 //!
 //! - Only the byte ranges that have been **written** are kept in RAM.
 //! - Reads from unwritten ranges are satisfied lazily by calling back to the
@@ -55,19 +52,25 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
-/// Write-back cache for a single open file handle.
+/// Write-back cache of one open file, shared by all its handles.
 ///
 /// Maintains coalesced dirty extents and the logical file length.
-/// Created once per `open_fh` call; dropped on `release`.
+/// Created when the file is opened, dropped with its last handle.
 pub struct WbCache {
     /// Logical file length.  Updated by `write` and `truncate`.
     len: u64,
     /// Dirty byte ranges: maps `start_offset → data`.  Non-overlapping,
     /// non-adjacent (always coalesced by `write`).
     ranges: BTreeMap<u64, Vec<u8>>,
-    /// True when at least one `write` has been issued since the last flush.
-    dirty: bool,
+    /// Sum of the lengths in `ranges`.
+    bytes: u64,
+    /// When the oldest change since the last flush was made, `None` when clean.
+    dirty: Option<Instant>,
+    /// Time of the last write (Unix seconds, nanoseconds) that the metadata
+    /// do not show yet.
+    written: Option<(i64, u32)>,
 }
 
 impl WbCache {
@@ -79,7 +82,9 @@ impl WbCache {
         WbCache {
             len: base_len,
             ranges: BTreeMap::new(),
-            dirty: false,
+            bytes: 0,
+            dirty: None,
+            written: None,
         }
     }
 
@@ -121,10 +126,11 @@ impl WbCache {
                 // Safe to extend in place: no right neighbour to coalesce with.
                 let v = self.ranges.get_mut(&r_start).unwrap();
                 v.extend_from_slice(data);
+                self.bytes += data.len() as u64;
                 if end > self.len {
                     self.len = end;
                 }
-                self.dirty = true;
+                self.dirty.get_or_insert_with(Instant::now);
                 return;
             }
         }
@@ -150,6 +156,7 @@ impl WbCache {
         // Now merge all those ranges into our new extent.
         for r_start in to_merge {
             let r_data = self.ranges.remove(&r_start).unwrap();
+            self.bytes -= r_data.len() as u64;
             let r_end = r_start + r_data.len() as u64;
 
             // Extend new extent to cover the union.
@@ -177,13 +184,14 @@ impl WbCache {
         let rel_offset = (offset - new_start) as usize;
         new_data[rel_offset..rel_offset + data.len()].copy_from_slice(data);
 
+        self.bytes += new_data.len() as u64;
         self.ranges.insert(new_start, new_data);
 
         // Update logical length.
         if end > self.len {
             self.len = end;
         }
-        self.dirty = true;
+        self.dirty.get_or_insert_with(Instant::now);
     }
 
     /// Read up to `size` bytes from offset `offset` in the merged (dirty ↔ base) view.
@@ -299,9 +307,10 @@ impl WbCache {
             }
         }
 
+        self.bytes = self.ranges.values().map(|r| r.len() as u64).sum();
         self.len = new_len;
         // Mark dirty so the adapter knows to flush the truncated state.
-        self.dirty = true;
+        self.dirty.get_or_insert_with(Instant::now);
     }
 
     /// Consume dirty state and return the coalesced extents to flush, or `None`
@@ -310,17 +319,34 @@ impl WbCache {
     /// Returned extents are `(offset, data)` pairs ordered by offset.
     /// After this call, the cache is marked clean and `ranges` is cleared.
     pub fn take_dirty_ranges(&mut self) -> Option<Vec<(u64, Vec<u8>)>> {
-        if !self.dirty {
-            return None;
-        }
-        let extents: Vec<(u64, Vec<u8>)> = std::mem::take(&mut self.ranges).into_iter().collect();
-        self.dirty = false;
-        Some(extents)
+        self.dirty.take()?;
+        self.bytes = 0;
+        Some(std::mem::take(&mut self.ranges).into_iter().collect())
     }
 
     /// Return whether the cache has unflushed dirty data.
     pub fn is_dirty(&self) -> bool {
+        self.dirty.is_some()
+    }
+
+    /// When the oldest unflushed change was made.
+    pub fn dirty_since(&self) -> Option<Instant> {
         self.dirty
+    }
+
+    /// Bytes held in RAM.
+    pub fn dirty_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Notes the time of a write (Unix seconds, nanoseconds).
+    pub fn set_written(&mut self, at: Option<(i64, u32)>) {
+        self.written = at;
+    }
+
+    /// The time of the last write the metadata do not show yet.
+    pub fn written(&self) -> Option<(i64, u32)> {
+        self.written
     }
 
     /// Return the current logical file length.

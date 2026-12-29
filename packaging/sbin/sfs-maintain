@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # sfs-maintain — run online maintenance (evict / trim / defrag) on a mounted
-# sfs container via the WS11 sfsctl ioctls (WS12 12.7).
+# sfs container via the ioctls of sfsctl.
 #
 # Usage: sfs-maintain <mountpoint>
 #
 # Driven by /etc/sfs/maintain.conf (sourced if present):
 #   SFS_MAINTAIN_OPS="evict trim"     # which ops to run, in order
-#   SFS_MAINTAIN_EVICT_NOW=""         # optional --now SECS for evict (retention horizon)
 #   SFS_MAINTAIN_TARGET="."           # path inside the mount to act on (default: root)
 #   SFSCTL=/usr/local/sbin/sfsctl     # sfsctl binary
 #
@@ -19,7 +18,6 @@ MNT="${1:?usage: sfs-maintain <mountpoint>}"
 
 # Defaults (overridable via the config file).
 SFS_MAINTAIN_OPS="evict trim"
-SFS_MAINTAIN_EVICT_NOW=""
 SFS_MAINTAIN_TARGET="."
 SFSCTL="${SFSCTL:-/usr/local/sbin/sfsctl}"
 [ -r /etc/sfs/maintain.conf ] && . /etc/sfs/maintain.conf
@@ -34,13 +32,8 @@ rc=0
 for op in $SFS_MAINTAIN_OPS; do
     case "$op" in
         evict)
-            if [ -n "$SFS_MAINTAIN_EVICT_NOW" ]; then
-                echo "sfs-maintain: evict --now $SFS_MAINTAIN_EVICT_NOW $TARGET"
-                "$SFSCTL" evict --now "$SFS_MAINTAIN_EVICT_NOW" "$TARGET" || rc=$?
-            else
-                echo "sfs-maintain: evict $TARGET"
-                "$SFSCTL" evict "$TARGET" || rc=$?
-            fi
+            echo "sfs-maintain: evict $TARGET"
+            "$SFSCTL" evict "$TARGET" || rc=$?
             ;;
         trim)
             echo "sfs-maintain: trim $TARGET"

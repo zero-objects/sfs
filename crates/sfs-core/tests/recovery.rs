@@ -1,4 +1,4 @@
-//! Integration tests for Task 14: Scan-Recovery (D-22).
+//! Integration tests: Scan-Recovery (D-22).
 //!
 //! Levels:
 //! - **Wireup:** create units + write content; corrupt the IdCatalog ROOT on
@@ -108,10 +108,10 @@ fn wireup_corrupt_id_catalog_root_then_recover() {
     );
 }
 
-// ── Wireup: corrupt BOTH catalog roots → all UUIDs go to lost+found ──────────
+// ── Wireup: corrupt BOTH catalog roots → the records name the units ──────────
 
 #[test]
-fn wireup_both_catalog_roots_corrupt_relinks_to_lost_found() {
+fn wireup_both_catalog_roots_corrupt_takes_the_names_of_the_records() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("test.sfs");
 
@@ -142,30 +142,13 @@ fn wireup_both_catalog_roots_corrupt_relinks_to_lost_found() {
     let report = scan_recover(&path, PHASE1_KEY).expect("scan_recover");
     assert!(report.units_found >= 1);
     assert!(report.uuid_heads_rebuilt >= 1);
-    // Since KeyCatalog is corrupt, the unit should end up in lost+found.
-    assert!(
-        report.units_relinked_lostfound >= 1,
-        "corrupt KeyCatalog must trigger lost+found relinking"
-    );
+    assert_eq!((report.units_named_by_record, report.units_relinked_lostfound), (1, 0), "{report:?}");
 
     // Engine opens normally after recovery.
     let eng = Engine::open(&path).expect("open after recover");
 
-    // The unit should be accessible under lost+found.
-    let paths = eng.list("").expect("list");
-    let lf_paths: Vec<&String> = paths
-        .iter()
-        .filter(|p| p.starts_with(".sfs/lost+found/"))
-        .collect();
-    assert!(
-        !lf_paths.is_empty(),
-        "at least one lost+found entry expected; got paths: {paths:?}"
-    );
-
-    // The content at the lost+found path must match original data.
-    let lf_path = lf_paths[0];
-    let got = eng.read_at(lf_path, 0, data.len() + 10).expect("read lost+found");
-    assert_eq!(&got[..data.len()], data, "lost+found content must match");
+    assert_eq!(eng.list("").expect("list"), ["/x"]);
+    assert_eq!(eng.read("/x").expect("read"), data);
 }
 
 // ── E2E: multi-unit multi-version container, corrupt roots, recover ───────────
@@ -230,59 +213,17 @@ fn e2e_multiunit_corrupt_catalog_recover_then_checkout() {
     // Reopen.
     let eng = Engine::open(&path).expect("open after recover");
 
-    // All readable paths (either original or lost+found).
+    // The paths come from the records.
     let all_paths = eng.list("").expect("list");
-    assert!(
-        !all_paths.is_empty(),
-        "at least one path must be accessible after recovery"
-    );
+    assert_eq!(all_paths, ["/doc", "/notes", "/readme"]);
+    assert_eq!(eng.read("/doc").expect("read /doc"), v2, "current /doc must hold v2 content");
 
-    // Try to read /doc at the current (v2) version via original path if it survived,
-    // else via a lost+found path.
-    if all_paths.iter().any(|p| p == "/doc") {
-        let content = eng.read_at("/doc", 0, 100).expect("read /doc");
-        // v2 should be present (the head record holds v2).
-        assert_eq!(
-            &content[..v2.len()],
-            v2,
-            "current /doc must hold v2 content"
-        );
-
-        // Assert that checkout of the committed historical version (v1_version)
-        // returns Ok AND the bytes exactly match the original v1 content.
-        // This proves that the head record's `parent` chain (which carries the v1
-        // fragment locations) survived on disk and is walked correctly post-recovery.
-        let checked_out = eng
-            .checkout("/doc", v1_version)
-            .expect("checkout of committed v1 version must succeed after recovery");
-        assert_eq!(
-            &checked_out[..v1.len()],
-            v1.as_ref(),
-            "checkout at v1_version must return exactly the v1 bytes"
-        );
-    } else {
-        // /doc ended up under lost+found — all lost+found entries have their original
-        // content intact on disk; the only thing lost is the path.  Verify that at
-        // least one lost+found entry contains v2 content (the elected head of /doc).
-        let lf_entries: Vec<&String> = all_paths
-            .iter()
-            .filter(|p| p.starts_with(".sfs/lost+found/"))
-            .collect();
-        assert!(!lf_entries.is_empty(), "must have at least one lost+found entry");
-
-        let found_v2 = lf_entries.iter().any(|p| {
-            if let Ok(bytes) = eng.read_at(p, 0, 100) {
-                bytes.len() >= v2.len() && &bytes[..v2.len()] == v2.as_ref()
-            } else {
-                false
-            }
-        });
-        assert!(
-            found_v2,
-            "at least one lost+found entry must contain v2 bytes (the /doc head); \
-             entries: {lf_entries:?}"
-        );
-    }
+    // Checkout of the committed historical version returns the original v1
+    // content: the head record's `parent` chain survived on disk.
+    let checked_out = eng
+        .checkout("/doc", v1_version)
+        .expect("checkout of committed v1 version must succeed after recovery");
+    assert_eq!(&checked_out[..v1.len()], v1.as_ref(), "checkout at v1_version");
 
     // Drop and reopen — must be consistent.
     drop(eng);
@@ -435,3 +376,75 @@ fn regression_cipher_none_both_header_slots_lost_still_recovers() {
     );
 }
 
+
+// ── Empty container with a destroyed catalog root ───────────────────
+//
+// With no unit record to rebuild from, recovery returned Ok and left the
+// header pointing at the destroyed nodes: every later write failed with
+// "both primary and backup GCM authentication failed".
+
+#[test]
+fn scan_recover_empty_container_with_destroyed_root_publishes_empty_catalogs() {
+    let key = [0x19u8; 32];
+    for which in ["key", "id", "both"] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("e.sfs");
+        drop(Engine::create_with_key(&path, key).unwrap());
+        let h = {
+            let b = Backend::open(&path).unwrap();
+            ContainerHeader::load(&b, Some(&key)).unwrap()
+        };
+        let roots = match which {
+            "key" => vec![h.roots.key_root],
+            "id" => vec![h.roots.id_root],
+            _ => vec![h.roots.key_root, h.roots.id_root],
+        };
+        {
+            let mut b = Backend::open(&path).unwrap();
+            for r in roots {
+                b.write_at(r, &vec![0u8; 2 * BASE_BLOCK as usize]).unwrap();
+            }
+            b.flush().unwrap();
+        }
+        let report = scan_recover(&path, key).expect("scan_recover");
+        assert_eq!(report.units_found, 0, "{which}");
+        assert!(report.catalog_rebuilt, "{which}: the destroyed catalog is replaced");
+        let mut eng = Engine::open_with_key(&path, key).unwrap();
+        eng.create_unit("/a").unwrap_or_else(|e| panic!("{which}: create after recover: {e:?}"));
+        eng.write("/a", 0, b"after").unwrap();
+        drop(eng);
+        let eng = Engine::open_with_key(&path, key).unwrap();
+        assert_eq!(eng.read("/a").unwrap(), b"after", "{which}");
+    }
+}
+
+// ── A write that a crash undid ───────────────────────────────────────────────
+
+/// The record of a write that crashed before its header commit stays on disk.
+/// The open puts the old bytes back, and later header commits make the number
+/// of the record look valid.  Without the id catalog recovery finds both.
+#[test]
+fn a_write_undone_after_a_crash_is_not_recovered() {
+    for cipher in [CIPHER_NONE, sfs_core::crypto::CIPHER_AES256_GCM] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.sfs");
+        let old: Vec<u8> = (0..20_000u32).map(|i| i as u8).collect();
+        let mut eng = Engine::create_with_cipher(&path, cipher).unwrap();
+        eng.create_unit("/a").unwrap();
+        eng.write("/a", 0, &old).unwrap();
+        eng.write_simulate_crash_before_commit("/a", 100, &[7; 9000]).unwrap();
+        drop(eng);
+        let mut eng = Engine::open(&path).unwrap();
+        assert_eq!(eng.read("/a").unwrap(), old);
+        eng.create_unit("/b").unwrap();
+        eng.write("/b", 0, b"later").unwrap();
+        drop(eng);
+
+        let id_root = ContainerHeader::load(&Backend::open(&path).unwrap(), Some(&PHASE1_KEY)).unwrap().roots.id_root;
+        corrupt_bytes(&path, id_root, 2 * BASE_BLOCK as usize);
+        scan_recover(&path, PHASE1_KEY).unwrap();
+        let eng = Engine::open(&path).unwrap();
+        assert_eq!(eng.read("/a").unwrap(), old, "cipher {cipher}");
+        assert_eq!(eng.read("/b").unwrap(), b"later");
+    }
+}

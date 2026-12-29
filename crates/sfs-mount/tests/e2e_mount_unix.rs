@@ -1,4 +1,4 @@
-//! Task 8 — real-mount E2E (Unix / FUSE).
+//! Real-mount E2E (Unix / FUSE).
 //!
 //! This is the *heart of the verification*: it mounts a real sfs container via
 //! the kernel FUSE layer (`/dev/fuse`) and drives it through ordinary
@@ -27,7 +27,7 @@ use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use sfs_mount::fuse_unix::spawn_mount_unix;
+use sfs_mount::fuse_unix::{mount_owner, spawn_mount_unix};
 use sfs_mount::FsAdapter;
 
 /// Size of the large-file roundtrip payload (4 MiB → spans many fragments).
@@ -128,9 +128,11 @@ fn e2e_mount_real_filesystem_roundtrip() {
     let mountpoint = tmp.path().join("mnt");
     fs::create_dir(&mountpoint).expect("create mountpoint");
 
-    // ── Phase 1: mount a fresh container, exercise real filesystem ops ───────
+    // ── mount a fresh container, exercise real filesystem ops ────────────────
     {
-        let adapter = FsAdapter::create(&container, 0, 0).expect("create container");
+        // Not uid 0: the test also has to pass for a user other than root.
+        let (uid, gid) = mount_owner();
+        let adapter = FsAdapter::create(&container, uid, gid).expect("create container");
         let session = spawn_mount_unix(adapter, &mountpoint, false).expect("mount fresh container");
         wait_for_mount(&mountpoint);
 
@@ -164,6 +166,41 @@ fn e2e_mount_real_filesystem_roundtrip() {
         assert!(!f.exists(), "f should be gone after rename");
         assert_eq!(fs::read(&g).expect("read g"), b"hi", "rename preserved content");
 
+        // mv onto an existing file (how git and editors save)
+        let lock = mountpoint.join("g.lock");
+        fs::write(&lock, b"replaced").expect("write g.lock");
+        fs::rename(&lock, &g).expect("rename g.lock -> g");
+        assert!(!lock.exists(), "g.lock should be gone after rename");
+        assert_eq!(fs::read(&g).expect("read g"), b"replaced", "rename replaced g");
+
+        // Set the times between write and close (cp -a): the size stays.
+        {
+            use std::io::{Read, Seek, Write};
+            let mut h = fs::File::options().read(true).write(true).open(&g).expect("open g");
+            h.write_all(b"REPLACED+").expect("write g");
+            let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+            h.set_modified(past).expect("utimes g");
+            assert_eq!(fs::metadata(&g).expect("stat g").len(), 9);
+            assert_eq!(fs::read(&g).expect("read g"), b"REPLACED+");
+            assert_eq!(fs::metadata(&g).expect("stat g").modified().expect("mtime"), past);
+
+            // Removed while it is open.
+            fs::copy(&g, mountpoint.join("g2")).expect("cp g g2");
+            fs::remove_file(&g).expect("rm g");
+            let mut content = String::new();
+            h.rewind().expect("rewind");
+            h.read_to_string(&mut content).expect("read the removed file");
+            assert_eq!(content, "REPLACED+");
+            fs::rename(mountpoint.join("g2"), &g).expect("rename g2 -> g");
+        }
+
+        // The listing names a symlink as one.
+        let l = mountpoint.join("l");
+        std::os::unix::fs::symlink("g", &l).expect("ln -s");
+        let entry = fs::read_dir(&mountpoint).expect("ls").map(Result::unwrap).find(|e| e.file_name() == "l");
+        assert!(entry.expect("l listed").file_type().expect("kind").is_symlink());
+        fs::remove_file(&l).expect("rm l");
+
         // rm g
         fs::remove_file(&g).expect("rm g");
         assert!(!g.exists(), "g should be gone after rm");
@@ -188,9 +225,10 @@ fn e2e_mount_real_filesystem_roundtrip() {
     }
     wait_for_unmount(&mountpoint);
 
-    // ── Phase 2: remount the same container, verify everything persisted ─────
+    // ── remount the same container, verify everything persisted ──────────────
     {
-        let adapter = FsAdapter::open(&container, 0, 0).expect("reopen container");
+        let (uid, gid) = mount_owner();
+        let adapter = FsAdapter::open(&container, uid, gid).expect("reopen container");
         let session = spawn_mount_unix(adapter, &mountpoint, false).expect("remount container");
         wait_for_mount(&mountpoint);
 

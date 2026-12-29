@@ -24,7 +24,7 @@ let crc: u32 = h.finalize();
 - `Hasher::update(&mut self, bytes: &[u8])` — feed more bytes.
 - `Hasher::finalize(self) -> u32` — consume and return final checksum.
 
-## Usage in sfs (Task 3)
+## Usage in sfs
 
 The container-header serializer uses `crc32fast::hash(...)` over the full
 serialized header bytes **excluding** the 4-byte CRC field itself (which is

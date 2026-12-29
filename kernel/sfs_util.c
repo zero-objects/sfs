@@ -10,9 +10,9 @@
 
 /*
  * CRC-32/IEEE, i.e. the zlib crc32 used across the sfs on-disk format
- * (header CRC, CRC-layout trie nodes, encoded UnitRecord trailer).
+ * (header CRC, encoded UnitRecord trailer, tail blocks, WAL).
  *
- * Parameters (docs/kernel-driver/01/02, sfs_format.h:223):
+ * Parameters:
  *   width   = 32
  *   poly    = 0x04C11DB7 (reflected form 0xEDB88320)
  *   init    = 0xFFFFFFFF
@@ -45,7 +45,7 @@
  * CONFIG_CRC32=y is the kernel default; the bitwise fallback below still serves
  * the userspace verify harness (not throughput-critical there).
  *
- * The CoW-overwrite path (write-20 root-cause) folds ~2 GiB of undo/RMW data per
+ * The CoW-overwrite path folds ~2 GiB of undo/RMW data per
  * 1 GiB overwrite through this function — the bitwise loop pinned one core at
  * 100 % (71 % of overwrite CPU); crc32_le removes that bottleneck.
  */
@@ -76,17 +76,14 @@ u32 sfs_crc32(const u8 *buf, u32 len)
 }
 
 /*
- * OS entropy for stored metadata nonces (WS8 8.2a) — the exact Rust behaviour
+ * OS entropy for stored metadata nonces — the exact Rust behaviour
  * (getrandom::fill in write_unit_record / write_node_block). Every GCM seal of
  * a record envelope or trie node block draws a FRESH random 12-byte nonce that
  * is stored alongside the ciphertext; readers only ever use the STORED nonce.
  *
- * The previous deterministic address-derived nonce was format-legal but became
- * unsound the moment block addresses are REUSED (WS8 freelist): sealing
- * different plaintext at a recycled address under the same K_m would repeat a
- * (key, nonce) pair — a catastrophic GCM break. Random nonces remove the
- * address coupling entirely (and close the already-known crash-window variant
- * of the same reuse).
+ * A nonce derived from the block address would repeat: addresses are reused
+ * (freelist, and a crash before the commit), and two plaintexts at one address
+ * under the same K_m would share a (key, nonce) pair.
  */
 #ifdef __KERNEL__
 #include <linux/random.h>

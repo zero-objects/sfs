@@ -343,7 +343,6 @@ fn gcm_trie_format_version_is_current() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("gcm_vcurrent.sfs");
     let eng = Engine::create(&path).unwrap();
-    // FORMAT_VERSION is now 8 (P7 S4 T1 added key_epoch).
     assert_eq!(
         eng.header().format_version,
         sfs_core::container::header::FORMAT_VERSION,

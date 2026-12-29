@@ -1,4 +1,4 @@
-//! Phase 5 Task 8 — ZK key recovery tests.
+//! ZK key recovery tests.
 //!
 //! Six tests as specified in task-8-p5-brief.md:
 //!
@@ -12,7 +12,7 @@
 use sfs_saas::recovery::{
     combine_secret, generate_recovery_code, recover_root_key, split_secret, wrap_root_key_recovery,
 };
-use sfs_saas::ServerStore;
+use sfs_saas::account::AccountStore;
 
 // ── Test 1: recovery_code_roundtrip ─────────────────────────────────────────
 
@@ -39,7 +39,7 @@ fn recovery_code_roundtrip() {
 // ── Test 2: recovery_is_offline ──────────────────────────────────────────────
 
 /// This test is structural: the function signatures of `wrap_root_key_recovery`
-/// and `recover_root_key` do not accept a password or ServerStore argument.
+/// and `recover_root_key` do not accept a password or AccountStore argument.
 /// If this compiles, the offline property is proven by the type system.
 #[test]
 fn recovery_is_offline() {
@@ -96,7 +96,7 @@ fn recovery_code_high_entropy() {
 
 #[test]
 fn recovery_blob_is_opaque_on_server() {
-    let mut store = ServerStore::new();
+    let mut store = AccountStore::new_in_memory_tmp();
     let account = "alice@example.com";
     let code = generate_recovery_code();
     let root_key: [u8; 32] = [0xBEu8; 32];
@@ -104,11 +104,14 @@ fn recovery_blob_is_opaque_on_server() {
     let blob = wrap_root_key_recovery(&code, &root_key).expect("wrap");
 
     // Store the blob server-side.
-    store.put_recovery_blob(account, blob.clone());
+    store
+        .put_recovery_blob(account, blob.clone())
+        .expect("put_recovery_blob");
 
     // Retrieve it (server returns bytes verbatim, no decryption).
     let stored = store
         .get_recovery_blob(account)
+        .expect("get_recovery_blob")
         .expect("blob must be stored");
 
     // The raw root key bytes must NOT appear in the stored blob.
@@ -121,7 +124,10 @@ fn recovery_blob_is_opaque_on_server() {
 
     // Account isolation: a different account must not see this blob.
     assert!(
-        store.get_recovery_blob("bob@example.com").is_none(),
+        store
+            .get_recovery_blob("bob@example.com")
+            .expect("get_recovery_blob bob")
+            .is_none(),
         "recovery blob must be scoped to the account that stored it"
     );
 

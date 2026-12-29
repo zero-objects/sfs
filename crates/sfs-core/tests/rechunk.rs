@@ -21,14 +21,14 @@ fn fill(i: usize) -> u8 {
     (i % 251) as u8
 }
 
-/// Head content-stream `(fragsize_exp, unit_map)` for `path`.
+/// Head content-stream `(fragsize_exp, fragment versions)` for `path`.
 fn head_content(eng: &Engine, path: &str) -> (u8, Vec<u64>) {
     let addr = eng.head_record_addr(path).expect("head addr");
     let rec = eng.read_record_at(addr).expect("read record");
     let sm = rec.streams[StreamKind::Content as usize]
         .as_ref()
         .expect("content stream");
-    (sm.fragsize_exp, sm.unit_map.clone())
+    (sm.fragsize_exp, sm.versions().collect())
 }
 
 #[test]
@@ -52,18 +52,18 @@ fn rechunk_across_band_boundary_reexponents_and_content_exact() {
     eng.write("/f", 100, &tail).expect("grow write (re-chunk)");
 
     // Re-chunked to exp 18.
-    let (exp, unit_map) = head_content(&eng, "/f");
+    let (exp, versions) = head_content(&eng, "/f");
     assert_eq!(exp, 18, "20 MiB file must re-chunk to exp 18 (256 KiB fragments)");
 
     // Fragment count matches the new band, NOT the frozen-4 KiB count.
     let new_fragsize = 1usize << 18;
     let expected_n = final_size.div_ceil(new_fragsize);
-    assert_eq!(unit_map.len(), expected_n, "fragment count = ceil(size / 256 KiB)");
+    assert_eq!(versions.len(), expected_n, "fragment count = ceil(size / 256 KiB)");
     let frozen_n = final_size.div_ceil(1 << 12);
     assert!(
-        unit_map.len() < frozen_n,
+        versions.len() < frozen_n,
         "re-chunk must reduce the fragment count vs frozen 4 KiB ({} < {})",
-        unit_map.len(),
+        versions.len(),
         frozen_n
     );
 

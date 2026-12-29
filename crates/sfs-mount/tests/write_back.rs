@@ -1,13 +1,12 @@
-//! Integration tests for Task 5: Write-Back Cache + write ops.
+//! Integration tests: Write-Back Cache + write ops.
 //!
 //! All tests drive `FsAdapter` directly (no FUSE). Real-container tests use
 //! a temporary `.sfs` file; the cache unit tests use `WbCache` directly.
 //!
 //! # E2E note
 //!
-//! Full FUSE-mount end-to-end testing is deferred to T8, when the fuser
-//! binding (T6) and WinFsp binding (T7) are wired up.  The tests here verify
-//! the OS-agnostic adapter layer only.
+//! The tests here verify the OS-agnostic adapter layer only; the practice test
+//! (`tests/practice/`) runs on real mounts.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -192,8 +191,7 @@ fn rmdir_removes_dir() {
     );
 }
 
-/// setattr round-trip: chmod → getattr returns new mode (T4 getattr reads
-/// the meta stream that T5 wrote).
+/// setattr round-trip: chmod → getattr returns the new mode.
 #[test]
 fn setattr_chmod_roundtrip() {
     let (adapter, _path) = make_adapter();
@@ -272,8 +270,7 @@ fn setattr_size_truncate() {
     assert_eq!(data, b"hello");
 }
 
-// Regression for the truncate-resurrection data-corruption bug (Phase 2 final
-// review C1): a handle held OPEN across a truncate must not resurrect the
+// Regression for the truncate-resurrection data-corruption bug: a handle held OPEN across a truncate must not resurrect the
 // dropped tail when a shorter write is later flushed through it.
 #[test]
 fn truncate_with_open_handle_does_not_resurrect_tail() {
@@ -297,7 +294,7 @@ fn truncate_with_open_handle_does_not_resurrect_tail() {
 
     // Reopen the container and verify the file is exactly "BBB" — the old tail
     // "AAAAAAA" must NOT have been resurrected.
-    drop(adapter); // release the container lock (P8.7a) before reopening
+    drop(adapter); // release the container lock before reopening
     let adapter2 = reopen_adapter(&path);
     let lr = adapter2.lookup(root_ino, "rt.txt").expect("lookup after reopen");
     let data = adapter2.read(lr.ino, 0, 64).expect("read after reopen");
@@ -463,6 +460,382 @@ fn rename_file_still_works() {
     assert_eq!(data, b"file content");
 }
 
+/// A rename onto an existing name replaces the entry there, as rename(2)
+/// does; before, it failed with an I/O error.
+#[test]
+fn rename_replaces_an_existing_entry() {
+    use sfs_mount::adapter::FsError;
+    let (adapter, path) = make_adapter();
+    let root = sfs_mount::adapter::ROOT_INO;
+    let file = |name: &str, data: &[u8]| {
+        let ino = adapter.create_file(root, name, 0o100_644).unwrap().ino;
+        let fh = adapter.open_fh(ino, false, true).unwrap();
+        adapter.write(fh, 0, data).unwrap();
+        adapter.fsync(fh).unwrap();
+        adapter.release(fh).unwrap();
+        ino
+    };
+    let old = file("x", b"old");
+    let new = file("x.lock", b"new");
+    assert!(matches!(adapter.rename_noreplace(root, "x.lock", root, "x"), Err(FsError::Exists)));
+    adapter.rename(root, "x.lock", root, "x").unwrap();
+    assert!(matches!(adapter.lookup(root, "x.lock"), Err(FsError::NotFound)));
+    assert_eq!(adapter.lookup(root, "x").unwrap().ino, new);
+    assert_eq!(adapter.read(new, 0, 64).unwrap(), b"new");
+    assert!(matches!(adapter.getattr(old), Err(FsError::NotFound)), "the replaced inode is gone");
+
+    // Directories: only an empty one gives way, and only to a directory.
+    for d in ["d", "full", "empty"] {
+        adapter.mkdir(root, d, 0o755).unwrap();
+    }
+    for d in ["d", "full"] {
+        let ino = adapter.lookup(root, d).unwrap().ino;
+        adapter.create_file(ino, "f", 0o100_644).unwrap();
+    }
+    assert!(matches!(adapter.rename(root, "x", root, "empty"), Err(FsError::IsDir)));
+    assert!(matches!(adapter.rename(root, "d", root, "x"), Err(FsError::NotDir)));
+    assert!(matches!(adapter.rename(root, "d", root, "full"), Err(FsError::NotEmpty)));
+    adapter.rename(root, "d", root, "empty").unwrap();
+    let moved = adapter.lookup(root, "empty").unwrap().ino;
+    adapter.lookup(moved, "f").unwrap();
+
+    // Two names of one file: nothing happens (rename(2)).
+    adapter.link(new, root, "hard").unwrap();
+    adapter.rename(root, "hard", root, "x").unwrap();
+    for n in ["hard", "x"] {
+        assert_eq!(adapter.lookup(root, n).unwrap().ino, new, "{n}");
+    }
+
+    drop(adapter);
+    let adapter = reopen_adapter(&path);
+    let x = adapter.lookup(root, "x").unwrap().ino;
+    assert_eq!(adapter.read(x, 0, 64).unwrap(), b"new", "after a reopen");
+    let names: Vec<String> = adapter.readdir(root).unwrap().into_iter().map(|e| e.name).filter(|n| !n.starts_with('.')).collect();
+    assert_eq!(names, ["empty", "full", "hard", "x"]);
+}
+
+/// `cp -a` sets the times between write and close.  The reply said size 0, and
+/// the file read as empty for as long as the kernel kept that.
+#[test]
+fn attributes_include_buffered_writes() {
+    let (adapter, _path) = make_adapter();
+    let root = sfs_mount::adapter::ROOT_INO;
+    let ino = adapter.create_file(root, "f", 0o100_644).unwrap().ino;
+    adapter.setattr(ino, None, None, Some((None, Some((1000, 1)))), None).unwrap();
+    let fh = adapter.open_fh(ino, false, true).unwrap();
+    adapter.write(fh, 0, b"12345").unwrap();
+    let a = adapter.getattr(ino).unwrap();
+    assert_eq!((a.size, a.blocks), (5, 1));
+    assert!(a.mtime > 1000, "a write sets mtime");
+    assert_eq!(adapter.lookup(root, "f").unwrap().attr, a);
+
+    // The time that is set stays; a later write replaces it.
+    let a = adapter.setattr(ino, None, None, Some((None, Some((2000, 7)))), None).unwrap();
+    assert_eq!((a.size, a.mtime, a.mtime_nsec), (5, 2000, 7));
+    adapter.flush(fh).unwrap();
+    let a = adapter.getattr(ino).unwrap();
+    assert_eq!((a.size, a.mtime, a.mtime_nsec), (5, 2000, 7));
+    adapter.write(fh, 5, b"6").unwrap();
+    adapter.release(fh).unwrap();
+    let a = adapter.getattr(ino).unwrap();
+    assert_eq!(a.size, 6);
+    assert!(a.mtime > 2000);
+
+    // A new size alone is a change too.
+    adapter.setattr(ino, None, None, Some((None, Some((2000, 7)))), None).unwrap();
+    assert!(adapter.setattr(ino, None, None, None, Some(3)).unwrap().mtime > 2000);
+}
+
+/// All handles of a file show one content.
+#[test]
+fn a_write_is_visible_through_every_handle() {
+    let (adapter, _path) = make_adapter();
+    let ino = adapter.create_file(sfs_mount::adapter::ROOT_INO, "log", 0o100_644).unwrap().ino;
+    let writer = adapter.open_fh(ino, false, true).unwrap();
+    let reader = adapter.open_fh(ino, true, false).unwrap();
+    adapter.write(writer, 0, b"one ").unwrap();
+    assert_eq!(adapter.read_through(reader, 0, 64).unwrap(), b"one ");
+    adapter.flush(writer).unwrap();
+    adapter.write(writer, 4, b"two").unwrap();
+    adapter.write(reader, 0, b"ONE").unwrap();
+    assert_eq!(adapter.read_through(writer, 0, 64).unwrap(), b"ONE two");
+    adapter.release(writer).unwrap();
+    assert_eq!(adapter.read_through(reader, 0, 64).unwrap(), b"ONE two");
+    adapter.release(reader).unwrap();
+    assert_eq!(adapter.read(ino, 0, 64).unwrap(), b"ONE two");
+}
+
+/// A file without a name left works until its last handle is closed.
+#[test]
+fn a_removed_open_file_stays_usable() {
+    use sfs_mount::adapter::FsError;
+    let (adapter, path) = make_adapter();
+    let root = sfs_mount::adapter::ROOT_INO;
+    let old = adapter.create_file(root, "f", 0o100_644).unwrap().ino;
+    let fh = adapter.open_fh(old, true, true).unwrap();
+    adapter.write(fh, 0, b"old content").unwrap();
+    adapter.flush(fh).unwrap();
+    adapter.unlink(root, "f").unwrap();
+    assert_eq!(adapter.getattr(old).unwrap().nlink, 0);
+
+    // The name is free, both files are separate.
+    let new = adapter.create_file(root, "f", 0o100_600).unwrap().ino;
+    assert_ne!(new, old);
+    adapter.write(fh, 0, b"OLD").unwrap();
+    adapter.fsync(fh).unwrap();
+    assert_eq!(adapter.read_through(fh, 0, 64).unwrap(), b"OLD content");
+    adapter.setattr(old, Some(0o600), None, None, Some(7)).unwrap();
+    assert_eq!(adapter.read_through(fh, 0, 64).unwrap(), b"OLD con");
+    assert!(matches!(adapter.link(old, root, "again"), Err(FsError::NotFound)));
+    let second = adapter.open_fh(old, true, false).unwrap();
+    adapter.release(fh).unwrap();
+    assert_eq!(adapter.read_through(second, 4, 64).unwrap(), b"con");
+    adapter.release(second).unwrap();
+    assert!(matches!(adapter.getattr(old), Err(FsError::NotFound)));
+    assert_eq!(adapter.read(new, 0, 64).unwrap(), b"");
+
+    // The same when a rename replaces the open file.
+    let fh = adapter.open_fh(new, true, true).unwrap();
+    adapter.write(fh, 0, b"replaced").unwrap();
+    adapter.create_file(root, "g", 0o100_644).unwrap();
+    adapter.rename(root, "g", root, "f").unwrap();
+    assert_eq!(adapter.read_through(fh, 0, 64).unwrap(), b"replaced");
+    adapter.release(fh).unwrap();
+
+    drop(adapter);
+    let adapter = reopen_adapter(&path);
+    let f = adapter.lookup(root, "f").unwrap();
+    assert_eq!((f.attr.size, f.attr.nlink), (0, 1));
+}
+
+/// With several names, removing one of them leaves the inode usable.
+#[test]
+fn hard_links_are_counted_and_survive_a_removed_name() {
+    let (adapter, _path) = make_adapter();
+    let root = sfs_mount::adapter::ROOT_INO;
+    let ino = adapter.create_file(root, "a", 0o100_644).unwrap().ino;
+    let dir = adapter.mkdir(root, "d", 0o755).unwrap().ino;
+    assert_eq!(adapter.link(ino, dir, "b").unwrap().attr.nlink, 2);
+    // "d/b" is the name used last.
+    adapter.unlink(dir, "b").unwrap();
+    assert_eq!(adapter.getattr(ino).unwrap().nlink, 1);
+    adapter.link(ino, dir, "b").unwrap();
+    adapter.unlink(root, "a").unwrap();
+    let fh = adapter.open_fh(ino, true, true).unwrap();
+    adapter.write(fh, 0, b"x").unwrap();
+    adapter.release(fh).unwrap();
+    assert_eq!(adapter.lookup(dir, "b").unwrap().attr.size, 1);
+}
+
+/// chmod, chown, utimes, a new size and writes keep the extended attributes
+/// (and with them the ACLs).
+#[test]
+fn extended_attributes_survive_other_changes() {
+    let (adapter, _path) = make_adapter();
+    let root = sfs_mount::adapter::ROOT_INO;
+    let ino = adapter.create_file(root, "f", 0o100_644).unwrap().ino;
+    adapter.set_xattr(ino, "user.k", b"v").unwrap();
+    adapter.setattr(ino, Some(0o600), Some((Some(5), None)), Some((Some((9, 0)), None)), Some(4)).unwrap();
+    let fh = adapter.open_fh(ino, false, true).unwrap();
+    adapter.write(fh, 0, b"data").unwrap();
+    adapter.release(fh).unwrap();
+    assert_eq!(adapter.get_xattr(ino, "user.k").unwrap(), b"v");
+    let a = adapter.getattr(ino).unwrap();
+    assert_eq!((a.mode, a.uid, a.gid, a.atime), (0o100_600, 5, 1000, 9));
+}
+
+/// A write leaves metadata of another program as they are and gives a file
+/// without metadata its time.
+#[test]
+fn a_write_keeps_metadata_of_another_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sfs");
+    let mut engine = sfs_core::version::store::Engine::create(&path).unwrap();
+    engine.create_unit_with_meta("/theirs", b"not attributes").unwrap();
+    engine.create_unit("/none").unwrap();
+    let adapter = FsAdapter::from_engine(engine, 1, 2);
+    let root = sfs_mount::adapter::ROOT_INO;
+    for name in ["theirs", "none"] {
+        let ino = adapter.lookup(root, name).unwrap().ino;
+        let fh = adapter.open_fh(ino, false, true).unwrap();
+        adapter.write(fh, 0, b"x").unwrap();
+        adapter.release(fh).unwrap();
+        let a = adapter.getattr(ino).unwrap();
+        assert_eq!((a.size, a.uid, a.mtime > 0), (1, 1, name == "none"), "{name}");
+    }
+    drop(adapter);
+    let engine = sfs_core::version::store::Engine::open(&path).unwrap();
+    assert_eq!(engine.read_meta("/theirs").unwrap().unwrap(), b"not attributes");
+}
+
+/// The listing names the kind of every entry.
+#[test]
+fn readdir_lists_symlinks_as_symlinks() {
+    use sfs_mount::attr::FileKind;
+    let (adapter, _path) = make_adapter();
+    let root = sfs_mount::adapter::ROOT_INO;
+    adapter.mkdir(root, "d", 0o755).unwrap();
+    adapter.create_file(root, "f", 0o100_644).unwrap();
+    adapter.symlink(root, "l", "f").unwrap();
+    for _ in 0..2 {
+        let kinds: Vec<_> = adapter.readdir(root).unwrap().into_iter().map(|e| (e.name, e.kind)).collect();
+        assert_eq!(
+            kinds,
+            [("d".into(), FileKind::Dir), ("f".into(), FileKind::File), ("l".into(), FileKind::Symlink)]
+        );
+    }
+}
+
+/// `/d` and `/d/s` of the rc.2 fixture exist only as parts of paths.  Before,
+/// the listing showed them and every access to them failed.
+#[test]
+fn directories_of_an_rc2_container_are_accessible() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sfs-core/tests/fixtures/names_rc2.sfs");
+    let dir = tempfile::tempdir().unwrap();
+    let root = sfs_mount::adapter::ROOT_INO;
+    for create in [false, true] {
+        let copy = dir.path().join(format!("{create}.sfs"));
+        std::fs::copy(&fixture, &copy).unwrap();
+        let adapter = FsAdapter::open_with_key(&copy, 0, 0, [0x22; 32]).unwrap();
+        if create {
+            adapter.ensure_parent_dirs().unwrap();
+        }
+        let d = adapter.lookup(root, "d").unwrap();
+        assert_eq!(d.attr.kind, sfs_mount::attr::FileKind::Dir);
+        let s = adapter.lookup(d.ino, "s").unwrap().ino;
+        let g = adapter.lookup(s, "g").unwrap().ino;
+        assert_eq!(adapter.read(g, 0, 9).unwrap(), b"g");
+        adapter.rename(root, "d", root, "D").unwrap();
+        assert_eq!(adapter.read(g, 0, 9).unwrap(), b"g");
+        let d = adapter.lookup(root, "D").unwrap().ino;
+        assert_eq!(adapter.readdir(d).unwrap().len(), 2);
+        assert!(adapter.lookup(root, "d").is_err());
+    }
+}
+
+/// Without another change, the background thread commits what is left; a copy
+/// of the container taken then has it.
+#[test]
+fn the_last_changes_before_a_pause_are_committed() {
+    let (adapter, path) = make_adapter();
+    let root = sfs_mount::adapter::ROOT_INO;
+    adapter.create_file(root, "first", 0o100_644).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    adapter.create_file(root, "second", 0o100_644).unwrap();
+    let ino = adapter.create_file(root, "last", 0o100_644).unwrap().ino;
+    let fh = adapter.open_fh(ino, false, true).unwrap();
+    adapter.write(fh, 0, b"x").unwrap();
+    adapter.release(fh).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let last_in_copy = |name: &str| {
+        let copy = dir.path().join(name);
+        std::fs::copy(&path, &copy).unwrap();
+        reopen_adapter(&copy).lookup(root, "last").map(|l| l.attr.size)
+    };
+    assert!(last_in_copy("before.sfs").is_err(), "not committed yet");
+    let adapter = std::sync::Arc::new(adapter);
+    let write_back = sfs_mount::adapter::WriteBack::start(&adapter).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3000));
+    assert_eq!(last_in_copy("after.sfs").unwrap(), 1);
+    drop(write_back);
+    assert_eq!(std::sync::Arc::strong_count(&adapter), 1, "the thread has ended");
+}
+
+/// A large file is not held in RAM until it is closed, and has the same
+/// fragments as one written at once.
+#[test]
+fn a_large_file_is_written_in_pieces() {
+    let (adapter, _path) = make_adapter();
+    let ino = adapter.create_file(sfs_mount::adapter::ROOT_INO, "big", 0o100_644).unwrap().ino;
+    let fh = adapter.open_fh(ino, true, true).unwrap();
+    let piece = |i: u64| vec![i as u8 + 1; 1 << 20];
+    for i in 0..130 {
+        adapter.write(fh, i << 20, &piece(i)).unwrap();
+    }
+    assert_eq!(adapter.read(ino, 127 << 20, 1 << 20).unwrap(), piece(127), "in the engine before the close");
+    assert_eq!(adapter.read(ino, 128 << 20, 1 << 20).unwrap(), b"", "still buffered");
+    assert_eq!(adapter.getattr(ino).unwrap().size, 130 << 20);
+    adapter.release(fh).unwrap();
+    assert_eq!(adapter.debug_content_fragsize_exp("/big").unwrap(), 22);
+    for i in 0..130 {
+        assert_eq!(adapter.read(ino, i << 20, 1 << 20).unwrap(), piece(i), "MiB {i}");
+    }
+}
+
+/// Small writes all over a file store each fragment once, not once per write,
+/// and leave the bytes between them as they are: inside the file, over its end
+/// and over holes.
+#[test]
+fn scattered_writes_store_a_fragment_once() {
+    let (adapter, path) = make_adapter();
+    let root = sfs_mount::adapter::ROOT_INO;
+    let ino = adapter.create_file(root, "f", 0o100_644).unwrap().ino;
+    let mut model: Vec<u8> = (0..8u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let fh = adapter.open_fh(ino, true, true).unwrap();
+    adapter.write(fh, 0, &model).unwrap();
+    adapter.fsync(fh).unwrap();
+    let before = std::fs::metadata(&path).unwrap().len();
+
+    let put = |model: &mut Vec<u8>, at: usize, data: &[u8]| {
+        if model.len() < at + data.len() {
+            model.resize(at + data.len(), 0);
+        }
+        model[at..at + data.len()].copy_from_slice(data);
+        adapter.write(fh, at as u64, data).unwrap();
+    };
+    // 400 pieces in the 32 fragments of 256 KiB, some over a boundary.
+    for i in 0..400usize {
+        put(&mut model, (i * 7919 * 13) % ((8 << 20) - 4096), &vec![i as u8; 1 + i * 10]);
+    }
+    adapter.fsync(fh).unwrap();
+    let grown = std::fs::metadata(&path).unwrap().len() - before;
+    assert!(grown < 24 << 20, "the container grew by {grown} bytes for 8 MiB of content");
+    assert!(adapter.read(ino, 0, 9 << 20).unwrap() == model, "after the scattered writes");
+
+    // Around and past the end, with holes in between.
+    let end = model.len();
+    for (i, at) in [end - 5000, end - 10, end + 3000, end + 9000, end + (1 << 20), end + (1 << 20) + 5000].into_iter().enumerate() {
+        put(&mut model, at, &[0xE0 + i as u8; 1000]);
+    }
+    adapter.fsync(fh).unwrap();
+    assert!(adapter.read(ino, 0, 10 << 20).unwrap() == model, "past the end");
+    adapter.release(fh).unwrap();
+    drop(adapter);
+    let adapter = reopen_adapter(&path);
+    let ino = adapter.lookup(root, "f").unwrap().ino;
+    assert!(adapter.read(ino, 0, 10 << 20).unwrap() == model, "after the reopen");
+}
+
+/// `lookup` and `unlink` at the same time: they took two locks in opposite
+/// orders and could block each other forever.
+#[test]
+fn lookup_and_unlink_do_not_block_each_other() {
+    let (adapter, _path) = make_adapter();
+    let adapter = std::sync::Arc::new(adapter);
+    let root = sfs_mount::adapter::ROOT_INO;
+    adapter.create_file(root, "stays", 0o100_644).unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let reader = std::sync::Arc::clone(&adapter);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = std::sync::Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            reader.lookup(root, "stays").unwrap();
+        }
+    });
+    std::thread::spawn(move || {
+        for i in 0..150 {
+            let name = format!("f{i}");
+            adapter.create_file(root, &name, 0o100_644).unwrap();
+            adapter.unlink(root, &name).unwrap();
+        }
+        done.send(()).unwrap();
+    });
+    let res = finished.recv_timeout(std::time::Duration::from_secs(120));
+    stop.store(true, Ordering::Relaxed);
+    res.expect("lookup and unlink block each other");
+}
+
 /// Renaming an EMPTY directory must succeed and update ino→path.
 #[test]
 fn rename_empty_dir_works() {
@@ -486,8 +859,8 @@ fn rename_empty_dir_works() {
     adapter.getattr(dir_ino).expect("getattr on renamed dir ino");
 }
 
-/// Renaming a non-empty directory moves the WHOLE subtree (P8.7c,
-/// `Engine::rename_prefix`): children stay reachable under the new path via
+/// Renaming a non-empty directory moves the WHOLE subtree
+/// (`Engine::rename_prefix`): children stay reachable under the new path via
 /// their (stable) inodes, and the old namespace is gone.
 #[test]
 fn rename_nonempty_dir_moves_subtree() {
@@ -528,20 +901,20 @@ fn rename_nonempty_dir_moves_subtree() {
     );
 }
 
-/// statfs reports the container geometry (P8.7c) with sane invariants.
+/// statfs counts the container and what it can grow by: the free space of the
+/// file system the container lies in.
 #[test]
-fn statfs_reports_container_geometry() {
+fn statfs_counts_the_space_the_container_can_grow_by() {
     let (adapter, path) = make_adapter();
     let s = adapter.statfs().expect("statfs");
-    assert!(s.block_size >= 512, "block size must be a real block size");
-    let file_len = std::fs::metadata(&path).expect("metadata").len();
-    assert_eq!(
-        s.blocks,
-        file_len / s.block_size as u64,
-        "blocks must reflect the container length"
-    );
-    assert!(s.blocks_free <= s.blocks, "free cannot exceed total");
+    let bs = s.block_size as u64;
+    let (container, host) = (std::fs::metadata(&path).unwrap().len(), fs4::available_space(&path).unwrap());
+    assert!(host > 0, "the test needs a file system with free space");
+    // Other processes write on the same file system: a wide margin.
+    assert!(s.blocks_free * bs >= host / 2, "{s:?}: the host has {host} bytes");
     assert_eq!(s.blocks_avail, s.blocks_free);
+    let used = (s.blocks - s.blocks_free) * bs;
+    assert!(used > 0 && used <= container + bs, "{used} bytes used in a container of {container}");
     assert!(s.namelen >= 255);
 }
 
@@ -596,7 +969,7 @@ fn flush_extend_before_seek_write() {
     assert_eq!(tail, b"BBB", "bytes [100..103] must be 'BBB'");
 }
 
-/// P8.9a — hardlinks: two names, ONE inode, one content/history.
+/// Hardlinks: two names, ONE inode, one content/history.
 #[test]
 fn hardlink_shares_inode_and_content() {
     let (adapter, path) = make_adapter();
@@ -652,8 +1025,8 @@ fn hardlink_existing_target_rejected() {
     );
 }
 
-/// P8.9b — sub-second timestamps: nanoseconds survive the meta roundtrip and
-/// a container reopen; v1 metas (pre-P8.9b) decode with nsec = 0.
+/// Sub-second timestamps: nanoseconds survive the meta roundtrip and
+/// a container reopen; v1 metas decode with nsec = 0.
 #[test]
 fn subsecond_times_roundtrip() {
     let (adapter, path) = make_adapter();
@@ -685,7 +1058,7 @@ fn subsecond_times_roundtrip() {
     assert_eq!(lr.attr.mtime_nsec, 987_654_321);
 }
 
-/// P8.9c — fsync durability: after fsync the data survives even if the handle
+/// Fsync durability: after fsync the data survives even if the handle
 /// is NEVER released (simulates a crash with the handle still open). A fresh
 /// adapter on the same container reads the fsync'd bytes.
 #[test]
@@ -712,7 +1085,7 @@ fn fsync_is_durable_without_release() {
     );
 }
 
-/// P8.10 — close-batching (option A): many files created+written+closed WITHOUT
+/// Close-batching (option A): many files created+written+closed WITHOUT
 /// fsync are all durable after a clean unmount (Drop commits the open batch).
 #[test]
 fn close_batching_clean_unmount_persists_all() {

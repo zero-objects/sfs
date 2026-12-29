@@ -1,4 +1,4 @@
-# sfs superblock detection for udev / blkid (WS12 12.4)
+# sfs superblock detection for udev / blkid
 #
 # System libblkid does not (yet) know the sfs magic, so `blkid` in the stock
 # 60-persistent-storage.rules finds nothing on an sfs volume.  This rule runs

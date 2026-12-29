@@ -1,6 +1,6 @@
 //! Diagnosis: the same 2000-small-file workload the mount adapter runs at
 //! 20 files/s + 247x amplification — but batched into ONE Engine::transaction,
-//! where the P8.6 catalog reclaim engages. Isolates "per-file publish" as the
+//! where the catalog reclaim engages. Isolates "per-file publish" as the
 //! cause. Run: cargo test -p zero-sfs-core --test build_tree_bench --release -- --nocapture
 use std::time::Instant;
 use sfs_core::version::store::Engine;
@@ -27,7 +27,7 @@ fn measure_build_tree_batched() {
     drop(eng);
     let bytes = std::fs::metadata(&path).unwrap().len();
 
-    eprintln!("── build-tree write, ONE transaction (P8.6 reclaim active) ──");
+    eprintln!("── build-tree write, ONE transaction (reclaim active) ──");
     eprintln!("files:            {n}");
     eprintln!("wall time:        {:.3} s", dt.as_secs_f64());
     eprintln!("throughput:       {:.0} files/s", n as f64 / dt.as_secs_f64());

@@ -1,19 +1,22 @@
-//! Integration tests for Phase 7 Sub-7 — epoch-tagged key grants (Task 1)
-//! and `Engine::adopt_rekey` — peer-local crash-safe re-key (Task 2).
+//! Integration tests: epoch-tagged key grants
+//! and `Engine::adopt_rekey` — peer-local crash-safe re-key.
 //!
 //! # Invariant P4 (grant epoch integrity)
-//! A grant opens to `(root_key, key_epoch)`. A grant for a wrong recipient or a
-//! malformed / tampered blob fails closed (GCM auth, length check). A grant
-//! sealed at epoch 2 vs epoch 3 is distinguishable. The epoch is inside the
-//! sealed ciphertext — not leaked in cleartext (ZK).
+//! A grant (v3, the only form since v14) opens to `(root_key, key_epoch)` and
+//! the integrity key when the owner signed it. A grant for a wrong recipient
+//! or a malformed / tampered blob fails closed (signature, GCM auth, length
+//! check). A grant sealed at epoch 2 vs
+//! epoch 3 is distinguishable. The epoch is inside the sealed ciphertext — not
+//! leaked in cleartext (ZK).
 //!
-//! # Task 2 invariants (adopt_rekey)
+//! # Invariants of `adopt_rekey`
 //! P1 — round-trip: peer re-keys to a supplied key+epoch+WS, reads all content,
 //!      reopens cleanly (no brick).
 //! P3 — crash-safety: crash-sim leaves fully-old state; reopen reads old WS+key.
 //! P5 — authority: non-successor WS / wrong epoch / wrong owner → Err (fail-closed).
 
-use sfs_core::crypto::key_grant::{open_key_grant, seal_key_grant, BLOB_LEN};
+use sfs_core::crypto::integrity::{container_id, derive_integrity_key};
+use sfs_core::crypto::key_grant::{open_key_grant_full, seal_key_grant_v3, verify_key_grant, BLOB_LEN_V3};
 use sfs_core::crypto::Identity;
 use sfs_core::version::store::Engine;
 use tempfile::tempdir;
@@ -21,6 +24,25 @@ use tempfile::tempdir;
 /// Fixed seeds used across tests.
 const SEED_B: [u8; 32] = [0xBBu8; 32];
 const SEED_C: [u8; 32] = [0xCCu8; 32];
+/// The integrity key the grants of the P4 tests carry.
+const K_INT: [u8; 32] = [0x1Eu8; 32];
+/// Ed25519 seed of the owner that signs the grants of the P4 tests.
+const SEED_GRANTER: [u8; 32] = [0x6Fu8; 32];
+
+/// Seals a grant v3 with [`K_INT`], signed with the key of [`SEED_GRANTER`].
+fn seal_key_grant(root_key: &[u8; 32], key_epoch: u64, grantee_pub: &[u8; 32]) -> Vec<u8> {
+    seal_key_grant_v3(root_key, key_epoch, &K_INT, grantee_pub, &keypair_from_seed(&SEED_GRANTER).1)
+}
+
+/// Opens a grant v3 of [`seal_key_grant`] to `(root_key, key_epoch)`.
+fn open_key_grant(blob: &[u8], grantee: &Identity) -> sfs_core::Result<([u8; 32], u64)> {
+    open_grant_of(blob, grantee, &keypair_from_seed(&SEED_GRANTER).0)
+}
+
+/// Opens a grant v3 signed by `owner` to `(root_key, key_epoch)`.
+fn open_grant_of(blob: &[u8], grantee: &Identity, owner: &[u8; 32]) -> sfs_core::Result<([u8; 32], u64)> {
+    open_key_grant_full(blob, grantee, owner).map(|g| (g.root_key, g.key_epoch))
+}
 
 // ── P4-1: round-trip returns (root_key, key_epoch) exactly ───────────────────
 
@@ -94,41 +116,42 @@ fn tampered_ct_byte_returns_err_no_panic() {
     let b = Identity::from_seed(&SEED_B);
     let blob = seal_key_grant(&root_key, 0, &b.x25519_pubkey());
 
-    // Flip the first byte of the ciphertext (offset 54 = 10+32+12).
+    // Flip the first byte of the ciphertext (offset 78 = 10+16+8+32+12).
     let mut tampered = blob.clone();
-    tampered[54] ^= 0xff;
+    tampered[78] ^= 0xff;
     assert!(
         open_key_grant(&tampered, &b).is_err(),
         "tampered ciphertext byte must return Err"
     );
 }
 
-// ── P4-6: BLOB_LEN equals the new value ──────────────────────────────────────
+// ── P4-6: BLOB_LEN_V3 equals the layout ──────────────────────────────────────
 
 #[test]
 fn blob_len_constant_is_correct() {
-    // New layout: magic(10) + e_pub(32) + nonce(12) + ct_tag(56) = 110.
-    assert_eq!(BLOB_LEN, 110, "BLOB_LEN must be 110 for the epoch-tagged grant");
+    // Grant v3: magic(10) + container(16) + key_epoch(8) + e_pub(32) + nonce(12) + ct_tag(64 + 16) +
+    // signature(64) = 222.
+    assert_eq!(BLOB_LEN_V3, 222, "BLOB_LEN_V3 must be 222 for the grant v3");
 
     let root_key = [0xffu8; 32];
     let b = Identity::from_seed(&SEED_B);
     let blob = seal_key_grant(&root_key, u64::MAX, &b.x25519_pubkey());
-    assert_eq!(blob.len(), BLOB_LEN, "actual blob length must equal BLOB_LEN");
+    assert_eq!(blob.len(), BLOB_LEN_V3, "actual blob length must equal BLOB_LEN_V3");
 }
 
-// ── P4-7: ZK — epoch not leaked in cleartext ─────────────────────────────────
+// ── P4-7: the grant names its container and its key epoch, no key ────────────
 
 #[test]
-fn epoch_not_in_blob_cleartext() {
+fn grant_names_container_and_key_epoch() {
     let epoch: u64 = 0x0102_0304_0506_0708;
     let root_key = [0x22u8; 32];
     let b = Identity::from_seed(&SEED_B);
     let blob = seal_key_grant(&root_key, epoch, &b.x25519_pubkey());
-    let epoch_le = epoch.to_le_bytes();
-
-    // The epoch must be inside the sealed ciphertext, not visible in the blob.
-    let leaked = blob.windows(8).any(|w| w == epoch_le);
-    assert!(!leaked, "key_epoch must NOT appear verbatim in the grant blob (ZK)");
+    let head = verify_key_grant(&blob, &b.x25519_pubkey(), &keypair_from_seed(&SEED_GRANTER).0).unwrap();
+    assert_eq!((head.container, head.key_epoch), (container_id(&K_INT), epoch), "read without a key");
+    for key in [root_key, K_INT] {
+        assert!(!blob.windows(32).any(|w| w == key), "no key in the clear");
+    }
 }
 
 // ── Engine::grant_read round-trip via open_key_grant ─────────────────────────
@@ -139,15 +162,15 @@ fn engine_grant_read_returns_current_key_epoch() {
     let path = dir.path().join("grant_epoch.sfs");
     let root_key = [0xAAu8; 32];
 
-    // Create a container. key_epoch starts at 0.
-    let engine_a = Engine::create_with_key(&path, root_key).unwrap();
+    // Create a container (WriterSet: grants need an owner key). key_epoch starts at 0.
+    let engine_a = Engine::create_writerset_with_key(&path, root_key, OWNER_SEED).unwrap();
     let b = Identity::from_seed(&SEED_B);
 
     let grant_blob = engine_a.grant_read(&b.x25519_pubkey()).unwrap();
 
     // Open the grant: must return (root_key, header.key_epoch).
-    let (recovered_key, recovered_epoch) =
-        open_key_grant(&grant_blob, &b).expect("Engine-produced grant must open");
+    let (recovered_key, recovered_epoch) = open_grant_of(&grant_blob, &b, &keypair_from_seed(&OWNER_SEED).0)
+        .expect("Engine-produced grant must open");
 
     assert_eq!(recovered_key, root_key, "grant must carry the engine's root_key");
     assert_eq!(
@@ -170,7 +193,7 @@ fn engine_grant_read_reflects_rotated_epoch() {
     // Create and rotate to bump key_epoch to 1.
     let new_key = [0xCCu8; 32];
     let grant_blob = {
-        let mut engine_a = Engine::create_with_key(&path, root_key).unwrap();
+        let mut engine_a = Engine::create_writerset_with_key(&path, root_key, OWNER_SEED).unwrap();
         engine_a.rotate_root_key(&new_key).unwrap();
         assert_eq!(engine_a.key_epoch(), 1, "key_epoch must be 1 after rotation");
 
@@ -178,8 +201,8 @@ fn engine_grant_read_reflects_rotated_epoch() {
         engine_a.grant_read(&b.x25519_pubkey()).unwrap()
     };
 
-    let (recovered_key, recovered_epoch) =
-        open_key_grant(&grant_blob, &b).expect("rotated-epoch grant must open");
+    let (recovered_key, recovered_epoch) = open_grant_of(&grant_blob, &b, &keypair_from_seed(&OWNER_SEED).0)
+        .expect("rotated-epoch grant must open");
 
     assert_eq!(recovered_key, new_key, "grant must carry the NEW root_key");
     assert_eq!(recovered_epoch, 1u64, "grant must carry key_epoch=1 after rotation");
@@ -193,17 +216,17 @@ fn open_with_grant_still_opens_container() {
     let path = dir.path().join("open_with_grant_compat.sfs");
     let root_key = [0xDDu8; 32];
 
-    // A writes content, grants B.
+    // A (the owner of a WriterSet container) writes content, grants B.
     {
-        let mut a = Engine::create_with_key(&path, root_key).unwrap();
+        let mut a = Engine::create_writerset_with_key(&path, root_key, OWNER_SEED).unwrap();
         a.create_unit("/hello").unwrap();
         a.write("/hello", 0, b"world").unwrap();
 
         let b_id = Identity::from_seed(&SEED_B);
         let blob = a.grant_read(&b_id.x25519_pubkey()).unwrap();
 
-        // Verify the blob has the new length.
-        assert_eq!(blob.len(), BLOB_LEN);
+        // Verify the blob is a grant v3.
+        assert_eq!(blob.len(), BLOB_LEN_V3);
 
         // Put aside for B to use.
         std::fs::write(dir.path().join("grant.bin"), &blob).unwrap();
@@ -227,7 +250,7 @@ fn open_with_grant_wrong_recipient_still_fails() {
     let root_key = [0xEEu8; 32];
 
     let grant_blob = {
-        let mut a = Engine::create_with_key(&path, root_key).unwrap();
+        let mut a = Engine::create_writerset_with_key(&path, root_key, OWNER_SEED).unwrap();
         a.create_unit("/x").unwrap();
         a.write("/x", 0, b"secret").unwrap();
         let b_id = Identity::from_seed(&SEED_B);
@@ -243,13 +266,13 @@ fn open_with_grant_wrong_recipient_still_fails() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// Task 2 tests — Engine::adopt_rekey (P1/P3/P5)
+// Engine::adopt_rekey (P1/P3/P5)
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use sfs_core::crypto::sign::keypair_from_seed;
 use sfs_core::version::WriterSet;
 
-/// Seed constant for the container owner (used across all Task 2 tests).
+/// Seed constant for the container owner (used across all tests).
 const OWNER_SEED: [u8; 32] = [0x11u8; 32];
 
 /// Content written to the container before the re-key.
@@ -439,6 +462,54 @@ fn adopt_rekey_crash_sim_restores_fully_old_state() {
     );
 }
 
+/// An adoption that fails at any of its writes or flushes, those of the header
+/// commit included, leaves the peer on the old key and the old Writer-Set, in
+/// the session and after a reopen; it can be repeated.
+#[test]
+fn adopt_rekey_failing_at_any_write_changes_nothing() {
+    adopt_failing_everywhere(Engine::fail_write_after);
+}
+
+#[test]
+fn adopt_rekey_failing_at_any_flush_changes_nothing() {
+    adopt_failing_everywhere(Engine::fail_flush_after);
+}
+
+fn adopt_failing_everywhere(fault: fn(&mut Engine, Option<u64>)) {
+    let dir = tempdir().unwrap();
+    let (new_key, new_key_epoch, new_ws_blob, _owner_path, peer_path) =
+        build_owner_and_peer(dir.path());
+    let old_key = [0xAAu8; 32];
+    let mut peer = Engine::open_writerset_with_key(&peer_path, old_key, OWNER_SEED).unwrap();
+    let ws_epoch = peer.current_writer_set().unwrap().epoch;
+    peer.create_unit("/n").unwrap();
+    let mut n = 0u64;
+    loop {
+        fault(&mut peer, Some(n));
+        let r = peer.adopt_rekey(&new_key, new_key_epoch, &new_ws_blob);
+        fault(&mut peer, None);
+        if r.is_ok() {
+            break;
+        }
+        assert_eq!(peer.key_epoch(), 0, "+{n}");
+        assert_eq!(peer.current_writer_set().unwrap().epoch, ws_epoch, "+{n}");
+        assert_fixtures_readable(&peer);
+        // The next commit is one under the old key and the old Writer-Set.
+        peer.write("/n", 0, &n.to_le_bytes()).unwrap();
+        drop(peer);
+        peer = Engine::open_writerset_with_key(&peer_path, old_key, OWNER_SEED)
+            .unwrap_or_else(|e| panic!("reopen after a failure at +{n}: {e:?}"));
+        assert_eq!(peer.current_writer_set().unwrap().epoch, ws_epoch, "+{n}");
+        assert_fixtures_readable(&peer);
+        assert_eq!(peer.read("/n").unwrap(), n.to_le_bytes());
+        n += 1;
+        assert!(n < 10_000, "adopt_rekey does not succeed");
+    }
+    assert!(n > 1, "only {n} failed");
+    assert_eq!(peer.key_epoch(), new_key_epoch);
+    assert_fixtures_readable(&peer);
+}
+
 // ── P5: authority rejections ──────────────────────────────────────────────────
 
 /// P5-a: WS blob whose key_epoch != new_key_epoch → Err, no state change.
@@ -456,8 +527,11 @@ fn adopt_rekey_rejects_ws_wrong_key_epoch() {
         epoch: 10,
         key_epoch: 2, // != new_key_epoch (which is 1)
         owner_pubkey: owner_pub,
+        container: container_id(&derive_integrity_key(&old_key)),
+        before_v14: false,
         writers: vec![owner_pub],
         removed: vec![],
+    removed_at: Vec::new(),
     };
     let wrong_blob = wrong_epoch_ws.seal(&owner_sk);
 
@@ -487,8 +561,11 @@ fn adopt_rekey_rejects_non_successor_ws() {
         epoch: 1, // == current peer WS epoch, not a successor
         key_epoch: new_key_epoch,
         owner_pubkey: owner_pub,
+        container: container_id(&derive_integrity_key(&old_key)),
+        before_v14: false,
         writers: vec![owner_pub],
         removed: vec![],
+    removed_at: Vec::new(),
     };
     let non_successor_blob = non_successor_ws.seal(&owner_sk);
 
@@ -517,8 +594,11 @@ fn adopt_rekey_rejects_wrong_owner_ws() {
         epoch: 10,
         key_epoch: new_key_epoch,
         owner_pubkey: wrong_owner_pub,
+        container: container_id(&derive_integrity_key(&old_key)),
+        before_v14: false,
         writers: vec![wrong_owner_pub],
         removed: vec![],
+    removed_at: Vec::new(),
     };
     let wrong_blob = wrong_owner_ws.seal(&wrong_owner_sk);
 
@@ -650,8 +730,11 @@ fn adopt_rekey_preserves_live_strain() {
         epoch: 2,
         key_epoch: 1,
         owner_pubkey: owner_pub,
+        container: container_id(&derive_integrity_key(&old_key)),
+        before_v14: false,
         writers: vec![owner_pub],
         removed: vec![b_pub_strain],
+    removed_at: vec![1],
     };
     let new_ws_blob = new_ws.seal(&owner_sk);
 

@@ -1,0 +1,14 @@
+# Writes tests/fixtures/names_rc2.sfs with sfs 1.0.0-rc.2 (records without
+# names, parent directories only implied by the paths).
+# Not part of the workspace: run `cargo run --manifest-path tests/fixtures/gen_names/Cargo.toml`
+# from crates/sfs-core.
+[package]
+name = "gen_names"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sfs-core = { package = "zero-sfs-core", version = "=1.0.0-rc.2" }
+
+[workspace]

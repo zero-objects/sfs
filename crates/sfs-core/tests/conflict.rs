@@ -1,4 +1,4 @@
-//! Phase 5 Task 4b: block-granular conflict detection, auto-merge, strain-split.
+//! Block-granular conflict detection, auto-merge, strain-split.
 //!
 //! Test scenarios:
 //!
@@ -1164,7 +1164,7 @@ fn resolve_choose_strain_0_hole_returns_error() {
     );
 }
 
-// ── Test (Phase 8.2): inspect::conflicts enumerates + clears via resolve ──────
+// ── Test: inspect::conflicts enumerates + clears via resolve ──────────────────
 
 #[test]
 fn inspect_conflicts_lists_and_clears() {
@@ -1206,7 +1206,7 @@ fn inspect_conflicts_lists_and_clears() {
     eng_a.import_record(&opaque_b).expect("import B");
 
     // inspect::conflicts must now list exactly /doc with 2 strains.
-    let listed = inspect::conflicts(&eng_a);
+    let listed = inspect::conflicts(&eng_a).unwrap();
     assert_eq!(listed.len(), 1, "exactly one conflicted unit");
     assert_eq!(listed[0].path, "/doc");
     assert_eq!(listed[0].strain_count, 2);
@@ -1225,7 +1225,7 @@ fn inspect_conflicts_lists_and_clears() {
 
     // After resolution the enumeration is empty.
     assert!(
-        inspect::conflicts(&eng_a).is_empty(),
+        inspect::conflicts(&eng_a).unwrap().is_empty(),
         "conflicts must be cleared after resolve"
     );
 }

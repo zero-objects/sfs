@@ -1,358 +1,215 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * sfs.ko — kernel-side VFS contract. Ties the frozen, userspace-verified format
- * parsers (sfs_header/sfs_trie/sfs_record/sfs_attr + sfs_crypto) into a
- * read/write Linux filesystem. KERNEL ONLY (pulls in linux/fs.h); the format
- * parsers stay portable and never include this header.
+ * sfs.ko: what the parts of the module that know the VFS share. Kernel only;
+ * the format code (sfs_cow.h, sfs_trie.h, …) does not include it.
  *
- * Target: Linux 6.12 (Debian 13 trixie). See docs/kernel-driver/05-vfs-blueprint.md.
+ *   sfs_super.c    mount, unmount, options
+ *   sfs_inode.c    inodes: from a record, and the places of their content
+ *   sfs_namei.c    names: lookup, create, link, unlink, rename
+ *   sfs_dir.c      readdir
+ *   sfs_data.c     content into the page cache
+ *   sfs_file.c     writes into the page cache, truncate, attributes, fsync
+ *   sfs_commit.c   everything pending into one header commit
+ *   sfs_maint.c    eviction, defrag, trim
+ *   sfs_io.c       block device
+ *
+ * Nothing goes to disk outside a commit. Changed content waits in the page
+ * cache, changed names in sbi->ns, and every inode with something to write is on
+ * sbi->w_dirty with a reference.
+ *
+ * Locks, outer first:
+ *
+ *   maint_lock      one eviction or defrag at a time
+ *   w_commit_lock   the allocator, and all writes to the device
+ *   ns_sem          the committed roots with what they reach, sbi->ns, and the
+ *                   paths of the dentries: who holds it for reading can go from
+ *                   a path to a record; the commit takes it for writing to
+ *                   exchange the roots
+ *   w_lock, si->lock, si->xattr_lock   short, nothing inside
+ *
+ * i_rwsem, invalidate_lock and folio locks are outside of all of these. The
+ * commit locks dirty folios only, and it does so before it announces what it
+ * replaces, so a reader may wait for a commit with a folio locked
+ * (sfs_view_wait).
  */
 #ifndef _SFS_FS_H
 #define _SFS_FS_H
 
+#include <linux/atomic.h>
 #include <linux/fs.h>
-#include <linux/types.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
-#include <linux/xarray.h>
-#include <linux/atomic.h>
 #include <linux/refcount.h>
+#include <linux/rwsem.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+#include <linux/xarray.h>
 
+#include "sfs_compat.h"
+#include "sfs_port.h"
 #include "sfs_format.h"
 #include "sfs_crypto.h"
 #include "sfs_header.h"
-#include "sfs_compat.h"	/* sfs_wb_file_t, kernel-version shims */
 #include "sfs_trie.h"
 #include "sfs_record.h"
-#include "sfs_sign.h"     /* WS10: record signatures (verify + sign) */
-#include "sfs_cow.h"      /* CoW core + written-extent tracking (WS3) */
-#include "sfs_ns.h"       /* pending namespace overlay (WS4) */
-#include "sfs_falloc.h"   /* freelist allocator (WS8 8.2b) */
-#include "sfs_wal.h"      /* WAL replay overlay + checkpoint (WS9) */
+#include "sfs_sign.h"
+#include "sfs_cow.h"
+#include "sfs_catalog.h"
+#include "sfs_ns.h"
+#include "sfs_falloc.h"
+#include "sfs_space.h"
+#include "sfs_wal.h"
+#include "sfs_ioctl.h"
 
-#define SFS_FSTYPE_NAME     "sfs"
-#define SFS_SUPERBLOCK_BLOCK 0   /* header slot 0 is block 0 (byte offset 0) */
+/* statfs f_type and s_magic: "sfs\0". The magic of a container is SFS_MAGIC. */
+#define SFS_SUPER_MAGIC 0x73667300u
 
-/* Per-mount state, hung off sb->s_fs_info. */
+/* A mounted container (sb->s_fs_info). */
 struct sfs_sb_info {
-	struct sfs_header hdr;
-	struct sfs_crypto crypto;      /* backend = kernel crypto API (sfs_kcrypto) */
-	u8 root_key[32];               /* from mount option key=<hex32> or default */
+	struct super_block *sb;
+	struct sfs_header hdr;		/* the active one */
+	u8 hdr_body[SFS_HEADER_BODY_LEN];	/* its bytes, for the next one */
+	unsigned int hdr_slot;		/* where it is: 0 or 1 */
+	struct sfs_crypto crypto;
 
-	/*
-	 * Verbatim copy of the ACTIVE header slot's 183-byte v12 body, captured at
-	 * mount (sfs_header_parse). The commit re-emits the header from THIS copy
-	 * (sfs_enc_header_commit), patching only key_root/id_root/commit_seq, so
-	 * identity/policy fields the kernel does not interpret (writer_pubkey,
-	 * owner_pubkey, writer-set, WAL, pad_blocks, eviction_code) survive a
-	 * kernel commit byte-exactly. Updated in step with hdr on publish.
-	 */
-	u8 hdr_body[SFS_HEADER_BODY_LEN];
-
-	/*
-	 * Write path for the supported v12 cipher suites. w_enabled gates mutating
-	 * ops. w_dirty links every uncommitted (created + written) regular-file
-	 * inode (sfs_inode_info.w_list); each dirty inode holds an extra ihold()
-	 * ref so its page-cache content survives until commit. w_commit_lock
-	 * serialises the whole-fs commit (fsync / sync_fs / unmount).
-	 */
-	bool w_enabled;
-	struct mutex w_commit_lock;
-	struct list_head w_dirty;
-
-	/*
-	 * Session allocator (WS8 8.2b): forward frontier + per-region freelists
-	 * + downward tail (see sfs_falloc.h). Reconstructed ONCE per mount —
-	 * lazily on the first allocation/commit or eagerly by the rw-mount
-	 * catalog validation — from the committed-reachable block set (frontier)
-	 * and the eviction-tail/WAL bound (cap == tail_low, WS1 1.3), then live
-	 * for the whole mount: streaming write_iter allocations, commit-time
-	 * record/content/node allocations and CoW node retirement all mutate it
-	 * in place. Every forward allocation satisfies addr + len <= cap so
-	 * kernel writes can never destroy Rust history or the WAL region.
-	 * Freelist state is session-only (conservative reopen — Rust
-	 * rebuild_allocator parity). Guarded by w_commit_lock, valid iff
-	 * w_falloc_valid.
-	 */
-	struct sfs_falloc w_falloc;
-	bool w_falloc_valid;
-
-	/*
-	 * Pending-WAL read overlay (WS9 9.1): built ONCE at mount when the
-	 * header carries wal_region_offset != 0 and records with seq >
-	 * wal_applied_seq exist (replay_wal parity — a replay failure fails
-	 * the mount, like Engine::open). Read-only for the whole mount; folio
-	 * fills consult it while wal_ov_active is set. The FIRST rw commit
-	 * folds the overlay as ordinary CoW writes (9.2, checkpoint parity),
-	 * publishes wal_applied_seq in the same header flip, refreshes every
-	 * live inode of a folded unit and only THEN clears wal_ov_active —
-	 * a fill racing the flag sees either (old geometry + overlay) or
-	 * (folded geometry + overlay) — the overlay bytes EQUAL the folded
-	 * bytes, so both reads are correct. Memory is freed at unmount.
-	 */
-	struct sfs_wal_overlay wal_ov;
-	bool wal_ov_active;
-
-	/*
-	 * Pending namespace overlay (WS4 4.1/4.2): key-catalog mutations
-	 * (unlink/rmdir/rename) accepted since the last commit. The commit's
-	 * full-set trie rebuild does not seed `removed` keys and additionally
-	 * seeds every `added` (key → uuid) pair — records/blocks of removed
-	 * units stay as orphan history (Engine::remove parity, D-13).
-	 * Lookup/readdir/emptiness checks consult it for same-mount
-	 * coherence. Guarded by ns_lock (leaf-ish: only the on-disk trie
-	 * readers run under it, never w_commit_lock); the commit consumes it
-	 * while holding w_commit_lock and takes ns_lock inside. Kept intact
-	 * across a FAILED commit (pure metadata — the retry re-applies it).
-	 */
-	struct mutex ns_lock;
-	struct sfs_ns ns;
-
-	/*
-	 * Online maintenance (WS11). evict_auto: mount option `evict=auto` —
-	 * a throttled retention pass piggybacks on successful commits (OFF by
-	 * default; the SFS_IOC_* ioctls are the primary surface). maint_active
-	 * guards the auto-hook against recursion (the maintenance passes run
-	 * sfs_commit themselves to quiesce). evict_auto_next throttles to one
-	 * auto pass per minute.
-	 */
-	bool evict_auto;
-	bool maint_active;
-	unsigned long evict_auto_next;
-
-	/*
-	 * F-01: this mount uses the PUBLIC Phase-1 test key (mount option
-	 * insecure_test_key) — i.e. the container has NO confidentiality.
-	 * Reported via ->show_options so an audit of /proc/mounts sees it.
-	 */
-	bool insecure_test_key;
-
-	/*
-	 * Maintenance serialisation (#59). Held across a whole evict/defrag pass
-	 * (OUTSIDE w_commit_lock — ordering is always maint_lock → w_commit_lock,
-	 * writers take only w_commit_lock, so no inversion). It lets the eviction
-	 * tail scan DROP w_commit_lock between chunks (sfs_scan_read_cb) so
-	 * streaming writers/commits interleave instead of convoying behind a
-	 * multi-GiB read-only scan, while still excluding a concurrent
-	 * maintenance pass from mutating the immutable tail region under it.
-	 */
 	struct mutex maint_lock;
+	struct mutex w_commit_lock;
+	struct workqueue_struct *w_wq;	/* only for commits of this mount */
 
-	/*
-	 * WS10 record signatures. For sign_mode != 0 the crypto ctx carries
-	 * verification state populated at mount by sfs_sign_ctx_init:
-	 *   wset/wset_blob — owner-verified Writer-Set (WriterSet mode; an
-	 *     invalid/missing set FAILS the mount, Engine::open parity) — the
-	 *     blob backs the set's writer/removed pointers, both freed in
-	 *     put_super.
-	 *   sig_cache — verified record addresses (xarray, addr>>12 →
-	 *     xa_mk_value(1)); records are immutable at an address within a
-	 *     session (CoW — the freelist may hand a freed address to a NEW
-	 *     record, but only for records the kernel itself just wrote and
-	 *     signed), so one verified load covers every later re-parse.
-	 *   sign_key/sign_key_valid — expanded Ed25519 signing key from the
-	 *     sign_key= mount option (10.2), pubkey-authorized against the
-	 *     container before rw is enabled; wiped in put_super.
-	 */
+	/* Under w_commit_lock. */
+	struct sfs_falloc w_falloc;
+	struct sfs_written w_written;
+	bool w_listed;			/* w_falloc knows every free block */
+	bool w_list_there;		/* the list of the last mount is not
+					 * erased (sfs_space_void) */
+	unsigned long evict_next;	/* jiffies: no automatic eviction before */
+	u64 evict_left;			/* bytes the last vain one left */
+	unsigned long sink_next;	/* ... and no sfs_maint_sink() */
+	atomic_t w_removed;		/* units removed since the last one */
+	u32 w_tombs;			/* removed units it saw */
+	/* The log (sfs_log.c). */
+	u64 log_seq;			/* of the next record */
+	u64 log_at;			/* its place in the region */
+	u64 log_round;			/* counts how often that began at 0 */
+	bool log_off;			/* a write failed: a commit first */
+	bool log_begun;			/* the header knows of log_seq */
+	bool log_never;			/* no region can be made */
+	unsigned long log_retry;	/* jiffies: no new region before */
+	u8 log_last[SFS_BASE_BLOCK];	/* the block it begins in, up to there */
+
+	/* Writes are possible. Goes from true to false once: at unmount, or when
+	 * the state on disk is not known any more (w_dead). */
+	bool w_enabled;
+	bool w_dead;
+
+	spinlock_t w_lock;		/* w_dirty, w_list and w_state */
+	struct list_head w_dirty;
+	wait_queue_head_t w_wait;	/* a commit let go of an inode */
+	atomic64_t w_dirty_bytes;	/* what a commit would write, roughly */
+	atomic64_t w_free_bytes;	/* after the last commit */
+	atomic64_t w_old_bytes;		/* the same, of old versions */
+	/* Of it outside the tail, in pieces of 4 KiB, 8 KiB … 4 MiB. */
+	u64 w_room[SFS_MAX_FRAGSIZE_EXP - SFS_FRAGSIZE_FLOOR_EXP + 1];
+	u64 w_gap;			/* the largest piece of that */
+	u8 w_exp;			/* fragments of this size can fill it */
+	bool w_full;			/* the last commit found no room */
+	unsigned long w_full_at;	/* jiffies: when that was */
+	bool w_counted;			/* w_units has all of them */
+	atomic64_t w_units;		/* units that are not removed */
+	struct delayed_work w_work;	/* a commit nobody asked for */
+
+	struct rw_semaphore ns_sem;
+	struct sfs_ns ns;		/* names changed since the last commit */
+
+	/* Writes in the WAL that no commit has folded in: only on a read-only
+	 * mount, where they stay. */
+	struct sfs_wal_overlay wal_ov;
+
+	/* Signed containers (sfs_sign.h). */
 	struct sfs_wset *wset;
 	u8 *wset_blob;
-	struct xarray sig_cache;
+	struct xarray sig_cache;	/* addresses of verified records */
 	struct sfs_ed25519_key sign_key;
-	bool sign_key_valid;
 
-	/*
-	 * D-12 write-gate epoch (WS10 10.2). The Writer-Set epoch under which
-	 * this mount's sign_key was authorized as a CURRENT member at mount time
-	 * (header writer_set_epoch @143). The membership check runs once at mount
-	 * (sfs_super.c), because a kernel block-device mount has EXCLUSIVE access
-	 * — the on-disk Writer-Set cannot be re-published under the mount's feet,
-	 * so a revocation only takes effect on the next mount (remount-on-revoke).
-	 * As defense-in-depth against a container mutated out-of-band, every
-	 * commit re-reads the active header's writer_set_epoch and fail-closes the
-	 * write path if it diverges from this captured value (the admin must
-	 * remount to re-authorize / stay read-only). Only meaningful for
-	 * sign_mode == WriterSet; 0 otherwise.
-	 */
-	u64 w_wset_epoch;
-
-	/*
-	 * Page-cache write path (write-25): ADVISORY count of dirty page-cache
-	 * bytes across the mount — added by sfs_dirty_folio, subtracted by the
-	 * commit's dirty-folio walk (sfs_wb_start_inode), re-added when a
-	 * failed commit re-dirties. Only the flusher's batch gate reads it
-	 * (sfs_writepages): WB_SYNC_NONE commits are skipped below
-	 * SFS_COMMIT_MIN_BATCH. Truncate-invalidated dirty folios are never
-	 * subtracted (upward drift only means an occasional early commit;
-	 * WB_SYNC_ALL / fsync / umount commit unconditionally), so this must
-	 * never be used for correctness decisions.
-	 */
-	atomic64_t w_dirty_bytes;
+	/* Mount options. */
+	bool evict_auto;
+	bool insecure_test_key;
 };
 
-/* Flusher batch gate (see w_dirty_bytes above): a background-writeback
- * commit only runs once at least this much is dirty. */
-#define SFS_COMMIT_MIN_BATCH (16ULL << 20)
-
 /*
- * Refcounted OWNER of an inode's cached fragment-geometry arrays (WS3 item
- * 8): a commit's post-publish refresh swaps the inode to the successor
- * record's geometry while lock-free folio-fill readers may still hold the
- * old arrays — the owner keeps them alive until the last snapshot is put.
- * Readers take a snapshot via sfs_geom_get (under the leaf w_cow_mutex) and
- * release it with sfs_geom_put when the fill is done.
+ * Where the committed content of an inode is. Readers hold a reference, so a
+ * commit can give the inode another one at any time.
  */
 struct sfs_geom {
 	refcount_t ref;
-	u8 *unit_map;
-	u8 *locations;
-	u8 *frag_suites;
-};
-
-/* Per-inode state, embedded in a container struct via container_of. */
-struct sfs_inode_info {
-	u8  uuid[SFS_UUID_LEN];
-	u64 rec_addr;                  /* id-catalog value: record head address */
-
-	/*
-	 * Content-stream fragment geometry, cached ONCE at inode read so the data
-	 * path (read_folio/readahead) never re-reads/re-parses the on-disk record
-	 * per folio. Valid only when frag_ready == 1 (regular file with content).
-	 * unit_map/locations/frag_suites are inode-owned kmemdup copies freed at
-	 * inode teardown (sfs_super.c .free_inode).
-	 */
-	u8  frag_ready;                /* 1 when geometry below is populated */
-	u8  fragsize_exp;
+	u8 uuid[SFS_UUID_LEN];
+	u8 fragsize_exp;
 	u32 nfrags;
 	u32 last_frag_len;
-	int has_content_suite;
-	u16 content_suite;
-	u32 frag_suites_count;
-	u8 *unit_map;                  /* nfrags*8, aliases into *geom */
-	u8 *locations;                 /* nfrags*12, aliases into *geom */
-	u8 *frag_suites;               /* frag_suites_count*2 or NULL */
-	struct sfs_geom *geom;         /* refcounted array owner (WS3 item 8) */
+	struct sfs_frag *frags;
+	struct sfs_record rec;		/* owns frags */
+};
 
-	/*
-	 * Write path (write-25, page-cache native). w_list links this inode
-	 * into sb_info.w_dirty while it holds uncommitted state; w_path is the
-	 * kmalloc'd full container key (path) to insert at commit. Uncommitted
-	 * CONTENT lives exclusively in the inode's page cache (dirty folios);
-	 * the commit gathers the dirty fragments from there
-	 * (sfs_commit_inode_pages), seals and places them, and only ends the
-	 * folios' writeback after the header flip — a failed commit re-dirties
-	 * them instead of dropping data. All fields are initialised for EVERY
-	 * inode (read or created) so list/free ops are always safe.
-	 */
+/* w_state */
+#define SFS_W_LISTED 1u		/* on w_dirty, with a reference */
+#define SFS_W_NEW    2u		/* has no record yet */
+#define SFS_W_ATTR   4u		/* attributes or xattrs changed */
+#define SFS_W_BAD    8u		/* its content cannot be written */
+
+struct sfs_inode_info {
+	u8 uuid[SFS_UUID_LEN];		/* sfs_root_parent for the root */
+
+	spinlock_t lock;		/* the next ones, up to c_min */
+	struct sfs_geom *geom;		/* NULL: no content is committed */
+	bool geom_bad;			/* it could not be loaded */
+	u64 geom_seq;			/* counts what makes a view invalid */
+	/* Fragments the running commit overwrites: those listed, and all from
+	 * replaced_from on. */
+	const struct sfs_cow_frag *replaced;
+	u32 nreplaced;
+	u32 replaced_from;
+	/* The smallest size since the last commit: what is committed at or
+	 * beyond it reads as zeros. min_size is for the next commit, c_min is
+	 * what the running one took over. U64_MAX: none. */
+	u64 min_size;
+	u64 c_min;
+
+	/* What was written since the last commit or fsync, for the log; l_all:
+	 * nobody knows, or it is too much. */
+	struct sfs_extents l_new;
+	bool l_all;
+	struct xarray l_known;		/* fragments whose old content opens */
+
 	struct list_head w_list;
-	char *w_path;
-	u32 w_path_len;
-	bool w_dirty;
+	unsigned int w_state;
+	bool w_keep_exp;		/* one of its fragments is broken */
 
-	/*
-	 * Per-file fragment-size exponent (WS2 2.1). 0 = not yet fixed; the
-	 * writer derives it once at the file's FIRST commit from the size known
-	 * then (i_size, which includes any ftruncate hint) and FREEZES it — a
-	 * re-commit of the same file must reuse the exponent (Rust never
-	 * re-derives, and re-chunking would re-seal old fragment indices with
-	 * different plaintext under their old version dot: GCM-nonce/XTS-tweak
-	 * reuse). Growth across commits goes through the CoW rechunk protocol.
-	 */
-	u8  w_fragexp;
-
-	/*
-	 * Pending-truncate fold minimum (WS3 semantics, kept under the
-	 * page-cache model): the MINIMUM logical size reached since the last
-	 * commit (ULLONG_MAX = no shrink). Bytes of the COMMITTED record
-	 * at/after it logically read as zero until the next commit folds the
-	 * shrink into the successor record — the folio fill clamps against it
-	 * (page-cache folios themselves already carry the truth for cached
-	 * ranges). w_frag_ts is the session write-timestamp map (frag →
-	 * xa_mk_value(seconds)) mirroring Rust fragment_write_timestamps.
-	 * w_new_rec carries the freshly written head record address from the
-	 * per-file materialisation to the post-publish finish step.
-	 *
-	 * Locking: w_cow_mutex is a LEAF lock guarding w_min_size between
-	 * ->setattr (shrink) and the commit's consume/reset. Never acquire any
-	 * other lock while holding it.
-	 */
-	struct mutex w_cow_mutex;
-	u64 w_min_size;
-	u64 w_min_consumed;   /* min_size the running commit folded; the finish
-			       * resets w_min_size only if it still equals this
-			       * (a shrink DURING the commit stays pending). */
+	/* Under w_commit_lock: the committed size, and when the stored blocks of
+	 * a fragment were written (seconds; none: not in this session, but at
+	 * w_date at the latest). */
+	u64 disk_size;
+	u64 log_end;			/* the same with the records of */
+	u64 log_round;			/* ... this round of the log */
 	struct xarray w_frag_ts;
-	u64 w_new_rec;
+	s64 w_date;
+	u8 frag_exp;			/* of the content, 0 for none */
 
-	/*
-	 * FS-attribute persistence (WS5 5.2). Set by ->setattr when a
-	 * persistable attribute (mode/owner/times) changed on this inode;
-	 * the commit then writes a FRESH meta stream (attr blob from the
-	 * inode's live attrs) into the unit's successor record — a pure-attr
-	 * change on a committed unit produces a write_meta-style record with
-	 * the content stream carried verbatim (store.rs:3462). Cleared by
-	 * the commit finish. Fresh units (create/mkdir/symlink) always
-	 * persist their attrs, mirroring the FUSE create_unit_with_meta hot
-	 * path — this flag matters for already-committed units only.
-	 */
-	bool w_attr_dirty;
+	bool implicit;			/* a directory without a unit; ns_sem */
 
-	/*
-	 * D3 (v12): cached raw xattr section (the `xattr_count ‖ entries` bytes
-	 * of a v3 ATTR blob) read from this unit's meta stream at inode load.
-	 * NULL / len 0 for units with no xattrs (v1/v2 blobs). The commit's
-	 * meta encoder re-emits it verbatim so a mode/owner/time change never
-	 * DROPS extended attributes (silent-loss class). Freed at ->free_inode.
-	 *
-	 * Locking (D3 write): xattr_lock (a LEAF mutex) guards the (ptr, len)
-	 * pair against the three readers — getxattr, listxattr and the commit's
-	 * blob re-emit — racing a setxattr/removexattr swap-and-free. Held only
-	 * for the brief read/rebuild; never nested under another sfs lock, and
-	 * setxattr releases it BEFORE redirtying, so there is no lock-order
-	 * cycle with the commit machinery.
-	 */
-	u8 *xattr_sec;
-	u32 xattr_sec_len;
 	struct mutex xattr_lock;
+	u8 *xattr_sec;			/* count and entries as in the record */
+	u32 xattr_sec_len;
 
-	/*
-	 * WS9 9.1: this unit has pending WAL overlay writes (set at inode
-	 * init while sbi->wal_ov_active). Forces the SERIAL overlay-aware
-	 * folio-fill a_ops (parallel readahead / mpage cannot see the
-	 * overlay) and gates the per-folio overlay application. Sticky for
-	 * the inode's lifetime — after the checkpoint the (now inactive)
-	 * overlay is simply skipped; only the fast-path choice remains
-	 * conservative.
-	 */
-	bool wal_ov;
+	const struct sfs_wal_unit *wal;	/* pending in the WAL, or NULL */
 
 	struct inode vfs_inode;
 };
 
-/* Initialise every write-path field of a freshly (re)used inode. Slab objects
- * are not zeroed, so all inode-init sites (sfs_iget, ->create, ->mkdir) call
- * this. Keeps the write-path state consistent from one place. */
-static inline void sfs_iwrite_init(struct sfs_inode_info *si)
-{
-	INIT_LIST_HEAD(&si->w_list);
-	si->w_path = NULL;
-	si->w_path_len = 0;
-	si->w_dirty = false;
-	si->w_fragexp = 0;
-	mutex_init(&si->w_cow_mutex);
-	si->w_min_size = ULLONG_MAX;
-	si->w_min_consumed = ULLONG_MAX;
-	xa_init(&si->w_frag_ts);
-	si->w_new_rec = 0;
-	si->w_attr_dirty = false;
-	si->xattr_sec = NULL;
-	si->xattr_sec_len = 0;
-	mutex_init(&si->xattr_lock);
-	si->wal_ov = false;
-}
-
 static inline struct sfs_sb_info *SFS_SB(struct super_block *sb)
 {
-	return (struct sfs_sb_info *)sb->s_fs_info;
+	return sb->s_fs_info;
 }
 
 static inline struct sfs_inode_info *SFS_I(struct inode *inode)
@@ -360,128 +217,188 @@ static inline struct sfs_inode_info *SFS_I(struct inode *inode)
 	return container_of(inode, struct sfs_inode_info, vfs_inode);
 }
 
-/*
- * Block reader adapting the format parsers' sfs_block_read_fn to a mounted
- * super_block. dev = struct super_block *. Reads BASE_BLOCK (4096) bytes at
- * absolute byte offset `addr` via sb_bread. Implemented in sfs_super.c.
- */
-int sfs_sb_block_read(void *dev, u64 addr, u8 *buf);
-
-/* The kernel crypto backend (crypto API): defined in sfs_kcrypto.c. */
-extern const struct sfs_crypto_backend sfs_kcrypto_backend;
-/* One-time backend init/teardown (allocates shared tfms if any). */
-int sfs_kcrypto_init(void);
-void sfs_kcrypto_exit(void);
-/* Mount-time XTS-CTS self-test with golden vector V3 (docs 04 §11). Returns 0
- * if kernel xts(aes) is byte-compatible, -EOPNOTSUPP otherwise. */
-int sfs_kcrypto_selftest(void);
-/* Per-mount keyed-XTS setup/teardown: allocates a mount-private xts(aes) tfm
- * and installs the ctx-independent 64-byte key ONCE, so the content read path
- * decrypts lock-free & concurrently (no per-fragment setkey, no mount-wide
- * mutex). No-op for non-XTS content. Released in put_super. */
-int sfs_kcrypto_setup(struct sfs_crypto *c);
-void sfs_kcrypto_teardown(struct sfs_crypto *c);
-
-/* inode.c */
-struct inode *sfs_iget(struct super_block *sb, const u8 uuid[16], u64 rec_addr);
-/* Content a_ops chooser (docs 03 §4.5 + WS3 overlay constraints); also used
- * by ->create so a fresh file's mapping is ready for its committed life. */
-void sfs_set_file_aops(struct inode *inode, u16 suite0, int uniform,
-		       int has_packed);
-extern const struct inode_operations sfs_dir_inode_ops;
-extern const struct inode_operations sfs_file_ro_inode_ops; /* honest ATTR_SIZE refusal (WS1 1.5c) */
-extern const struct inode_operations sfs_symlink_inode_ops;
-
-/* D3 extended attributes (sfs_xattr.c): the sb-level handler set (get/set)
- * and the ->listxattr enumerator. */
-extern const struct xattr_handler * const sfs_xattr_handlers[];
-ssize_t sfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
-
-/* D3 setxattr/removexattr core (sfs_write.c): read-modify-write of the inode's
- * cached xattr section + redirty. `value == NULL` removes. Returns 0 or an
- * errno (-EEXIST/-ENODATA for the create/replace flags, -E2BIG, -ENOMEM …). */
-int sfs_xattr_store(struct dentry *dentry, struct inode *inode,
-		    const char *full_name, u32 name_len,
-		    const void *value, size_t size, int flags);
-extern const struct file_operations sfs_dir_ops;
-extern const struct file_operations sfs_file_ops;
-extern const struct address_space_operations sfs_aops;      /* decrypt path (any cipher) */
-extern const struct address_space_operations sfs_aops_none; /* mpage fast path (CIPHER_NONE) */
-
-/* Resolve a path component name under a directory inode to (uuid, rec_addr).
- * Implemented in inode.c using the key/id catalogs. */
-int sfs_lookup_name(struct super_block *sb, const char *path, u32 path_len,
-		    u8 uuid_out[16], u64 *rec_addr_out);
-
-/* Directory ->lookup, shared by the read-only and writable dir inode ops
- * (defined in inode.c). */
-struct dentry *sfs_lookup_dentry(struct inode *dir, struct dentry *dentry,
-				 unsigned int flags);
-/*
- * Is any LIVE key strictly under prefix `pfx` (on-disk catalog minus the
- * overlay's removed set, plus its added set)? Returns 1/0 or a negative
- * errno. Takes ns_lock. Used by the implicit-dir probe, rmdir emptiness
- * and rename target validation. inode.c.
- */
-int sfs_prefix_live(struct super_block *sb, const char *pfx, u32 pfx_len);
-/* Full container key ("/a/b") for a dentry; kmalloc'd, caller frees. inode.c. */
-char *sfs_build_path(struct dentry *dentry, u32 *out_len);
-
-/* Write path (sfs_write.c), cipher=NONE MVP. */
-extern const struct inode_operations sfs_dir_wr_inode_ops;
-extern const struct inode_operations sfs_file_wr_inode_ops;
-extern const struct file_operations sfs_file_wr_ops;
-/* Materialise all dirty files + one Direct-Commit (write-05). Idempotent: a
- * no-op when nothing is dirty. Called from fsync / sync_fs / (unmount). */
-int sfs_commit(struct super_block *sb);
-/*
- * Eager rw-mount catalog validation (fail-closed). Traverses both catalog tries
- * once (the commit-time frontier walk). Returns 0 (and caches the frontier) if
- * the catalog is sound, or a negative errno (-EUCLEAN/-ELOOP/-EINVAL/-EIO) if it
- * is poisoned. fill_super calls this before enabling writes so a hostile
- * container is dropped to read-only and can never accept a dirty inode.
- */
-int sfs_writer_validate_catalog(struct super_block *sb);
-/*
- * WS3 same-mount coherence (item 8): re-read + re-parse the record at
- * rec_addr and swap the inode's cached fragment geometry to it (inode.c).
- * Called after a successful commit so the read path serves the NEW record.
- */
-int sfs_inode_refresh_geometry(struct inode *inode, u64 rec_addr);
-
-/*
- * Snapshot the inode's committed geometry for a folio fill: builds the
- * lightweight record view in *rec (pointers alias the returned owner's
- * arrays) and pins the owner. Returns NULL when the inode has no committed
- * geometry. Pair every non-NULL return with sfs_geom_put. inode.c.
- */
-struct sfs_record;
-struct sfs_geom *sfs_geom_get(struct sfs_inode_info *si, struct sfs_record *rec);
-void sfs_geom_put(struct sfs_geom *g);
-
-/*
- * Pending-shrink read clamp (write-25): a folio filled from the COMMITTED
- * record must read zeros at/after the fold's minimum size until the next
- * commit folds the shrink (dirty page-cache folios themselves already carry
- * the truth for cached ranges). `sfs_cow_overlay_active` gates the parallel
- * readahead paths back to the serial (clamp-aware) fill while a shrink is
- * pending. Applied by sfs_min_size_clamp_folio (sfs_write.c).
- */
-struct folio;
-void sfs_min_size_clamp_folio(struct sfs_inode_info *si, struct folio *folio);
-static inline bool sfs_cow_overlay_active(const struct sfs_inode_info *si)
+static inline bool sfs_is_root(const struct inode *inode)
 {
-	return READ_ONCE(si->w_min_size) != ULLONG_MAX;
+	return memcmp(SFS_I((struct inode *)inode)->uuid, sfs_root_parent,
+		      SFS_UUID_LEN) == 0;
 }
 
+/* ── sfs_super.c ────────────────────────────────────────────────────────── */
+
+extern struct kmem_cache *sfs_inode_cachep;
+/* Opens fragments and seals them, on all CPUs. */
+extern struct workqueue_struct *sfs_read_wq;
+/* Commits nobody waits for, and the references a commit gives back. */
+extern struct workqueue_struct *sfs_commit_wq;
+
+/* ── sfs_kcrypto.c ──────────────────────────────────────────────────────── */
+
+extern const struct sfs_crypto_backend sfs_kcrypto_backend;
+int sfs_kcrypto_init(void);
+void sfs_kcrypto_exit(void);
+/* Does xts(aes) of this kernel do what the format needs? */
+int sfs_kcrypto_selftest(void);
+/* The keyed transforms of a mount; after sfs_keyring_load(). */
+int sfs_kcrypto_setup(struct sfs_crypto *c);
+void sfs_kcrypto_teardown(struct sfs_crypto *c);
+struct scatterlist;
+int sfs_kcrypto_xts_decrypt_sg(struct sfs_crypto *c, const u8 iv[16],
+			       struct scatterlist *sg, u32 len);
+
+/* ── sfs_io.c ───────────────────────────────────────────────────────────── */
+
 /*
- * Page-cache write plumbing (write-25, sfs_write.c) — wired into every
- * writable a_ops table in sfs_data.c. sfs_writepages funnels the flusher /
- * fsync into the FS-wide commit (batch-gated for WB_SYNC_NONE);
- * sfs_dirty_folio feeds the advisory w_dirty_bytes counter and re-arms the
- * inode on the dirty list.
+ * Two ways to the device. Metadata (records, catalog nodes, attributes, blocks
+ * several fragments share) goes through the buffer cache, content and the
+ * eviction tail around it. A block changes sides only while it is free: a direct
+ * write drops its dirty buffer first.
  */
-struct writeback_control;
+
+/* One block through the buffer cache (sfs_block_read_fn, dev: super_block). */
+int sfs_sb_block_read(void *dev, u64 addr, u8 *buf);
+/* `len` bytes through the buffer cache, the last block padded with zeros. */
+int sfs_write_blocks(struct super_block *sb, u64 addr, const u8 *data, u64 len);
+/* `len` bytes inside one block; the rest of it stays. */
+int sfs_write_part(struct super_block *sb, u64 addr, const u8 *data, u32 len);
+/* The same as sfs_write_blocks() and its counterpart around the cache. */
+int sfs_write_direct(struct super_block *sb, u64 addr, const u8 *data, u64 len);
+int sfs_read_direct(struct super_block *sb, u64 addr, u8 *buf, u64 len);
+/* The same as sfs_write_direct(), and these bytes are on the device then, also
+ * after a power cut; for blocks the buffer cache never holds. */
+int sfs_write_durable(struct super_block *sb, u64 addr, const u8 *data, u64 len);
+/* All that was written is on the device, also after a power cut. */
+int sfs_barrier(struct super_block *sb);
+
+/* Reads blocks around the cache: in order up to a megabyte at a time, else one. */
+struct sfs_scan_reader {
+	struct super_block *sb;
+	u8 *buf;
+	u64 from, len;
+};
+int sfs_scan_reader_init(struct sfs_scan_reader *r, struct super_block *sb);
+void sfs_scan_reader_free(struct sfs_scan_reader *r);
+int sfs_scan_read(void *reader, u64 addr, u8 *buf);
+
+/* Direct writes that overlap with the preparation of the next one. */
+struct sfs_pipe;
+struct sfs_pipe *sfs_pipe_new(struct super_block *sb);
+int sfs_pipe_write(struct sfs_pipe *p, u64 addr, const u8 *data, u64 len);
+/* Wait for all, or for those that touch the range; the first error stays. */
+int sfs_pipe_drain(struct sfs_pipe *p);
+int sfs_pipe_drain_range(struct sfs_pipe *p, u64 addr, u64 len);
+void sfs_pipe_free(struct sfs_pipe *p);
+
+/* sfs_cow_io.seal_many on all CPUs. */
+int sfs_seal_parallel(struct sfs_crypto *c, const u8 uuid[16], u64 version,
+		      struct sfs_cow_seal *v, u32 n);
+
+/* ── sfs_inode.c ────────────────────────────────────────────────────────── */
+
+void sfs_inode_init_info(struct sfs_inode_info *si);
+
+/* The inode of a unit; from its record if it is not in memory. */
+struct inode *sfs_iget(struct super_block *sb, const u8 uuid[SFS_UUID_LEN]);
+struct inode *sfs_iget_root(struct super_block *sb);
+/* A directory without a unit: only keys below its path say that it is there. Its
+ * uuid is the one it gets with the next commit that writes a name in it. ns_sem
+ * held. */
+int sfs_implicit_dir(struct super_block *sb, const char *path, u32 len,
+		     u8 uuid[SFS_UUID_LEN]);
+struct inode *sfs_iget_implicit(struct super_block *sb,
+				const u8 uuid[SFS_UUID_LEN]);
+/* An inode for a new unit, hashed and dirty (SFS_W_NEW), with one reference. */
+struct inode *sfs_new_inode(struct mnt_idmap *idmap, struct inode *dir,
+			    umode_t mode);
+/* The inode if it is in memory, with a reference. Does not wait for one that is
+ * on its way in or out. */
+struct inode *sfs_ilookup(struct super_block *sb, const u8 uuid[SFS_UUID_LEN]);
+
+/* Address of the head record of a unit in the id catalog at `root`. -ENOENT. */
+int sfs_find_head(struct super_block *sb, u64 root, const u8 uuid[SFS_UUID_LEN],
+		  u64 *head);
+
+/* The geometry of the record at `head`; *g is NULL when it has no content. */
+int sfs_geom_load(struct super_block *sb, u64 head,
+		  const u8 uuid[SFS_UUID_LEN], struct sfs_geom **g, u64 *size);
+void sfs_geom_put(struct sfs_geom *g);
+/* Give the inode another geometry (it takes over the reference): every view
+ * from before is invalid. NULL with `bad`: reads fail with -EIO. */
+void sfs_geom_install(struct sfs_inode_info *si, struct sfs_geom *g, bool bad);
+
+/* Which address_space_operations fit the content. */
+void sfs_set_aops(struct inode *inode, const struct sfs_geom *g);
+
+/*
+ * What a reader goes by: the geometry with the cut that belongs to it. While it
+ * reads, a commit may overwrite the slot of a fragment, and later commits may
+ * use its blocks for something else. So what was read counts only if
+ * sfs_view_stands() says so afterwards; if not, whatever came out of the read
+ * means nothing, also an error. sfs_view_wait() then returns when a new view is
+ * worth a try.
+ */
+struct sfs_view {
+	struct sfs_geom *geom;		/* NULL: zeros */
+	u64 seq;
+	u64 cut;			/* zeros from here on */
+};
+int sfs_view_get(struct sfs_inode_info *si, struct sfs_view *v);
+void sfs_view_put(struct sfs_view *v);
+bool sfs_view_stands(struct sfs_inode_info *si, const struct sfs_view *v,
+		     u32 frag);
+void sfs_view_wait(struct sfs_inode_info *si, const struct sfs_view *v);
+
+extern const struct inode_operations sfs_symlink_inode_ops;
+
+/* ── sfs_namei.c ────────────────────────────────────────────────────────── */
+
+extern const struct inode_operations sfs_dir_inode_ops;
+extern const struct inode_operations sfs_dir_ro_inode_ops;
+
+/* The key of a dentry ("/a/b", "/" for the root) into a buffer to kfree(). The
+ * caller holds ns_sem as long as the key must be true. */
+char *sfs_path_of(struct dentry *dentry, u32 *len);
+/* Key to uuid, as the mount sees it. ns_sem held. -ENOENT. */
+int sfs_find_key(struct super_block *sb, const char *path, u32 len,
+		 u8 uuid[SFS_UUID_LEN]);
+/* Is there a key below the directory `path`? 1, 0 or an error. ns_sem held. */
+int sfs_has_entries(struct super_block *sb, const char *path, u32 len);
+/* Give a directory that has none a unit with the next commit, so that it can
+ * hold attributes. Anything else stays as it is. */
+int sfs_make_explicit(struct dentry *dentry);
+
+/* ── sfs_dir.c ──────────────────────────────────────────────────────────── */
+
+extern const struct file_operations sfs_dir_ops;
+
+/* ── sfs_data.c ─────────────────────────────────────────────────────────── */
+
+extern const struct address_space_operations sfs_aops;
+extern const struct address_space_operations sfs_aops_par;
+extern const struct address_space_operations sfs_aops_none;
+extern const struct file_operations sfs_file_ro_ops;
+
+/*
+ * The plaintext of fragment `frag` of `g`, without the changes of the page
+ * cache: `len` bytes, zeros where nothing is stored and from `cut` on. For the
+ * commit, which knows that the slot still holds it.
+ */
+int sfs_read_old_frag(struct super_block *sb, const struct sfs_geom *g,
+		      u32 frag, u64 cut, u8 *out, u32 len);
+
+/* ── sfs_file.c ─────────────────────────────────────────────────────────── */
+
+extern const struct inode_operations sfs_file_inode_ops;
+extern const struct inode_operations sfs_file_ro_inode_ops;
+extern const struct file_operations sfs_file_ops;
+
+/* The inode has something to write (SFS_W_NEW, SFS_W_ATTR, 0 for content). Never
+ * sleeps, never fails. The caller holds a reference. */
+void sfs_mark_dirty(struct inode *inode, unsigned int bits);
+
+int sfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+		struct iattr *attr);
+int sfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
+
 int sfs_write_begin(sfs_wb_file_t wbf, struct address_space *mapping,
 		    loff_t pos, unsigned int len, struct folio **foliop,
 		    void **fsdata);
@@ -489,23 +406,162 @@ int sfs_write_end(sfs_wb_file_t wbf, struct address_space *mapping,
 		  loff_t pos, unsigned int len, unsigned int copied,
 		  struct folio *folio, void *fsdata);
 bool sfs_dirty_folio(struct address_space *mapping, struct folio *folio);
+/* The same; *counted goes up by what w_dirty_bytes does. */
+bool sfs_count_dirty_folio(struct address_space *mapping, struct folio *folio,
+			   u64 *counted);
 int sfs_writepages(struct address_space *mapping,
 		   struct writeback_control *wbc);
 
-/*
- * WS9 9.1 read hooks: apply the unit's pending WAL overlay writes to a
- * freshly filled folio (BEFORE the CoW staging overlay — staged writes are
- * newer than the WAL). No-op unless si->wal_ov and the overlay is active.
- * Implemented in sfs_write.c.
- */
-void sfs_wal_overlay_folio(struct sfs_inode_info *si, struct folio *folio);
-/* Apply the overlay to one RMW fragment base (plain = fragment `f`'s
- * complete plaintext) — staging must see committed ⊕ WAL, exactly what the
- * folio reads serve. */
-void sfs_wal_overlay_frag(struct sfs_inode_info *si, u32 f, u8 *plain);
+/* ── sfs_commit.c ───────────────────────────────────────────────────────── */
 
-/* Cached-inode lookup by uuid (no read, no I_NEW init); NULL when the inode
- * is not in the icache. Caller iputs. inode.c. */
-struct inode *sfs_ilookup_uuid(struct super_block *sb, const u8 uuid[16]);
+/* Write everything that is pending. 0 also when nothing is. */
+int sfs_commit(struct super_block *sb);
+/* Room for `len` more bytes and what waits already, or -ENOSPC. May commit; no
+ * locks but i_rwsem and mmap_lock may be held. */
+int sfs_make_room(struct super_block *sb, u64 len);
+/* What a commit needs at most, about: for a changed unit its record, its
+ * attributes and two nodes of the id catalog, for a changed name two nodes of the
+ * key catalog. Too much only makes the commit come earlier. */
+#define SFS_UNIT_COST	(2 * SFS_BASE_BLOCK + 2 * SFS_TRIE_PAIR_SIZE)
+#define SFS_NAME_COST	(2 * SFS_TRIE_PAIR_SIZE)
+/* Kept free, for the nodes all share and for whoever removes files to get room:
+ * a removed unit stays as a tombstone, with a key that is longer than its name. A
+ * container of many tiny files could not be emptied without the second part. */
+#define SFS_ROOM_RESERVE	(1ull << 20)
+#define SFS_UNIT_RESERVE	512
+/* A commit leaves this much, or it fails: what makes room (the release of removed
+ * units, eviction) is a commit as well. */
+#define SFS_ROOM_LAST		(128ull << 10)
+
+static inline bool sfs_has_commits(const struct sfs_sb_info *sbi)
+{
+	return memchr_inv(sbi->hdr.commit_head, 0,
+			  sizeof(sbi->hdr.commit_head)) != NULL;
+}
+
+/* The same in a few seconds, without waiting for it. */
+void sfs_commit_soon(struct super_block *sb);
+void sfs_commit_work(struct work_struct *work);
+
+/*
+ * The frame of a header commit. begin … publish or abort, all under
+ * w_commit_lock; what is written in between counts only after publish.
+ */
+struct sfs_txn {
+	struct super_block *sb;
+	struct sfs_pipe *pipe;
+	struct sfs_cow_io cow;
+	struct sfs_catcow_io cat;
+	u64 key_root, id_root;		/* in: committed; to be published */
+	u64 wal_applied_seq;		/* the same */
+	u64 wal_region;			/* the same */
+	const struct sfs_ns *ns;	/* names that are in key_root now */
+	bool used;			/* something was allocated */
+};
+int sfs_txn_begin(struct sfs_txn *t, struct super_block *sb);
+int sfs_txn_publish(struct sfs_txn *t);	/* aborts on an error */
+void sfs_txn_abort(struct sfs_txn *t);
+int sfs_txn_put_head(struct sfs_txn *t, const u8 uuid[SFS_UUID_LEN], u64 head);
+
+/* The state the active header describes: undo what a commit that never finished
+ * has overwritten, and set up the allocator. Without `may_write` -EROFS when
+ * there is something to undo. */
+int sfs_open_space(struct super_block *sb, bool may_write);
+/* Fold what the WAL holds into the units, as one commit. */
+int sfs_fold_wal(struct super_block *sb);
+/* Write the list of free blocks for the next mount. */
+void sfs_save_space(struct super_block *sb);
+/* Bytes a commit can still place, as far as the allocator knows; and count them
+ * again after a change (w_commit_lock). */
+/* The header on the device is the one this mount goes by; if not, the mount stops
+ * writing. w_commit_lock held. */
+int sfs_check_header(struct super_block *sb);
+u64 sfs_free_bytes(struct super_block *sb);
+u64 sfs_old_bytes(struct super_block *sb);
+/* The upper end of the tail. */
+u64 sfs_tail_end(struct super_block *sb);
+void sfs_count_free(struct super_block *sb);
+/* Make it know all of them: after a crash there is no list, and the catalogs
+ * have to be walked. */
+int sfs_find_free(struct super_block *sb);
+/* Count the units once, for the reserve. */
+int sfs_count_units(struct super_block *sb);
+int sfs_find_free_locked(struct super_block *sb);	/* w_commit_lock held */
+
+/*
+ * iput() for later. The last reference may go with it, which can wait for the
+ * flusher; and the flusher may wait for w_commit_lock, or be the one that asked
+ * for the commit.
+ */
+struct sfs_puts {
+	struct work_struct work;
+	u32 n;
+	struct inode *v[];
+};
+struct sfs_puts *sfs_put_later(u32 n);
+void sfs_put_add(struct sfs_puts *p, struct inode *inode);
+void sfs_put_run(struct sfs_puts *p);	/* also for NULL */
+
+/* ── sfs_log.c ──────────────────────────────────────────────────────────── */
+
+/* An fsync without a commit: true when what the file has is durable. */
+bool sfs_log_fsync(struct inode *inode, bool datasync);
+/* [start, end) of the file is written. The folio is locked, and dirty already. */
+void sfs_log_note(struct inode *inode, u64 start, u64 end);
+/* A commit takes over what was noted; `all`: the next fsync has to be one. */
+void sfs_log_forget(struct sfs_inode_info *si, bool all);
+/* The mount can write now. */
+void sfs_log_open(struct sfs_sb_info *sbi);
+/* A commit has written what the records say. w_commit_lock held. */
+void sfs_log_applied(struct sfs_sb_info *sbi);
+
+/* ── sfs_maint.c ────────────────────────────────────────────────────────── */
+
+/* `target`: with 0 what the policy drops, else more until that many bytes. */
+int sfs_maint_evict(struct super_block *sb, s64 now, u64 target,
+		    struct sfs_ioc_evict *rep);
+int sfs_maint_defrag(struct super_block *sb, struct sfs_ioc_defrag *rep);
+int sfs_maint_trim(struct super_block *sb, u64 start, u64 winlen, u64 minlen,
+		   struct sfs_ioc_trim *rep);
+/* After a commit: evict when less than an eighth of the container is free, or
+ * `full`. True if something went; its room can be at the end of the container, where
+ * only old versions go. */
+bool sfs_maint_auto(struct super_block *sb, bool full);
+/* A commit found no room although there is some: the old version of what it
+ * replaces goes to the tail when a sfs commit names it, and that takes only what
+ * is free behind all live data. Moves what lies at the end into the gaps in
+ * front. True if there is more behind now. How much the versions take only the
+ * commit knows: *room, 0 at first, says how much the call aimed at, and the next
+ * one wants more. */
+bool sfs_maint_sink(struct super_block *sb, u64 *room);
+
+/* ── sfs_ioctl.c, sfs_export.c, sfs_xattr.c, sfs_acl.c ──────────────────── */
+
+long sfs_fs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+extern const struct export_operations sfs_export_ops;
+
+extern const struct xattr_handler * const sfs_xattr_handlers[];
+ssize_t sfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
+/* Set the attribute `name` ("user.x"), or remove it with value == NULL; flags:
+ * XATTR_CREATE, XATTR_REPLACE. sfs_xattr_put() changes the inode in memory only,
+ * for one that is not on the dirty list yet. */
+int sfs_xattr_put(struct inode *inode, const char *name, const void *value,
+		  size_t size, int flags);
+int sfs_xattr_store(struct dentry *dentry, const char *name, const void *value,
+		    size_t size, int flags);
+
+struct posix_acl;
+#ifdef CONFIG_FS_POSIX_ACL
+struct posix_acl *sfs_get_acl(struct inode *inode, int type, bool rcu);
+int sfs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+		struct posix_acl *acl, int type);
+/* The ACLs a new inode of `dir` inherits, before it is reachable. */
+int sfs_acl_inherit(struct inode *dir, struct inode *inode);
+#else
+static inline int sfs_acl_inherit(struct inode *dir, struct inode *inode)
+{
+	return 0;
+}
+#endif
 
 #endif /* _SFS_FS_H */

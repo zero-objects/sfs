@@ -20,6 +20,7 @@
 use std::process::ExitCode;
 
 use sfs_core::Engine;
+use sfs_saas::rounds::cert_from_env;
 use sfs_saas::net::NetTransport;
 use sfs_saas::recovery::{
     combine_secret, generate_recovery_code, recover_root_key, split_secret, wrap_root_key_recovery,
@@ -620,43 +621,4 @@ fn env_secret(var: &str) -> Result<String, String> {
         Ok(_) => Err(format!("${var} is set but empty")),
         Err(_) => Err(format!("${var} is not set")),
     }
-}
-
-/// Read a DER certificate (base64) from an environment variable.
-fn cert_from_env(var: &str) -> Result<Vec<u8>, String> {
-    let b64 = match std::env::var(var) {
-        Ok(v) if !v.is_empty() => v,
-        _ => {
-            return Err(format!(
-                "${var} is not set; set it to a base64-encoded DER certificate"
-            ))
-        }
-    };
-    base64_decode(&b64).map_err(|e| format!("${var}: invalid base64: {e}"))
-}
-
-/// Minimal standard-base64 decoder (no external crate dependency).
-fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    let s: String = s.trim().chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let mut out = Vec::with_capacity(s.len() * 3 / 4 + 3);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for ch in s.chars() {
-        let val: u32 = match ch {
-            'A'..='Z' => (ch as u32) - ('A' as u32),
-            'a'..='z' => (ch as u32) - ('a' as u32) + 26,
-            '0'..='9' => (ch as u32) - ('0' as u32) + 52,
-            '+' => 62,
-            '/' => 63,
-            '=' => break,
-            c => return Err(format!("invalid base64 character: {c:?}")),
-        };
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    Ok(out)
 }

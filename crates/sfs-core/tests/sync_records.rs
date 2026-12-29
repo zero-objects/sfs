@@ -1,17 +1,17 @@
-//! Phase 5 D5-0.4: Encrypted RecordProjection export/import integration tests.
+//! Encrypted RecordProjection export/import integration tests.
 //!
 //! Verifies the two sync primitives:
 //!
 //! 1. `export_record(key)` — builds and encrypts a portable `RecordProjection`
-//!    (uuid, key, fragsize_exp, last_frag_length, unit_map, vv); returns opaque
-//!    bytes in which the key is NOT visible in plaintext.
+//!    (uuid, catalog key and the signed part: geometry, versions, MACs, vv);
+//!    returns opaque bytes in which the key is NOT visible in plaintext.
 //! 2. `import_record(opaque)` — decrypts, rebuilds the unit under the embedded
 //!    key with the given uuid, and inserts key→uuid into the local trie.
 //!    After `import_record` + per-fragment `import_block` the replica can read.
 //!
 //! Tests (a)–(e) below match the plan spec (A0.4).
 
-use sfs_core::version::store::Engine;
+use sfs_core::version::store::{Engine, NameConflictKind};
 use tempfile::tempdir;
 
 // ── Test (a): Basic round-trip ────────────────────────────────────────────────
@@ -51,7 +51,10 @@ fn round_trip_basic() {
     // ── Container B: import ─────────────────────────────────────────────────
     let mut eng_b = Engine::create(&path_b).expect("create B");
 
-    // import_record sets up uuid/key binding + stream metadata.
+    // import_record sets up uuid/key binding + stream metadata.  The name
+    // is one in the directory's unit, which comes first here.
+    let opaque_dir = eng_a.export_record(b"/dir").expect("export_record /dir");
+    eng_b.import_record(&opaque_dir).expect("import /dir into B");
     let imported_uuid = eng_b.import_record(&opaque).expect("import_record into B");
     assert_eq!(imported_uuid, uuid_a, "imported uuid must match A's uuid");
 
@@ -76,9 +79,9 @@ fn round_trip_basic() {
 
 // ── Test (b): Out-of-order import ────────────────────────────────────────────
 //
-// Fresh B with no units. import_record for "/dir/file" into B with no other unit
-// present → still resolves (full-key self-describing, no parent unit needed).
-// After importing content, read returns "hi".
+// Fresh B with no units.  import_record for "/dir/file" before that of its
+// directory: the unit is here with its content and waits for its parent; the
+// directory's record brings the path.
 
 #[test]
 fn out_of_order_import() {
@@ -109,6 +112,13 @@ fn out_of_order_import() {
     eng_b
         .import_block(uuid_a, 0, frag_version, &ct_frag0, plaintext.len() as u32, suite_frag0)
         .expect("import_block");
+    assert!(eng_b.read("/dir/file").is_err(), "no path before the directory");
+    let waiting: Vec<_> = eng_b.name_conflicts().unwrap().into_iter().map(|c| (c.uuid, c.kind)).collect();
+    assert_eq!(waiting, vec![(uuid_a, NameConflictKind::AwaitingParent)]);
+
+    let opaque_dir = eng_a.export_record(b"/dir").expect("export_record /dir");
+    eng_b.import_record(&opaque_dir).expect("import /dir into B");
+    assert_eq!(eng_b.name_conflicts().unwrap(), vec![]);
 
     let read_back = eng_b.read("/dir/file").expect("read on B");
     assert_eq!(
@@ -206,7 +216,7 @@ fn abstract_key_round_trip() {
 
 // ── Test (e): Tamper detection ────────────────────────────────────────────────
 //
-// Flip a byte of the exported record bytes → import_record → Err(Integrity).
+// Flip a byte of the exported record bytes → import_record → Err(RecordRejected).
 
 #[test]
 fn tampered_record_rejected() {
@@ -237,9 +247,11 @@ fn tampered_record_rejected() {
         result.is_err(),
         "import_record of tampered bytes must return Err"
     );
+    // A projection that does not open is the sender's (SaaS peering, rule
+    // 5; before, Integrity).
     assert!(
-        matches!(result.unwrap_err(), sfs_core::Error::Integrity(_)),
-        "tampered import_record must return Err(Integrity)"
+        matches!(result.unwrap_err(), sfs_core::Error::RecordRejected { .. }),
+        "tampered import_record must return Err(RecordRejected)"
     );
 }
 
@@ -324,8 +336,8 @@ fn incremental_resync_preserves_unchanged_frags() {
 
     let summary_a_v2 = eng_a.unit_summary("/multi").expect("summary A v2");
     // After the write, frag 0's dot is pack_dot(0, 2); frags 1 and 2 stay at
-    // pack_dot(0, 1).  summary_a_v2.version = max(unit_map) = pack_dot(0, 2).
-    // Export the UPDATED record projection (new unit_map).
+    // pack_dot(0, 1).  summary_a_v2.version = max fragment version = pack_dot(0, 2).
+    // Export the UPDATED record projection (new fragment versions).
     let opaque_v2 = eng_a.export_record(b"/multi").expect("export_record v2");
     // Export ONLY frag 0 at its new version.
     let (ct_frag0_v2, suite_frag0_v2) = eng_a
@@ -391,6 +403,8 @@ fn import_record_rekey_moves_unit() {
     }
 
     let mut eng_b = Engine::create(&path_b).expect("create B");
+    let opaque_dir = eng_a.export_record(b"/old").expect("export_record /old");
+    eng_b.import_record(&opaque_dir).expect("import /old into B");
     let imported = eng_b.import_record(&opaque_old).expect("import_record /old/name");
     assert_eq!(imported, uuid_a);
     for fi in 0..n_frags {
@@ -409,6 +423,8 @@ fn import_record_rekey_moves_unit() {
     let opaque_moved = eng_a.export_record(b"/new/name").expect("export_record /new/name");
 
     // ── B: import the moved projection (same uuid, key changed to /new/name) ─
+    let opaque_dir = eng_a.export_record(b"/new").expect("export_record /new");
+    eng_b.import_record(&opaque_dir).expect("import /new into B");
     let moved_uuid = eng_b
         .import_record(&opaque_moved)
         .expect("import_record /new/name into B");
@@ -433,15 +449,16 @@ fn import_record_rekey_moves_unit() {
     assert!(new_present, "/new/name must appear in listing after move");
 }
 
-// ── Test (h): existing guard still rejects key → different uuid ──────────────
+// ── Test (h): a name held by another unit is a name conflict ─────────────────
 //
 // A creates two distinct units at /foo and /bar with different uuids.
 // Full-sync /foo to B.  Then construct an opaque blob for the unit at /bar
 // but with /foo as the key (different uuid, same key as existing B entry).
-// import_record on B must return Err(Integrity).
+// B keeps its /foo; the other unit is here without a name and listed as
+// NameTaken (before, import_record refused it).
 
 #[test]
-fn import_record_key_to_different_uuid_still_rejected() {
+fn import_record_of_a_taken_name_is_a_conflict() {
     use sfs_core::version::store::Engine;
 
     let dir = tempdir().unwrap();
@@ -503,14 +520,238 @@ fn import_record_key_to_different_uuid_still_rejected() {
 
     let opaque_foo_c = eng_c.export_record(b"/foo").expect("export_record /foo from C");
 
-    // B already has /foo → uuid_foo.  Importing /foo → uuid_foo_c must fail.
-    let result = eng_b.import_record(&opaque_foo_c);
-    assert!(
-        result.is_err(),
-        "import_record must reject key→different-uuid conflict"
-    );
-    assert!(
-        matches!(result.unwrap_err(), sfs_core::Error::Integrity(_)),
-        "conflict rejection must be Err(Integrity)"
-    );
+    // B already has /foo → uuid_foo, which stays.
+    assert_eq!(eng_b.import_record(&opaque_foo_c).expect("import C's /foo"), uuid_foo_c);
+    assert_eq!(eng_b.uuid_for_path("/foo").unwrap(), uuid_foo);
+    assert_eq!(eng_b.read("/foo").unwrap(), b"foo-content");
+    let list = eng_b.name_conflicts().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].uuid, list[0].kind, list[0].bound_to), (uuid_foo_c, NameConflictKind::NameTaken, Some(uuid_foo)));
+}
+
+// ── v14 A strain that does not read fails the import ──────────────────────
+//
+// B holds A's concurrent change of /f as a strain.  The strain's record is
+// damaged on disk (its length field points past the container).  A record
+// that fast-forwards B's head (C, a copy of B before the conflict) and one
+// that B merges without a conflict (D, a copy of the base that changed
+// another fragment) both read B's strains.  Before, a strain that did not
+// read was dropped like one the incoming record resolves (`.ok()?`), and the
+// conflict was lost without a word.  Now the import fails and B's head keeps
+// the strain.
+
+#[test]
+fn unreadable_strain_fails_the_import() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const KEY: [u8; 32] = [0x5Eu8; 32];
+    let dir = tempdir().unwrap();
+    let p = |n: &str| dir.path().join(n);
+    let open = |name: &str, alias| {
+        let mut e = Engine::open_with_key(&p(name), KEY).expect("open");
+        e.set_local_alias(alias);
+        e
+    };
+
+    // Base: /f with two fragments of 4 KiB.
+    {
+        let mut a = Engine::create_with_key(&p("a.sfs"), KEY).expect("create A");
+        a.set_local_alias(1);
+        a.create_unit("/f").unwrap();
+        a.write("/f", 0, &[0x11u8; 8192]).unwrap();
+    }
+    std::fs::copy(p("a.sfs"), p("b.sfs")).unwrap();
+    std::fs::copy(p("a.sfs"), p("d.sfs")).unwrap();
+
+    // A and B change fragment 0 concurrently; C continues B's state.
+    let mut a = open("a.sfs", 1);
+    a.write("/f", 0, b"AAAA").unwrap();
+    {
+        let mut b = open("b.sfs", 2);
+        b.write("/f", 0, b"BBBB").unwrap();
+    }
+    std::fs::copy(p("b.sfs"), p("c.sfs")).unwrap();
+    let c_blob = {
+        let mut c = open("c.sfs", 3);
+        c.write("/f", 0, b"CCCC").unwrap();
+        c.export_record(b"/f").unwrap()
+    };
+    // D changes fragment 1 only.
+    let d_blob = {
+        let mut d = open("d.sfs", 4);
+        d.write("/f", 4096, b"DDDD").unwrap();
+        d.export_record(b"/f").unwrap()
+    };
+
+    // B takes A's change: a strain split.
+    {
+        let mut b = open("b.sfs", 2);
+        b.import_record(&a.export_record(b"/f").unwrap()).expect("B imports A's change");
+    }
+    let (head, strain) = {
+        let b = open("b.sfs", 2);
+        let head = b.head_record_addr("/f").unwrap();
+        let rec = b.read_record_at(head).unwrap();
+        assert_eq!(rec.concurrent_strains.len(), 1, "B holds A's change as a strain");
+        (head, rec.concurrent_strains[0])
+    };
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).open(p("b.sfs")).unwrap();
+        file.seek(SeekFrom::Start(strain)).unwrap();
+        file.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    let mut b = open("b.sfs", 2);
+    for (what, blob) in [("fast-forward (C)", &c_blob), ("merge (D)", &d_blob)] {
+        match b.import_record(blob) {
+            Err(sfs_core::Error::Integrity(m)) => assert!(m.contains("exceeds container"), "{what}: {m}"),
+            other => panic!("{what}: a strain that does not read: {other:?}"),
+        }
+        assert_eq!(b.head_record_addr("/f").unwrap(), head, "{what}: B's head stays");
+        let rec = b.read_record_at(head).unwrap();
+        assert_eq!(rec.concurrent_strains, vec![strain], "{what}: B's head keeps the strain");
+    }
+}
+
+/// Every order of `items`.
+fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    if items.is_empty() {
+        return vec![vec![]];
+    }
+    let mut out = Vec::new();
+    for i in 0..items.len() {
+        let mut rest = items.to_vec();
+        let first = rest.remove(i);
+        for mut p in permutations(&rest) {
+            p.insert(0, first.clone());
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The records of a tree arrive in any order (a sync sends them by uuid):
+/// each unit gets all its paths as soon as their directories are there.  A
+/// file whose directory waited for its own directory counted as one in a
+/// removed directory and stayed without a path; of a file with two names, the
+/// second was forgotten when only the first could be placed.  Also on a
+/// replica that cannot sign.
+#[test]
+fn a_tree_arrives_in_any_order() {
+    const ROOT: [u8; 32] = [0x4d; 32];
+    let dir = tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    for reader in [false, true] {
+        let (pa, empty) = (path(&format!("tree_a{reader}.sfs")), path(&format!("tree_e{reader}.sfs")));
+        let mut a = if reader {
+            Engine::create_writerset_with_key(&pa, ROOT, [0x61; 32]).unwrap()
+        } else {
+            Engine::create_with_key(&pa, ROOT).unwrap()
+        };
+        std::fs::copy(&pa, &empty).unwrap();
+        a.set_local_alias(1);
+        a.create_unit("/d/s/t/g").unwrap();
+        a.mkdir("/z").unwrap();
+        a.link("/d/s/t/g", "/z/g").unwrap();
+        let want = a.list("/").unwrap();
+        assert_eq!(want, ["/d", "/d/s", "/d/s/t", "/d/s/t/g", "/z", "/z/g"]);
+        let records: Vec<(&str, Vec<u8>)> = ["/d", "/d/s", "/d/s/t", "/d/s/t/g", "/z"]
+            .map(|p| (p, a.export_record(p.as_bytes()).unwrap()))
+            .to_vec();
+        for order in permutations(&records) {
+            let names: Vec<&str> = order.iter().map(|(p, _)| *p).collect();
+            let pb = path("tree_b.sfs");
+            std::fs::copy(&empty, &pb).unwrap();
+            let mut b = Engine::open_with_key(&pb, ROOT).unwrap();
+            b.set_local_alias(2);
+            for (_, record) in &order {
+                b.import_record(record).unwrap();
+            }
+            let paths = |e: &Engine| -> Vec<String> {
+                e.list("/").unwrap().into_iter().filter(|p| p.starts_with('/')).collect()
+            };
+            assert_eq!(b.name_conflicts().unwrap(), vec![], "reader {reader}, {names:?}");
+            assert_eq!(paths(&b), want, "reader {reader}, {names:?}");
+            b.finish_import_round().unwrap();
+            drop(b);
+            let b = Engine::open_with_key(&pb, ROOT).unwrap();
+            assert_eq!(b.name_conflicts().unwrap(), vec![], "reader {reader}, {names:?}, reopened");
+            assert_eq!(paths(&b), want, "reader {reader}, {names:?}, reopened");
+        }
+    }
+}
+
+/// The names that wait for their directory, in a batch: an operation that
+/// fails takes its own entries back and leaves those before it, the batch
+/// writes the list once, and it is the same after a reopen.
+#[test]
+fn waiting_names_in_a_batch() {
+    const ROOT: [u8; 32] = [0x4e; 32];
+    const N: usize = 60;
+    let dir = tempdir().unwrap();
+    let (pa, pb) = (dir.path().join("a.sfs"), dir.path().join("b.sfs"));
+    let mut a = Engine::create_with_key(&pa, ROOT).unwrap();
+    std::fs::copy(&pa, &pb).unwrap();
+    a.set_local_alias(1);
+    let path = |i: usize| format!("/d{}/f{i:02}", i % 3);
+    for i in 0..N {
+        a.create_unit(&path(i)).unwrap();
+    }
+    let record = |p: &str| a.export_record(p.as_bytes()).unwrap();
+    let uuid = |p: &str| a.uuid_for_path(p).unwrap();
+    let mut b = Engine::open_with_key(&pb, ROOT).unwrap();
+    b.set_local_alias(2);
+    let waiting = |e: &Engine| e.name_conflicts().unwrap().into_iter().map(|c| c.uuid).collect::<Vec<_>>();
+
+    b.begin_batch();
+    for i in 0..N - 1 {
+        b.import_record(&record(&path(i))).unwrap();
+    }
+    let all: Vec<[u8; 16]> = (0..N - 1).map(|i| uuid(&path(i))).collect();
+    assert_eq!(waiting(&b), all);
+    // The last file and a directory, whose entries get their place; then the
+    // transaction fails.
+    let failed = b.transaction(|b| {
+        b.import_record(&record(&path(N - 1)))?;
+        b.import_record(&record("/d0"))?;
+        assert!(b.read(&path(0)).is_ok());
+        assert_eq!(waiting(b).len(), N - N / 3);
+        Err::<(), _>(sfs_core::Error::NotFound("on purpose".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(waiting(&b), all, "after the failed transaction");
+    assert!(b.read(&path(0)).is_err());
+    b.commit_batch().unwrap();
+    assert!(sfs_core::inspect::history(&b, ".sfs/local/conflicts").unwrap().len() <= 2, "one write per publish");
+    drop(b);
+
+    let mut b = Engine::open_with_key(&pb, ROOT).unwrap();
+    b.set_local_alias(2);
+    assert_eq!(waiting(&b), all, "after a reopen");
+    for d in ["/d0", "/d1", "/d2"] {
+        b.import_record(&record(d)).unwrap();
+    }
+    b.import_record(&record(&path(N - 1))).unwrap();
+    assert_eq!(b.name_conflicts().unwrap(), vec![]);
+    drop(b);
+    let b = Engine::open_with_key(&pb, ROOT).unwrap();
+    assert_eq!(b.name_conflicts().unwrap(), vec![]);
+    assert_eq!(b.list_files("/").unwrap(), a.list_files("/").unwrap());
+}
+
+/// What stays on this replica is in no answer about the sync, neither in the
+/// list nor for the unit alone.
+#[test]
+fn local_units_have_no_sync_state() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut e = Engine::create(&dir.path().join("a.sfs")).unwrap();
+    for path in ["/shared", ".sfs/local/own"] {
+        e.create_unit(path).unwrap();
+        e.write(path, 0, b"x").unwrap();
+    }
+    let (shared, own) = (e.uuid_for_path("/shared").unwrap(), e.uuid_for_path(".sfs/local/own").unwrap());
+    assert!(e.unit_sync_state(shared).unwrap().is_some());
+    assert!(e.unit_sync_state(own).unwrap().is_none());
+    assert!(e.sync_manifest().unwrap().iter().all(|u| u.uuid != own));
 }

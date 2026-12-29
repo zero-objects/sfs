@@ -6,14 +6,24 @@
 //! hole, a multi-fragment file — and writes a manifest (path, size, mode,
 //! sha256) the driver's output is diffed against.
 //!
-//! Usage: sfs-mkgolden <outdir>
+//! With `<fixtures>` (crates/sfs-core/tests/fixtures) it also copies a container
+//! of format v12 and one of v13, which the driver must refuse, and lifts copies
+//! of old containers, whose records keep the form they were written in.
+//!
+//! Usage: sfs-mkgolden <outdir> [<fixtures>]
 use std::io::Write;
 use std::path::Path;
+use sfs_core::crypto::integrity::{derive_integrity_key, frag_mac};
 use sfs_core::crypto::{
-    BlockCtx, CipherRegistry, CIPHER_AES256_GCM, CIPHER_NONE, CIPHER_XTS_AES256,
+    BlockCtx, CipherRegistry, CIPHER_AES256_GCM, CIPHER_AES256_GCM_NT, CIPHER_AES256_GCM_RT, CIPHER_NONE,
+    CIPHER_XTS_AES256,
 };
-use sfs_core::version::store::Engine;
+use sfs_core::version::store::{Engine, Resolution};
 use sha2::{Digest, Sha256};
+
+fn sha256_hex(data: impl AsRef<[u8]>) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// Emit primitive crypto known-answer vectors (hex) for the C driver's
 /// `crypto.c` to check HKDF+XTS+GCM in isolation, before the full container
@@ -29,6 +39,8 @@ fn write_crypto_vectors(dir: &Path) -> std::io::Result<()> {
 
     let xts = CipherRegistry::get(CIPHER_XTS_AES256).unwrap();
     let gcm = CipherRegistry::get(CIPHER_AES256_GCM).unwrap();
+    let k_int = derive_integrity_key(&key);
+    out += &format!(" k_int={}\n", hex(&k_int));
 
     // Exercise the ctx36 key_epoch binding (#4): a non-zero epoch must produce
     // different ciphertext (no (key,nonce) reuse across epochs) and the kernel
@@ -51,6 +63,31 @@ fn write_crypto_vectors(dir: &Path) -> std::io::Result<()> {
         assert_eq!(gcm.open(&key, &ctx, &ct).unwrap(), pt, "gcm roundtrip ep={key_epoch}");
         out += &format!("GCM ep={key_epoch} len=48 pt={} ct={}\n", hex(&pt), hex(&ct));
         nvec += 1;
+        // Suites 3 and 4: what follows the ciphertext is in the record.
+        for (name, id) in [("GCMRT", CIPHER_AES256_GCM_RT), ("GCMNT", CIPHER_AES256_GCM_NT)] {
+            let suite = CipherRegistry::get(id).unwrap();
+            for len in [1usize, 48, 4096] {
+                let pt: Vec<u8> = (0..len).map(|i| (i * 5 + 1) as u8).collect();
+                let sealed = suite.seal(&key, &ctx, &pt).unwrap();
+                assert_eq!(suite.open(&key, &ctx, &sealed).unwrap(), pt, "{name} len={len} ep={key_epoch}");
+                let (ct, tag) = sealed.split_at(len);
+                out += &format!("{name} ep={key_epoch} len={len} pt={} ct={} tag={}\n", hex(&pt), hex(ct), hex(tag));
+                nvec += 1;
+            }
+        }
+    }
+
+    // The MAC of a fragment: without its trailing zeros, and a hole.
+    for (stream, frag, version, pt) in [
+        (0u8, 3u32, 0x1_0007u64, &b"bytes of a fragment"[..]),
+        (0, 0, 65_536, &b"padded\0\0\0\0"[..]),
+        (1, 0, 65_536, &b"attributes"[..]),
+        (0, 7, 65_537, &[0u8; 64][..]),
+        (0, 1, 0, &[0u8; 16][..]),
+    ] {
+        let mac = frag_mac(&k_int, &uuid, stream, frag, version, pt);
+        out += &format!("FMAC stream={stream} frag={frag} ver={version} pt={} mac={}\n", hex(pt), hex(&mac));
+        nvec += 1;
     }
 
     // ── K-01 primitive KATs: header-MAC (#3) + meta-seal (K_m + 33-byte AAD) ──
@@ -60,14 +97,14 @@ fn write_crypto_vectors(dir: &Path) -> std::io::Result<()> {
     // check). Same fixed root key (0..31) the C KAT harness inits with.
 
     // Header-MAC: HMAC-SHA256(K_hdr, body[0..183]), K_hdr = HKDF(root, hdr-mac
-    // salt/info). Body = a deterministic 183-byte pattern.
-    let body: Vec<u8> = (0..183u32).map(|i| (i * 7 + 3) as u8).collect();
+    // salt/info). Body = a deterministic pattern of the length of a v14 body.
+    let body: Vec<u8> = (0..231u32).map(|i| (i * 7 + 3) as u8).collect();
     let mac = sfs_core::crypto::header_mac(&key, &body);
     out += &format!("HMAC body={} mac={}\n", hex(&body), hex(&mac));
 
     // Meta-seal: K_m = HKDF(root, meta salt/info); GCM-seal a blob under K_m
     // with a fixed nonce and the 33-byte meta AAD (0x02 ‖ uuid ‖ addr_le ‖
-    // ver_le), output ct‖tag16. Mirrors store.rs meta_stream_aad + the sealed
+    // ver_le), output ct‖tag16. Mirrors store/meta.rs meta_stream_aad + the sealed
     // meta block (sfs_meta.c meta_stream_aad / sfs_meta_open).
     {
         use sfs_core::crypto::{derive_meta_key, AeadAes256Gcm};
@@ -92,11 +129,11 @@ fn write_crypto_vectors(dir: &Path) -> std::io::Result<()> {
     }
 
     std::fs::write(dir.join("crypto-vectors.txt"), out)?;
-    println!("crypto-vectors.txt geschrieben ({nvec} Content-Vektoren + HMAC + META KAT)");
+    println!("crypto-vectors.txt written ({nvec} vectors, header MAC, metadata seal)");
     Ok(())
 }
 
-/// WS10: Ed25519 cross-vectors for the kernel's ported ref10 core
+/// Ed25519 cross-vectors for the kernel's ported ref10 core
 /// (`kernel/sfs_ed25519.c`, checked by `kernel/tools/sfs_edtest.c`).
 ///
 /// Every vector is produced by ed25519-dalek (the byte-authority the Rust
@@ -111,7 +148,7 @@ fn write_ed25519_vectors(dir: &Path) -> std::io::Result<()> {
     use sfs_core::crypto::sign::{keypair_from_seed, sign, verify};
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
 
-    let mut out = String::from("# ed25519-dalek cross-vectors (WS10): ED seed pub msg sig\n");
+    let mut out = String::from("# ed25519-dalek cross-vectors: ED seed pub msg sig\n");
     let mut nvec = 0;
 
     // Deterministic seeds/messages — no PRNG deps, reproducible re-generation.
@@ -148,11 +185,11 @@ fn write_ed25519_vectors(dir: &Path) -> std::io::Result<()> {
     }
 
     std::fs::write(dir.join("ed25519-vectors.txt"), out)?;
-    println!("ed25519-vectors.txt geschrieben ({nvec} Vektoren)");
+    println!("ed25519-vectors.txt written ({nvec} vectors)");
     Ok(())
 }
 
-/// D-K1/WS2: derivation known-answers — the kernel's `sfs_derive_fragsize_exp`
+/// D-K1: derivation known-answers — the kernel's `sfs_derive_fragsize_exp`
 /// (sfs_format.h) must agree with the engine's `derive_fragsize_exp(size, 12,
 /// 22)` for every size class.  These golden vectors are the ONLY cross-language
 /// anchor, so they MUST straddle every band boundary of the square schedule
@@ -179,7 +216,7 @@ fn write_fragexp_vectors(dir: &Path) -> std::io::Result<()> {
         out += &format!("FEXP size={s} exp={}\n", sfs_core::block::derive_fragsize_exp(s, 12, 22));
     }
     std::fs::write(dir.join("fragexp-vectors.txt"), out)?;
-    println!("fragexp-vectors.txt geschrieben ({} Größen)", sizes.len());
+    println!("fragexp-vectors.txt written ({} sizes)", sizes.len());
     Ok(())
 }
 
@@ -230,7 +267,7 @@ fn build(dir: &Path, name: &str, cipher: u16) -> std::io::Result<()> {
     populate_tree(eng, dir, name, cipher, "")
 }
 
-/// WS10: golden containers in **Signed** mode — the SAME content tree as the
+/// Golden containers in **Signed** mode — the SAME content tree as the
 /// unsigned goldens, every record carrying the writer's Ed25519 signature
 /// (deterministic signing seed, pinned in the manifest as `#signseed` so the
 /// C harnesses and the VM tests can mount/write with it). One per content
@@ -251,7 +288,7 @@ fn build_signed(dir: &Path, name: &str, cipher: u16, seed: [u8; 32]) -> std::io:
     populate_tree(eng, dir, name, cipher, &anchors)
 }
 
-/// WS10: golden container in **WriterSet** mode (gcm content). The owner is
+/// Golden container in **WriterSet** mode (gcm content). The owner is
 /// the sole initial writer plus one added member; all records are signed by
 /// the owner. `#ownerseed`/`#writerseed` pin the identities for the C
 /// harnesses and the VM tests.
@@ -273,8 +310,7 @@ fn build_writerset(dir: &Path) -> std::io::Result<()> {
     populate_tree(eng, dir, "writerset", CIPHER_AES256_GCM, &anchors)
 }
 
-/// T-02: golden container exercising the `removed`-member tombstone + Sub-4
-/// re-key flow. Owner adds W; W authors a record; the owner re-keys (epoch bump
+/// Golden container with a removed member and a re-key. Owner adds W; W authors a record; the owner re-keys (epoch bump
 /// — REQUIRED before a removal) and removes W; the owner writes under the bumped
 /// epoch. W's record is re-signed `Preserve` across the re-key, so it stays
 /// attributed to W and is accepted via the union-read (writers ∪ removed) gate.
@@ -315,11 +351,11 @@ fn build_writerset_removed(dir: &Path) -> std::io::Result<()> {
     let owner_hex: String = owner_seed.iter().map(|b| format!("{b:02x}")).collect();
     let writer_hex: String = writer_seed.iter().map(|b| format!("{b:02x}")).collect();
     let mut manifest = format!("#ownerseed\t{owner_hex}\n#writerseed\t{writer_hex}\n");
-    manifest += &format!("/from-removed-writer\t{}\t{:x}\n", wfile.len(), Sha256::digest(wfile));
-    manifest += &format!("/from-owner\t{}\t{:x}\n", ofile.len(), Sha256::digest(ofile));
+    manifest += &format!("/from-removed-writer\t{}\t{}\n", wfile.len(), sha256_hex(wfile));
+    manifest += &format!("/from-owner\t{}\t{}\n", ofile.len(), sha256_hex(ofile));
     let mut f = std::fs::File::create(dir.join("golden-writerset-removed.manifest"))?;
     f.write_all(manifest.as_bytes())?;
-    println!("golden-writerset-removed.sfs geschrieben (removed-tombstone + re-key)");
+    println!("golden-writerset-removed.sfs written (removed writer, new root key)");
     Ok(())
 }
 
@@ -338,8 +374,7 @@ fn populate_tree(
             eng.write(path, 0, data).unwrap();
             eng.commit_batch().unwrap();
         }
-        let h = Sha256::digest(data);
-        format!("{path}\t{}\t{:x}\n", data.len(), h)
+        format!("{path}\t{}\t{}\n", data.len(), sha256_hex(data))
     };
 
     // Deterministic, position-dependent content (no PRNG deps needed).
@@ -357,7 +392,7 @@ fn populate_tree(
     manifest += &add_file(&mut eng, "/dir/sub/deep.bin", &pat(1_500_000, 6)); // multi-fragment
     manifest += &add_file(&mut eng, "/big.bin", &pat(6 * 1024 * 1024, 7)); // many fragments
 
-    // WS2 2.3: files large enough that the square fragment schedule derives a
+    // Files large enough that the square fragment schedule derives a
     // larger exponent than the 4 KiB floor (24 MiB -> exp 18; 70 MiB -> exp 22).
     // The `#fragexp` expectation is COMPUTED from `derive_fragsize_exp` so it
     // always tracks the schedule and matches what the engine actually stored.
@@ -382,7 +417,7 @@ fn populate_tree(
         eng.create_unit("/grown13.bin").unwrap();
         eng.write("/grown13.bin", 0, &grown[..100]).unwrap();     // exp 12
         eng.write("/grown13.bin", 100, &grown[100..]).unwrap();   // grow → re-chunk
-        manifest += &format!("/grown13.bin\t{}\t{:x}\n", grown.len(), Sha256::digest(&grown));
+        manifest += &format!("/grown13.bin\t{}\t{}\n", grown.len(), sha256_hex(&grown));
         manifest += &format!("#fragexp\t/grown13.bin\t{}\n", fexp(grown.len() as u64));
     }
     manifest += &format!("#fragexp\t/big.bin\t{}\n", fexp(6 * 1024 * 1024));
@@ -395,7 +430,7 @@ fn populate_tree(
     eng.commit_batch().unwrap();
     let mut sparse = pat(1000, 8);
     sparse.resize(300_000, 0);
-    manifest += &format!("/sparse.bin\t{}\t{:x}\n", sparse.len(), Sha256::digest(&sparse));
+    manifest += &format!("/sparse.bin\t{}\t{}\n", sparse.len(), sha256_hex(&sparse));
 
     // Directories appear implicitly via paths; an explicit mkdir too:
     eng.mkdir("/emptydir").unwrap();
@@ -403,7 +438,7 @@ fn populate_tree(
     manifest += "/dir\tDIR\t-\n";
     manifest += "/dir/sub\tDIR\t-\n";
 
-    // ── WS5 5.1: meta-stream ATTR coverage ─────────────────────────────
+    // ── meta-stream ATTR coverage ──────────────────────────────────────
     // Manifest expectation lines (checked by sfs_verify):
     //   #attr\t<path>\t<perm-octal>\t<file|dir|symlink>[\t<uid>:<gid>[\t<mtime>.<mtime_nsec>]]
     //
@@ -443,7 +478,7 @@ fn populate_tree(
         eng.begin_batch();
         eng.write("/link1", 0, target).unwrap();
         eng.commit_batch().unwrap();
-        manifest += &format!("/link1\t{}\t{:x}\n", target.len(), Sha256::digest(target));
+        manifest += &format!("/link1\t{}\t{}\n", target.len(), sha256_hex(target));
         manifest += "#attr\t/link1\t777\tsymlink\n";
     }
 
@@ -471,12 +506,12 @@ fn populate_tree(
 
     let mut f = std::fs::File::create(dir.join(format!("golden-{name}.manifest")))?;
     f.write_all(manifest.as_bytes())?;
-    println!("golden-{name}.sfs geschrieben ({} Einträge)", manifest.lines().count());
+    println!("golden-{name}.sfs written ({} entries)", manifest.lines().count());
     Ok(())
 }
 
-/// Container WITH history (WS1 1.3): every overwrite copies the superseded
-/// block into the eviction tail (EvictedBlock, magic `sfse\0b2\0`) and chains
+/// Container WITH history: every overwrite copies the superseded
+/// block into the eviction tail (EvictedBlock, magic `sfse\0b4\0`) and chains
 /// records via `parent`. The kernel writer must derive the same tail_low /
 /// live frontier a fresh Rust open derives, refuse to allocate into the tail,
 /// and keep the tail bytes intact across a commit. The manifest carries the
@@ -508,14 +543,14 @@ fn build_history(dir: &Path) -> std::io::Result<()> {
             eng.commit_batch().unwrap();
             cur[off..off + len].copy_from_slice(&d);
         }
-        manifest += &format!("/hist.bin\t{}\t{:x}\n", cur.len(), Sha256::digest(&cur));
+        manifest += &format!("/hist.bin\t{}\t{}\n", cur.len(), sha256_hex(&cur));
 
         // An untouched sibling file.
         eng.create_unit("/plain.txt").unwrap();
         eng.begin_batch();
         eng.write("/plain.txt", 0, b"unchanged\n").unwrap();
         eng.commit_batch().unwrap();
-        manifest += &format!("/plain.txt\t10\t{:x}\n", Sha256::digest(b"unchanged\n"));
+        manifest += &format!("/plain.txt\t10\t{}\n", sha256_hex(b"unchanged\n"));
     }
 
     // REOPEN: tail_low / live_hwm below are exactly what a fresh open (and
@@ -532,7 +567,7 @@ fn build_history(dir: &Path) -> std::io::Result<()> {
     let mut f = std::fs::File::create(dir.join("golden-history.manifest"))?;
     f.write_all(manifest.as_bytes())?;
     println!(
-        "golden-history.sfs geschrieben (tail_low={} live_hwm={} len={})",
+        "golden-history.sfs written (tail_low={} live_hwm={} len={})",
         eng.alloc_tail_low(),
         eng.alloc_live_hwm(),
         eng.container_len()
@@ -540,22 +575,26 @@ fn build_history(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Container WITH a commit pin (WS3 acid test): `Engine::commit` stamps a
+/// Container WITH a commit pin for the kernel writer: `Engine::commit` stamps a
 /// `CommitBitmap` (all fragment bits set) onto the unit's content stream and
-/// records the commit unit (store.rs:4341). The kernel CoW writer must, on
+/// records the commit unit. The kernel CoW writer must, on
 /// overwrite, clear exactly the touched fragments' bits, stamp the evicted
 /// blocks with the pinning commit UUID, and leave the commit's checkout
 /// (`sfs-cat --version <pinver>`) byte-exact. Anchors as `#key\tvalue` lines:
 /// `#commit` (hex commitish) and `#pinver` (the pinned content version dot).
-fn build_pinned(dir: &Path) -> std::io::Result<()> {
-    let cpath = dir.join("golden-pinned.sfs");
+///
+/// `large`: a file of 20 MB, for the practice test of the kernel driver.
+fn build_pinned(dir: &Path, large: bool) -> std::io::Result<()> {
+    let name = if large { "pinned-large" } else { "pinned" };
+    let cpath = dir.join(format!("golden-{name}.sfs"));
     let _ = std::fs::remove_file(&cpath);
     let pat = |len: usize, seed: u8| -> Vec<u8> {
         (0..len).map(|i| (i.wrapping_mul(31) as u8).wrapping_add(seed)).collect()
     };
 
     let mut eng = Engine::create_with_cipher(&cpath, CIPHER_AES256_GCM).unwrap();
-    let data = pat(70_000, 21); // 18 fragments at exp 12 (17 full + 368 tail)
+    // 70 000: 18 fragments at exp 12 (17 full + 368 tail)
+    let data = pat(if large { 20_000_000 } else { 70_000 }, 21);
     eng.create_unit("/pinned.bin").unwrap();
     eng.begin_batch();
     eng.write("/pinned.bin", 0, &data).unwrap();
@@ -571,30 +610,30 @@ fn build_pinned(dir: &Path) -> std::io::Result<()> {
         .expect("pinned unit has a version");
 
     let mut manifest = String::new();
-    manifest += &format!("/pinned.bin\t{}\t{:x}\n", data.len(), Sha256::digest(&data));
+    manifest += &format!("/pinned.bin\t{}\t{}\n", data.len(), sha256_hex(&data));
     let commit_hex: String = commitish.iter().map(|b| format!("{b:02x}")).collect();
     manifest += &format!("#commit\t{commit_hex}\n");
     manifest += &format!("#pinver\t{pin_ver}\n");
 
-    let mut f = std::fs::File::create(dir.join("golden-pinned.manifest"))?;
+    let mut f = std::fs::File::create(dir.join(format!("golden-{name}.manifest")))?;
     f.write_all(manifest.as_bytes())?;
-    println!("golden-pinned.sfs geschrieben (commit={commit_hex} pinver={pin_ver})");
+    println!("golden-{name}.sfs written (commit={commit_hex} pinver={pin_ver})");
     Ok(())
 }
 
-/// Container with PENDING WAL records (WS9): `enable_wal` + `write_async`
+/// Container with PENDING WAL records: `enable_wal` + `write_async`
 /// WITHOUT a checkpoint — the engine is dropped with the records durable in
 /// the WAL region and `wal_applied_seq` still 0, exactly the crash-window a
 /// mount must replay (9.1) and an rw commit must fold (9.2). XTS content so
-/// the sub-16-byte suite-minimum padding of write_async (store.rs:7335) is
+/// the sub-16-byte suite-minimum padding of write_async (store/wal.rs) is
 /// exercised on replay. The manifest rows carry the OVERLAY-MERGED content;
 /// `#walpending`/`#walmaxseq` anchor the record count and highest seq.
 ///
 /// Covered WAL semantics (all pinned by the manifest):
 ///   - overwrite mid-fragment, cross-fragment, and PAST committed EOF (the
-///     overlay extends the readable size, store.rs:9341);
-///   - a later write to the SAME offset REPLACES the earlier one entirely
-///     (BTreeMap insert — the earlier, longer write vanishes);
+///     overlay extends the readable size, store/wal.rs);
+///   - a later, shorter write at the same offset: the end of the earlier one
+///     stays;
 ///   - a sub-16-byte payload (XTS pad + plaintext_len truncation).
 fn build_wal(dir: &Path) -> std::io::Result<()> {
     let cpath = dir.join("golden-wal.sfs");
@@ -604,7 +643,7 @@ fn build_wal(dir: &Path) -> std::io::Result<()> {
     };
 
     let base = pat(20_000, 30);
-    let w_dead = pat(50, 31); // replaced by w_new below (same offset)
+    let w_old = pat(50, 31); // its first 8 bytes are replaced by w_new
     let w_cross = pat(4_200, 32); // crosses the frag-0/frag-1 boundary
     let w_ext = pat(500, 33); // 19_800 + 500 = 20_300 > committed EOF
     let w_new = pat(8, 34); // sub-16: XTS pad path
@@ -616,10 +655,10 @@ fn build_wal(dir: &Path) -> std::io::Result<()> {
         }
         expected[off..off + d.len()].copy_from_slice(d);
     };
-    // BTreeMap order: ascending offset; offset 100 holds ONLY w_new.
-    apply(100, &w_new);
+    apply(100, &w_old);
     apply(4_090, &w_cross);
     apply(19_800, &w_ext);
+    apply(100, &w_new);
     let expected = expected;
 
     {
@@ -637,7 +676,7 @@ fn build_wal(dir: &Path) -> std::io::Result<()> {
         eng.commit_batch().unwrap();
 
         eng.enable_wal().unwrap();
-        eng.write_async("/wal.bin", 100, &w_dead).unwrap();
+        eng.write_async("/wal.bin", 100, &w_old).unwrap();
         eng.write_async("/wal.bin", 4_090, &w_cross).unwrap();
         eng.write_async("/wal.bin", 19_800, &w_ext).unwrap();
         eng.write_async("/wal.bin", 100, &w_new).unwrap();
@@ -647,36 +686,166 @@ fn build_wal(dir: &Path) -> std::io::Result<()> {
     // Reference semantics check: a fresh Rust open must replay the overlay.
     {
         let eng = Engine::open_with_key(&cpath, [0x42u8; 32]).unwrap();
-        assert_eq!(
-            eng.read("/wal.bin").unwrap(),
-            expected,
-            "Rust replay must serve the overlay-merged content"
-        );
+        assert!(eng.read("/wal.bin").unwrap() == expected, "the Rust engine reads another content");
     }
 
     let mut manifest = String::new();
-    manifest += &format!("/wal.bin\t{}\t{:x}\n", expected.len(), Sha256::digest(&expected));
-    manifest += &format!("/plain.txt\t7\t{:x}\n", Sha256::digest(b"steady\n"));
+    manifest += &format!("/wal.bin\t{}\t{}\n", expected.len(), sha256_hex(&expected));
+    manifest += &format!("/plain.txt\t7\t{}\n", sha256_hex(b"steady\n"));
     manifest += "#walpending\t4\n";
     manifest += "#walmaxseq\t4\n";
 
     let mut f = std::fs::File::create(dir.join("golden-wal.manifest"))?;
     f.write_all(manifest.as_bytes())?;
-    println!("golden-wal.sfs geschrieben (4 pending WAL-Records, overlay {} Bytes)", expected.len());
+    println!("golden-wal.sfs written (4 pending WAL records, {} bytes with them)", expected.len());
+    Ok(())
+}
+
+/// Two replicas made the directories `/d` and `/d/s` each, with the same
+/// metadata, and synced: one of the two units of each directory has the path,
+/// the other one a key below `.sfs/merged/`. Entries name either as their
+/// parent. A change of the directory is a change of both.
+fn build_merged(dir: &Path) -> std::io::Result<()> {
+    use sfs_sync::{LocalTransport, SyncEngine};
+    let cpath = dir.join("golden-merged.sfs");
+    let _ = std::fs::remove_file(&cpath);
+    let mut a = Engine::create_with_cipher(&cpath, CIPHER_AES256_GCM).unwrap();
+    a.set_local_alias(0);
+    let mut b = Engine::create_in_memory_with_key([0x42; 32]).unwrap();
+    b.set_local_alias(2);
+    let attr = encode_attr_v2(1, 0o040750, 1234, 5678, 2, [(1_700_000_020, 0), (1_700_000_021, 42), (1_700_000_022, 0)]);
+    for (e, name) in [(&mut a, "a"), (&mut b, "b")] {
+        e.mkdir_with_meta("/d", &attr).unwrap();
+        e.mkdir("/d/s").unwrap();
+        for p in [format!("/d/{name}"), format!("/d/s/{name}")] {
+            e.create_unit(&p).unwrap();
+            e.write(&p, 0, name.as_bytes()).unwrap();
+        }
+    }
+    let mut t = LocalTransport::new();
+    for _ in 0..2 {
+        for e in [&mut a, &mut b] {
+            let report = SyncEngine::sync(e, &mut t, "golden").unwrap();
+            assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        }
+    }
+    assert_eq!(a.name_conflicts().unwrap(), [], "no conflict");
+    let mut paths = a.list("/").unwrap();
+    paths.sort();
+    assert_eq!(paths, ["/d", "/d/a", "/d/b", "/d/s", "/d/s/a", "/d/s/b"]);
+
+    let mut manifest = String::new();
+    for p in ["/d/a", "/d/b", "/d/s/a", "/d/s/b"] {
+        let c = a.read(p).unwrap();
+        manifest += &format!("{p}\t{}\t{}\n", c.len(), sha256_hex(&c));
+    }
+    manifest += "/d\tDIR\t-\n/d/s\tDIR\t-\n";
+    manifest += "#attr\t/d\t750\tdir\t1234:5678\t1700000021.000000042\n";
+    manifest += "#merged\t/d\n#merged\t/d/s\n";
+    manifest += &format!("#ls\t\t{}\n", paths.join(","));
+    std::fs::write(dir.join("golden-merged.manifest"), manifest)?;
+    println!("golden-merged.sfs written (two merged directories)");
+    Ok(())
+}
+
+/// Two replicas changed the same place of two files without knowing of each other:
+/// its record names the other version as a strain. A later change of the file
+/// has to leave the strain for `sfs-conflicts`.
+///
+/// With `resolved` one version was chosen since: a record below the head names
+/// the other one, and both have the same older records.
+fn build_strain(dir: &Path, resolved: bool) -> std::io::Result<()> {
+    use sfs_sync::{LocalTransport, SyncEngine};
+    let name = if resolved { "resolved" } else { "strain" };
+    let cpath = dir.join(format!("golden-{name}.sfs"));
+    let _ = std::fs::remove_file(&cpath);
+    let mut a = Engine::create_with_cipher(&cpath, CIPHER_AES256_GCM).unwrap();
+    a.set_local_alias(0);
+    let mut b = Engine::create_in_memory_with_key([0x42; 32]).unwrap();
+    b.set_local_alias(2);
+    let mut t = LocalTransport::new();
+    // (path, size, where both write)
+    let files = [("/f", 100_000u32, 40_000), ("/len4096", 4096, 1000)];
+    for (path, len, _) in files {
+        let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        a.create_unit(path).unwrap();
+        a.write(path, 0, &content).unwrap();
+    }
+    SyncEngine::sync(&mut a, &mut t, "golden").unwrap();
+    SyncEngine::sync(&mut b, &mut t, "golden").unwrap();
+    for (path, _, at) in files {
+        a.write(path, at, b"from a").unwrap();
+        b.write(path, at, b"from b").unwrap();
+    }
+    SyncEngine::sync(&mut b, &mut t, "golden").unwrap();
+    SyncEngine::sync(&mut a, &mut t, "golden").unwrap();
+    let mut manifest = String::new();
+    for (path, ..) in files {
+        assert_eq!(a.unit_strains(path.as_bytes()).unwrap().len(), 2, "two versions of {path} side by side");
+        if resolved {
+            a.resolve_conflict(path.as_bytes(), Resolution::ChooseStrain(1)).unwrap();
+            a.write(path, 0, b"since").unwrap();
+        }
+        let c = a.read(path).unwrap();
+        manifest += &format!("{path}\t{}\t{}\n", c.len(), sha256_hex(&c));
+    }
+    manifest += "#ls\t\t/f,/len4096\n";
+    std::fs::write(dir.join(format!("golden-{name}.manifest")), manifest)?;
+    println!("golden-{name}.sfs written (two files, each with a concurrent version)");
+    Ok(())
+}
+
+/// Containers from before v14: `golden-v12` and `golden-v13` as they are, and
+/// `golden-lifted-*`, copies after `Engine::upgrade`. The manifests say what
+/// Rust reads from them.
+fn build_old(dir: &Path, fixtures: &Path) -> std::io::Result<()> {
+    std::fs::copy(fixtures.join("c1_commit.sfs"), dir.join("golden-v12.sfs"))?;
+    std::fs::copy(fixtures.join("v13.sfs"), dir.join("golden-v13.sfs"))?;
+
+    let v13 = dir.join("golden-lifted-v13.sfs");
+    std::fs::copy(fixtures.join("v13.sfs"), &v13)?;
+    let signed = dir.join("golden-lifted-signed.sfs");
+    std::fs::copy(fixtures.join("signed_rc2.sfs"), &signed)?;
+    let open_v13 = || Engine::open_with_key(&v13, [0x13; 32]).unwrap();
+    let open_signed = || Engine::open_writerset_with_key(&signed, [0xa0; 32], [0x11; 32]).unwrap();
+    for (name, key, mut e) in [("lifted-v13", "13", open_v13()), ("lifted-signed", "a0", open_signed())] {
+        e.upgrade().unwrap();
+        let mut manifest = format!("#key\t{}\n", key.repeat(32));
+        let mut paths = e.list("/").unwrap();
+        paths.sort();
+        for p in &paths {
+            if e.unit_summary(p).unwrap().is_dir {
+                manifest += &format!("{p}\tDIR\t-\n");
+            } else {
+                let c = e.read(p).unwrap();
+                manifest += &format!("{p}\t{}\t{}\n", c.len(), sha256_hex(&c));
+            }
+        }
+        manifest += &format!("#ls\t\t{}\n", paths.join(","));
+        std::fs::write(dir.join(format!("golden-{name}.manifest")), manifest)?;
+        println!("golden-{name}.sfs written ({} paths)", paths.len());
+    }
     Ok(())
 }
 
 fn main() {
-    let out = std::env::args().nth(1).expect("usage: sfs-mkgolden <outdir>");
+    let out = std::env::args().nth(1).expect("usage: sfs-mkgolden <outdir> [<fixtures>]");
     let dir = Path::new(&out);
     std::fs::create_dir_all(dir).unwrap();
     build(dir, "none", CIPHER_NONE).unwrap();
     build(dir, "xts", CIPHER_XTS_AES256).unwrap();
     build(dir, "gcm", CIPHER_AES256_GCM).unwrap();
     build_history(dir).unwrap();
-    build_pinned(dir).unwrap();
+    build_pinned(dir, false).unwrap();
+    build_pinned(dir, true).unwrap();
     build_wal(dir).unwrap();
-    // WS10: signed goldens (Signed × xts/gcm content + WriterSet).
+    build_merged(dir).unwrap();
+    build_strain(dir, false).unwrap();
+    build_strain(dir, true).unwrap();
+    if let Some(fixtures) = std::env::args().nth(2) {
+        build_old(dir, Path::new(&fixtures)).unwrap();
+    }
+    // Signed goldens (Signed × xts/gcm content + WriterSet).
     build_signed(dir, "signed-xts", CIPHER_XTS_AES256, [0x51u8; 32]).unwrap();
     build_signed(dir, "signed-gcm", CIPHER_AES256_GCM, [0x51u8; 32]).unwrap();
     build_writerset(dir).unwrap();
@@ -688,8 +857,13 @@ fn main() {
         let _ = std::fs::remove_file(&cpath);
         Engine::create_signed_with_key_and_cipher(&cpath, [0x42u8; 32], [0x51u8; 32], cipher)
             .unwrap();
-        println!("golden-{name}.sfs geschrieben (leer, Signed)");
+        println!("golden-{name}.sfs written (empty, signed)");
     }
+    // An archive of sfs_core::archive, which the kernel driver has to refuse.
+    let sealed = sfs_core::archive::pack([0x42; 32], Default::default(), [("/a", b"sealed".as_slice())])
+        .expect("write the sealed archive");
+    std::fs::write(dir.join("golden-sealed.sfs"), sealed).expect("write golden-sealed.sfs");
+    println!("golden-sealed.sfs written (sealed archive)");
     write_crypto_vectors(dir).unwrap();
     write_fragexp_vectors(dir).unwrap();
     write_ed25519_vectors(dir).unwrap();
@@ -769,6 +943,6 @@ fn write_xattr_vectors(dir: &Path) -> std::io::Result<()> {
     }
 
     std::fs::write(dir.join("xattr-vectors.txt"), out)?;
-    println!("xattr-vectors.txt geschrieben (v3 ATTR-KATs)");
+    println!("xattr-vectors.txt written");
     Ok(())
 }

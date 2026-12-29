@@ -2,7 +2,7 @@
 #
 # getrandom 0.3 (a transitive sfs-core dependency) requires an explicit backend
 # selection on wasm32-unknown-unknown; without it the target fails to *compile*
-# (`compile_error!`).  Schritt 2's write path also draws random bytes at runtime
+# (`compile_error!`).  The write path also draws random bytes at runtime
 # (GCM nonces, Argon2id salt), which this same backend serves.  `wasm_js` routes
 # getrandom 0.3 to the browser's crypto.getRandomValues via wasm-bindgen; the
 # matching `wasm_js` cargo feature is enabled in Cargo.toml.

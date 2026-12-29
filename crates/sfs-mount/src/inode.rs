@@ -1,6 +1,3 @@
-// RED: Tests written first (TDD). Implementation follows below.
-// All `#[cfg(test)]` tests were written before `InodeTable` existed.
-
 #![forbid(unsafe_code)]
 
 //! Inode ↔ uuid bidirectional lookup table.
@@ -27,13 +24,10 @@
 //!
 //! # Forget semantics (simple remove)
 //!
-//! FUSE `forget(ino, nlookup)` decrements a per-vnode lookup counter; when it
-//! reaches zero the inode may be freed.  Phase 2 uses a **simple remove** (not
-//! refcount-aware): a single `forget(ino)` call drops both directions.  Rationale:
-//! the single-threaded `FsAdapter` in Phase 2 does not need per-vnode refcounting;
-//! adding it now would complicate the API without benefit.  If T4/T8 introduce
-//! concurrent lookup paths, `forget` can be extended to accept `nlookup` and
-//! maintain a `HashMap<u64, u64>` counter.
+//! A single `forget(ino)` drops both directions.  The adapter calls it when a
+//! file is gone (last name removed, last handle closed), not for the FUSE
+//! `forget`, which only counts lookups: an inode number stays valid for as long
+//! as the file exists.
 //!
 //! # Bidirectional invariant
 //!
@@ -75,7 +69,7 @@ impl InodeTable {
 
     /// Create a new `InodeTable`.
     ///
-    /// `ROOT_INO = 1` is pre-assigned to [`SENTINEL_ROOT_UUID`] (`[0u8;16]`).
+    /// `ROOT_INO = 1` is pre-assigned to `SENTINEL_ROOT_UUID` (`[0u8;16]`).
     /// Call [`set_root_uuid`](Self::set_root_uuid) before serving FS operations
     /// to replace the sentinel with the real container root UUID.
     pub fn new() -> Self {
@@ -155,8 +149,7 @@ impl InodeTable {
     ///
     /// # Forget semantics
     ///
-    /// This is a **simple remove** (not nlookup-refcount-aware).  See the module
-    /// documentation for the rationale and upgrade path.
+    /// This is a **simple remove**, see the module documentation.
     pub fn forget(&mut self, ino: u64) {
         if ino == Self::ROOT_INO {
             return; // root is permanent

@@ -7,12 +7,13 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "sfs filesystem engine — identity+version-addressed versioning container"
+# The containers the tests read are 5 MB; the tests run from the repository.
+exclude = ["/tests"]
 
 [dependencies]
 thiserror      = { workspace = true }
 aes-gcm        = { workspace = true }
 aes            = { workspace = true }
-xts-mode       = { workspace = true }
 hkdf           = { workspace = true }
 hmac           = { workspace = true }
 argon2         = "0.5"
@@ -41,7 +42,25 @@ wasm = []
 # `phase!`/`prof_add!` site compiles to nothing. See src/commit_profile.rs.
 commit_profile = []
 
+# TEST-ONLY: exposes the `debug_*` functions of `Engine` (raw writes, re-sealed
+# records, bare catalog keys), `UnitRecord::encode_unchecked` and
+# `AltRecord::encode`.  NEVER enable in production.
+test-hooks = []
+
+# macOS: fsync(2) fallback where fcntl(F_FULLFSYNC) is unsupported (smbfs),
+# see `Backend::flush`.  Linux: `O_EXCL` and device numbers, see
+# `container::claim`.  rustix is already in the tree through tempfile.
+[target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+
 [dev-dependencies]
+# The reference our XTS is compared with, byte for byte.
+xts-mode       = { workspace = true }
+# Self dev-dependency: turns on `test-hooks` for this crate's own test targets.
+# It must stay path-only: a versioned self-dependency cannot resolve during
+# this crate's own `cargo publish`; dev-dependencies without a version are left
+# out of the published manifest.
+sfs-core  = { path = ".", package = "zero-sfs-core", features = ["test-hooks"] }
 tempfile  = { workspace = true }
 proptest  = "1"
 criterion = { version = "0.5", features = ["html_reports"] }

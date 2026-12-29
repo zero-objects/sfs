@@ -1,10 +1,9 @@
 #![allow(clippy::doc_overindented_list_items, clippy::doc_lazy_continuation)]
-//! T-01 / WS6 6.4: seeded differential fuzz — apply N random filesystem ops to
+//! Seeded differential fuzz — apply N random filesystem ops to
 //! the real Engine AND an in-memory shadow model, asserting after every op that
 //! the container's observable state (existence + byte content of every path)
 //! matches the shadow. Periodically reopen the container so persistence is part
-//! of the differential. Deterministic (seeded), stable-toolchain, CI-friendly —
-//! this is the completion marker WS6 6.4 lacked.
+//! of the differential. Deterministic (seeded), stable toolchain.
 //!
 //! Shadow semantics mirror the Engine (verified against store.rs):
 //!   * `create_unit`  — unit WITH an empty content stream (`content=true`).

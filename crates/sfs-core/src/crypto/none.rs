@@ -66,4 +66,12 @@ impl CipherSuite for CipherNone {
     fn open_in_place(&self, _key: &[u8; 32], _ctx: &BlockCtx, _buf: &mut Vec<u8>) -> Result<()> {
         Ok(())
     }
+
+    fn part(&self, sealed_len: usize, want: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        (want.end <= sealed_len).then_some(want)
+    }
+
+    fn open_part(&self, _key: &[u8; 32], _ctx: &BlockCtx, _sealed_len: usize, _at: usize, _buf: &mut [u8]) -> Result<()> {
+        Ok(())
+    }
 }

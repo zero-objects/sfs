@@ -56,16 +56,15 @@
 //! ## Atomicity
 //!
 //! `evict` commits any state changes via the provided `publish` callback, which
-//! is wired to `Engine::publish()`.  All reclamation is in-memory (Allocator
-//! freelist); physical TRIM/hole-punch is deferred to a later phase.
+//! is wired to `Engine::publish()`, and then erases the dropped blocks.
 //!
-//! ## Phase-1 scope / deferred items
+//! ## Scope
 //!
-//! - Physical TRIM / hole-punch to the OS: **deferred**. Phase 1 returns space
-//!   to the in-memory Allocator freelist only.
-//! - CoW catalog GC (garbage-collecting orphaned catalog nodes): **deferred**.
-//! - Rebuilding the EvictionTail freelist on re-open: **implemented** (Task 13
-//!   fix). `rebuild_allocator` scans the tail and registers each block via
+//! - `evict` returns space to the Allocator freelist only; `Engine::gc` also
+//!   drops what named the evicted versions, moves what lies at the end of the
+//!   container into the gaps and shortens the file.  A block device gets no
+//!   TRIM.
+//! - The EvictionTail freelist is rebuilt on open: `rebuild_allocator` scans the tail and registers each block via
 //!   `register_eviction_tail_block` so subsequent `evict()` calls can reclaim.
 //! - Horizon strategy's `keep` is expressed in seconds; durations < 1 s cannot
 //!   be expressed as `i64` but are not a practical concern.
@@ -104,7 +103,7 @@ pub const EVICTION_CODE_HORIZON_24H: u8 = 2;
 /// Describes boundary ages (in seconds) that separate the five thinning bands:
 ///
 /// ```text
-/// [0, keep_all_secs)             → keep every block (full resolution)
+/// [0, keep_all_secs)             → keep the newest per second (full resolution)
 /// [keep_all_secs, hourly_secs)   → keep the newest per hour
 /// [hourly_secs, daily_secs)      → keep the newest per day
 /// [daily_secs, monthly_secs)     → keep the newest per month
@@ -112,7 +111,8 @@ pub const EVICTION_CODE_HORIZON_24H: u8 = 2;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schedule {
-    /// Ages strictly below this value are kept in full (default: 1 h = 3600 s).
+    /// Ages strictly below this value are kept in full, one version per second
+    /// (default: 1 h = 3600 s).
     pub keep_all_secs: i64,
     /// Ages below this but ≥ `keep_all_secs` are hourly-thinned (default: 24 h).
     pub hourly_secs: i64,
@@ -126,7 +126,7 @@ pub struct Schedule {
 impl Schedule {
     /// The default Time-Machine schedule from the design spec §7 (extended with yearly band).
     ///
-    /// - ≤ 1 h    → keep all
+    /// - ≤ 1 h    → keep all, of each second the last
     /// - ≤ 24 h   → hourly
     /// - ≤ 14 d   → daily
     /// - ≤ 1 year → monthly
@@ -145,12 +145,11 @@ impl Schedule {
     /// pair that is monotonically increasing with age so that newer blocks always
     /// compare smaller.
     ///
-    /// Returns `BucketKey::FullRes` for blocks that are always kept individually
-    /// (age < `keep_all_secs`), which means every such block gets its own unique
-    /// bucket.
+    /// Returns `BucketKey::FullRes` for an age below `keep_all_secs`: only
+    /// versions of the same second share it.
     pub fn bucket(&self, age: i64, timestamp: i64) -> BucketKey {
         if age < self.keep_all_secs {
-            // Full resolution: each block is its own bucket (use exact timestamp).
+            // Full resolution: the bucket is the exact timestamp.
             BucketKey::FullRes(timestamp)
         } else if age < self.hourly_secs {
             // Hourly band: bucket = which hour the block belongs to.
@@ -174,7 +173,7 @@ impl Schedule {
 /// value are in the same "competition slot" — only the newest survives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BucketKey {
-    /// Age < `keep_all_secs`: each block is unique.
+    /// Age < `keep_all_secs`: the second.
     FullRes(i64),
     /// Hourly slot.
     Hour(i64),
@@ -216,7 +215,7 @@ impl EvictionStrategy {
     ///
     /// Non-default schedules and non-standard Horizon values currently encode
     /// as `0` (TimeMachine) and `2` (Horizon) respectively; the distinction is
-    /// lost on the wire (Phase-1 limitation, acceptable for now).
+    /// lost on the wire.
     pub fn to_eviction_code(&self) -> u8 {
         match self {
             EvictionStrategy::TimeMachine(_) => EVICTION_CODE_TIME_MACHINE,
@@ -245,7 +244,7 @@ impl EvictionStrategy {
 // ── EvictReport ───────────────────────────────────────────────────────────────
 
 /// Report returned by `evict()`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EvictReport {
     /// Total evicted blocks scanned.
     pub scanned: usize,
@@ -285,7 +284,8 @@ pub struct ScannedEvictedBlock {
     /// commits, payload bytes, CRC — used to compute the `BlockLoc.len` for
     /// `Allocator::free`).
     pub encoded_len: u32,
-    /// UTC seconds since the Unix epoch at which this block was evicted.
+    /// UTC seconds since the Unix epoch at which this version was written, as far
+    /// as known ([`crate::version::store::Engine::date_content`]).
     pub timestamp: i64,
     /// v11 (D-17): live-slot address this block was overwritten in-place at, or
     /// `0` for a pure history copy.  Non-zero ⇒ this tail block is a crash-recovery
@@ -294,6 +294,15 @@ pub struct ScannedEvictedBlock {
     /// v11 (D-17): `commit_seq` the superseding write's `publish()` will produce.
     /// On mount, `> header.commit_seq` ⇒ roll `inplace_addr` back from the payload.
     pub target_commit_seq: u64,
+    /// Offset of the payload from `loc_addr` (header and commits).
+    pub payload_off: u32,
+    /// The payload's tag ([`crate::version::store::EvictedBlock::tag`]): empty for
+    /// a payload that holds the whole sealed form.
+    pub tag: Vec<u8>,
+    /// The suite the payload is sealed under, when the block stores it (form
+    /// `b4`).  `None` for `b2` and `b3`: the record that names the version
+    /// says it.
+    pub suite: Option<crate::crypto::CipherSuiteId>,
 }
 
 // ── clock helper ─────────────────────────────────────────────────────────────
@@ -310,6 +319,16 @@ pub fn system_time_utc() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+/// The current time as Unix seconds and nanoseconds; `None` without a clock
+/// (wasm32) and before 1970.
+pub(crate) fn system_time() -> Option<(i64, u32)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        return Some((d.as_secs() as i64, d.subsec_nanos()));
+    }
+    None
 }
 
 /// wasm32 (`wasm32-unknown-unknown`) has no system clock: `SystemTime::now()`
@@ -393,7 +412,10 @@ pub fn apply_strategy(
             // (largest timestamp) in each bucket.
 
             type Key = (Uuid, FragIndex);
-            type BucketMap = HashMap<BucketKey, (i64, usize)>; // (winner_ts, winner_idx)
+            // When the winner was written, its version, its index.  The version
+            // decides within a second: where a block lies says nothing about its
+            // age, as new ones fill the gaps of dropped ones.
+            type BucketMap = HashMap<BucketKey, ((i64, u64), usize)>;
 
             let mut groups: HashMap<Key, BucketMap> = HashMap::new();
 
@@ -408,10 +430,9 @@ pub fn apply_strategy(
                     .entry((b.uuid, b.frag))
                     .or_default()
                     .entry(bucket)
-                    .or_insert((i64::MIN, i));
-                // Keep the newest (largest timestamp).
-                if b.timestamp > entry.0 {
-                    *entry = (b.timestamp, i);
+                    .or_insert(((b.timestamp, b.old_version), i));
+                if (b.timestamp, b.old_version) > entry.0 {
+                    *entry = ((b.timestamp, b.old_version), i);
                 }
             }
 
@@ -442,6 +463,39 @@ pub fn apply_strategy(
 
 // ── Tail scanner ─────────────────────────────────────────────────────────────
 
+/// The bytes of a backend up to `end`, read in large pieces one after the other:
+/// a tail can have gigabytes, and each of its blocks is looked at.
+struct Pieces<'a> {
+    backend: &'a crate::container::backend::Backend,
+    end: u64,
+    /// Where `buf` begins.
+    at: u64,
+    buf: Vec<u8>,
+}
+
+impl Pieces<'_> {
+    const SIZE: u64 = 1 << 20;
+
+    /// The `len` bytes at `addr`, which end at `end` at the latest; `None` where
+    /// they cannot be read.
+    fn get(&mut self, addr: u64, len: usize) -> Option<&[u8]> {
+        if addr < self.at || addr + len as u64 > self.at + self.buf.len() as u64 {
+            self.at = addr;
+            self.buf.resize((self.end - addr).min(Self::SIZE.max(len as u64)) as usize, 0);
+            if self.backend.read_at(addr, &mut self.buf).is_err() {
+                // What does not read may lie behind.
+                self.buf.resize(len, 0);
+                if self.backend.read_at(addr, &mut self.buf).is_err() {
+                    self.buf.clear();
+                    return None;
+                }
+            }
+        }
+        let from = (addr - self.at) as usize;
+        Some(&self.buf[from..from + len])
+    }
+}
+
 /// Scan the EvictionTail region `[tail_low, container_len)` for self-describing
 /// evicted blocks.
 ///
@@ -449,17 +503,19 @@ pub fn apply_strategy(
 /// for the evicted-block magic (`EVICT_MAGIC` from `version::store`).  Each
 /// found block is decoded and returned.  Blocks that fail CRC or magic
 /// validation are silently skipped (defensive: zeroed / orphaned slots).
+/// What lies inside a valid block is its content, whatever it looks like.
 ///
-/// The `timestamp` field is read directly from the updated `EvictedBlock`
-/// wire format (Task 13 extended the format to include `timestamp: i64 LE`
+/// The `timestamp` field is read from the `EvictedBlock` header (`timestamp: i64 LE`
 /// after `commits_count`).
 pub fn scan_eviction_tail(
     backend: &crate::container::backend::Backend,
     tail_low: u64,
     container_len: u64,
+    alt: crate::unit::AltSuites,
 ) -> Result<Vec<ScannedEvictedBlock>> {
+    use crate::container::alloc::round_up_to_block;
     use crate::container::backend::BASE_BLOCK;
-    use crate::version::store::{EvictedBlock, EVICT_HEADER_SIZE, EVICT_MAGIC};
+    use crate::version::store::{evict_encoded_len, evict_header_size, is_evict_magic, EvictedBlock, EVICT_HEADER_SIZE};
 
     if tail_low >= container_len {
         return Ok(vec![]);
@@ -467,41 +523,33 @@ pub fn scan_eviction_tail(
 
     let mut result = Vec::new();
     let blk = BASE_BLOCK as u64;
+    let mut pieces = Pieces { backend, end: container_len, at: tail_low, buf: Vec::new() };
 
     // Scan all block-aligned slots in the tail region `[tail_low, container_len)`.
     let mut addr = tail_low;
     while addr + blk <= container_len {
-        // Peek at the magic.
-        let mut magic = [0u8; 8];
-        if backend.read_at(addr, &mut magic).is_err() {
+        // The fixed part of the `b4` header (`EVICT_HEADER_SIZE`, the suite
+        // included) covers `length` and `commits_count` of every form, and the
+        // block takes whole blocks on disk, so the read stays inside it.
+        let Some(fixed_hdr) = pieces.get(addr, EVICT_HEADER_SIZE).filter(|b| is_evict_magic(b)) else {
             addr += blk;
             continue;
-        }
-        if magic != EVICT_MAGIC {
-            addr += blk;
-            continue;
-        }
+        };
 
-        // Read the fixed header (EVICT_HEADER_SIZE bytes).
-        let mut fixed_hdr = vec![0u8; EVICT_HEADER_SIZE];
-        if backend.read_at(addr, &mut fixed_hdr).is_err() {
-            addr += blk;
-            continue;
-        }
-
-        // Parse the fields we need from the fixed header to compute total size.
-        // v11 header layout: magic(8) | uuid(16) | frag(4) | length(4) |
+        // Header layout: magic(8) | uuid(16) | frag(4) | length(4) |
         //   old_version(8) | commits_count(4) | timestamp(8) | inplace_addr(8) |
-        //   target_commit_seq(8) = 68 bytes.  (length@28, commits_count@40 unchanged.)
-        let length = u32::from_le_bytes(fixed_hdr[28..32].try_into().unwrap());
-        let commits_count =
-            u32::from_le_bytes(fixed_hdr[40..44].try_into().unwrap()) as usize;
-
-        // Total wire size: EVICT_HEADER_SIZE + commits*16 + length + CRC(4).
-        let total = EVICT_HEADER_SIZE
-            .saturating_add(commits_count.saturating_mul(16))
-            .saturating_add(length as usize)
-            .saturating_add(4);
+        //   target_commit_seq(8) [| suite(2) | tag (b4)] [| tag(16) (b3)]
+        //   (length@28, commits_count@40).  All forms go through the one
+        //   switch in `version::store`.
+        let Some((length, total)) = evict_encoded_len(fixed_hdr) else {
+            addr += blk;
+            continue;
+        };
+        let length = length as u32;
+        let Some(header_size) = evict_header_size(fixed_hdr) else {
+            addr += blk;
+            continue;
+        };
 
         if addr + total as u64 > container_len {
             addr += blk;
@@ -509,14 +557,14 @@ pub fn scan_eviction_tail(
         }
 
         // Read and decode the full block.
-        let mut buf = vec![0u8; total];
-        if backend.read_at(addr, &mut buf).is_err() {
+        let Some(buf) = pieces.get(addr, total) else {
             addr += blk;
             continue;
-        }
+        };
 
-        match EvictedBlock::decode(&buf, length as usize) {
+        match EvictedBlock::decode(buf, length as usize, alt) {
             Ok(block) => {
+                let payload_off = (header_size + block.commits.len() * 16) as u32;
                 result.push(ScannedEvictedBlock {
                     uuid: block.uuid,
                     frag: block.frag,
@@ -528,7 +576,12 @@ pub fn scan_eviction_tail(
                     timestamp: block.timestamp,
                     inplace_addr: block.inplace_addr,
                     target_commit_seq: block.target_commit_seq,
+                    payload_off,
+                    tag: block.tag,
+                    suite: (!crate::alt::tail::is_known_magic(buf)).then_some(block.suite),
                 });
+                addr += round_up_to_block(total as u64);
+                continue;
             }
             Err(_) => {
                 // CRC failure or bad magic: skip this slot.
@@ -659,6 +712,9 @@ mod tests {
             timestamp,
             inplace_addr: 0,
             target_commit_seq: 0,
+            payload_off: 84,
+            tag: Vec::new(),
+            suite: None,
         }
     }
 

@@ -1,7 +1,7 @@
-//! P8.4 S3 — the peer daemon: serve a live container over TLS (D-8 P2P).
+//! The peer daemon: serve a live container over TLS (D-8 P2P).
 //!
 //! Serves the SAME `/v1/*` wire the SaaS store speaks, but backed by a live
-//! [`Engine`] via [`EngineTransport`] — so the existing [`NetTransport`]
+//! [`Engine`] via [`EngineTransport`] — so the existing `NetTransport`
 //! client and [`SyncEngine`](sfs_sync::SyncEngine) work verbatim against a
 //! peer.  Auth is a **key-possession proof** instead of SRP (peers of one
 //! container share the root key, D-12):
@@ -386,7 +386,7 @@ pub async fn serve_p2p_tls(
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
     );
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_provider();
     let tls_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(

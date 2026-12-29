@@ -1,4 +1,4 @@
-//! Phase 5 Task 7b — HTTP/3 (QUIC) end-to-end tests.
+//! HTTP/3 (QUIC) end-to-end tests.
 //!
 //! These tests start the combined h2+h3 service in-process on an ephemeral port
 //! (with a freshly generated self-signed cert), then exercise the QUIC/HTTP3
@@ -15,7 +15,8 @@ use bytes::{Buf as _, Bytes};
 use futures::future;
 use http::{Method, Request, StatusCode};
 use sfs_saas::server::{self, CombinedHandle};
-use sfs_saas::store::EngineStore;
+use sfs_saas::account::AccountStore;
+use sfs_saas::config::{RateLimiterConfig, RuntimeOptions};
 use sfs_saas::srp;
 
 // ── service bootstrap ─────────────────────────────────────────────────────────
@@ -27,7 +28,7 @@ struct CombinedService {
 }
 
 impl CombinedService {
-    fn start(store: EngineStore) -> Self {
+    fn start(store: AccountStore) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -226,13 +227,13 @@ async fn h3_login(
     token
 }
 
-// ── Test 1: h3_auth_and_block_roundtrip ──────────────────────────────────────
+// ── Test 1: h3_auth_and_recovery_blob_roundtrip ──────────────────────────────
 
-/// Start the combined service, authenticate over h3, PUT a block, GET it back
-/// byte-identical — all over HTTP/3/QUIC.
+/// Start the combined service, authenticate over h3, PUT a recovery blob, GET
+/// it back byte-identical — all over HTTP/3/QUIC.
 #[test]
-fn h3_auth_and_block_roundtrip() {
-    let svc = CombinedService::start(EngineStore::new_in_memory_tmp());
+fn h3_auth_and_recovery_blob_roundtrip() {
+    let svc = CombinedService::start(AccountStore::new_in_memory_tmp());
     let addr = svc.addr();
     let cert_der = svc.cert_der().to_vec();
     let base = format!("https://127.0.0.1:{}", addr.port());
@@ -247,33 +248,30 @@ fn h3_auth_and_block_roundtrip() {
         // Login.
         let token = h3_login(&mut send_req, &base, account).await;
 
-        // PUT a block.
-        let uuid_hex = hex::encode([0xC3u8; 16]);
-        let frag = 0u32;
-        let version = 42u64;
+        // PUT a recovery blob.
         let payload = Bytes::from(b"ciphertext-h3-roundtrip-payload".to_vec());
 
         let (status, _) = h3_send(
             &mut send_req,
             Method::PUT,
-            &format!("{base}/v1/block/{uuid_hex}/{frag}/{version}"),
+            &format!("{base}/v1/recovery"),
             Some(&token),
             Some(payload.clone()),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "PUT block over h3 must return 200");
+        assert_eq!(status, StatusCode::OK, "PUT recovery over h3 must return 200");
 
-        // GET the block back.
+        // GET the recovery blob back.
         let (status, got) = h3_send(
             &mut send_req,
             Method::GET,
-            &format!("{base}/v1/block/{uuid_hex}/{frag}/{version}"),
+            &format!("{base}/v1/recovery"),
             Some(&token),
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "GET block over h3 must return 200");
-        assert_eq!(got, payload, "block must round-trip byte-identical over h3");
+        assert_eq!(status, StatusCode::OK, "GET recovery over h3 must return 200");
+        assert_eq!(got, payload, "recovery blob must round-trip byte-identical over h3");
     });
 }
 
@@ -283,7 +281,7 @@ fn h3_auth_and_block_roundtrip() {
 /// `Alt-Svc: h3=":<port>"; ma=86400`.
 #[test]
 fn alt_svc_advertised() {
-    let svc = CombinedService::start(EngineStore::new_in_memory_tmp());
+    let svc = CombinedService::start(AccountStore::new_in_memory_tmp());
     let cert = reqwest::Certificate::from_der(svc.cert_der()).expect("cert");
     let client = reqwest::blocking::Client::builder()
         .add_root_certificate(cert)
@@ -294,7 +292,7 @@ fn alt_svc_advertised() {
 
     // Any request will do — even an unauthenticated 401.
     let resp = client
-        .get(format!("{}/v1/units", svc.base_url()))
+        .get(format!("{}/v1/wrapped", svc.base_url()))
         .send()
         .expect("send");
 
@@ -315,12 +313,12 @@ fn alt_svc_advertised() {
 
 // ── Test 3: h3_zero_knowledge ─────────────────────────────────────────────────
 
-/// PUT a block with fake "ciphertext" over h3; assert the server's stored bytes
-/// contain ONLY that opaque data — the plaintext marker we use as comparison must
-/// NOT appear in the store (just as with h2/T7a).
+/// PUT a recovery blob with fake "ciphertext" over h3; assert the account
+/// container holds ONLY that opaque data — the plaintext marker we use as
+/// comparison must NOT appear in the store (just as with h2).
 #[test]
 fn h3_zero_knowledge() {
-    let svc = CombinedService::start(EngineStore::new_in_memory_tmp());
+    let svc = CombinedService::start(AccountStore::new_in_memory_tmp());
     let addr = svc.addr();
     let cert_der = svc.cert_der().to_vec();
     let base = format!("https://127.0.0.1:{}", addr.port());
@@ -338,16 +336,15 @@ fn h3_zero_knowledge() {
         h3_register(&mut send_req, &base, account).await;
         let token = h3_login(&mut send_req, &base, account).await;
 
-        let uuid_hex = hex::encode([0xEEu8; 16]);
         let (status, _) = h3_send(
             &mut send_req,
             Method::PUT,
-            &format!("{base}/v1/block/{uuid_hex}/0/1"),
+            &format!("{base}/v1/recovery"),
             Some(&token),
             Some(fake_ciphertext_bytes.clone()),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "PUT ZK block over h3 must return 200");
+        assert_eq!(status, StatusCode::OK, "PUT ZK recovery blob over h3 must return 200");
     });
 
     // Plaintext marker must NOT be in the store.
@@ -360,4 +357,90 @@ fn h3_zero_knowledge() {
         svc.state().contains_marker(&fake_ciphertext),
         "Server must contain the verbatim ciphertext we PUT over h3"
     );
+}
+
+// ── Test 4: requests of one connection run side by side ──────────────────────
+
+/// A ring read that waits holds up no other request of its connection, and an
+/// answer longer than one chunk arrives whole.
+#[test]
+fn h3_requests_run_side_by_side() {
+    use sfs_core::crypto::channel::{channel_response, ChannelKeys};
+
+    let svc = CombinedService::start(AccountStore::new_in_memory_tmp());
+    let addr = svc.addr();
+    let cert_der = svc.cert_der().to_vec();
+    let base = format!("https://127.0.0.1:{}", addr.port());
+
+    svc.rt.block_on(async {
+        let (mut conn, _drv) = h3_connect(addr, &cert_der).await;
+        h3_register(&mut conn, &base, "h3-carol").await;
+        let token = h3_login(&mut conn, &base, "h3-carol").await;
+        let keys = ChannelKeys::derive(&[0x33; 32], 0);
+        let ch = format!("{base}/v1/ch/{}", hex::encode(keys.id));
+        let post = |op: &str| (Method::POST, format!("{ch}/{op}"));
+
+        let (method, url) = post("register");
+        let secret = Bytes::from(keys.secret.to_vec());
+        assert_eq!(h3_send(&mut conn, method, &url, Some(&token), Some(secret)).await.0, StatusCode::OK);
+        let (method, url) = post("challenge");
+        let (status, nonce) = h3_send(&mut conn, method, &url, Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let nonce: [u8; 32] = nonce[..].try_into().expect("32-byte nonce");
+        let proof = [&nonce[..], &channel_response(&keys.secret, &nonce)].concat();
+        let (method, url) = post("auth");
+        let (status, channel) = h3_send(&mut conn, method, &url, Some(&token), Some(proof.into())).await;
+        assert_eq!(status, StatusCode::OK);
+        let channel = String::from_utf8(channel.to_vec()).expect("hex token");
+
+        let started = std::time::Instant::now();
+        let mut waiting = conn.clone();
+        let (wait_url, wait_token) = (format!("{ch}/ring?from=1&wait=8"), channel.clone());
+        let read = tokio::spawn(async move {
+            let got = h3_send(&mut waiting, Method::GET, &wait_url, Some(&wait_token), None).await;
+            (got, started.elapsed())
+        });
+        // The read is under way before the next request.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let blob = Bytes::from((0..300_000u32).map(|i| i as u8).collect::<Vec<_>>());
+        let url = format!("{base}/v1/recovery");
+        let (status, _) = h3_send(&mut conn, Method::PUT, &url, Some(&token), Some(blob.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h3_send(&mut conn, Method::GET, &url, Some(&token), None).await, (StatusCode::OK, blob));
+        assert!(!read.is_finished(), "answered while the read waits");
+        let ((status, _), waited) = read.await.expect("ring read");
+        assert_eq!(status, StatusCode::OK);
+        assert!(waited >= std::time::Duration::from_secs(7), "{waited:?}");
+    });
+}
+
+// ── Test 5: a server that cannot listen says so ──────────────────────────────
+
+/// `serve_direct` with a certificate that does not match, or a UDP port in use,
+/// is an error: no server that names an HTTP/3 port nobody serves.
+#[test]
+fn a_listener_that_does_not_start_is_an_error() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    let gen = || {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
+        (cert.cert.der().to_vec(), cert.key_pair.serialize_der())
+    };
+    let serve = |cert: Vec<u8>, key: Vec<u8>, addr: std::net::SocketAddr| {
+        rt.block_on(server::serve_direct(
+            AccountStore::new_in_memory_tmp(),
+            vec![cert],
+            key,
+            3600,
+            addr,
+            RateLimiterConfig::default(),
+            RuntimeOptions::default(),
+        ))
+        .err()
+        .map(|e| e.kind())
+    };
+    let ((cert, key), (_, other_key)) = (gen(), gen());
+    let ephemeral = "127.0.0.1:0".parse().unwrap();
+    assert_eq!(serve(cert.clone(), other_key, ephemeral), Some(std::io::ErrorKind::InvalidInput));
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+    assert_eq!(serve(cert, key, taken.local_addr().unwrap()), Some(std::io::ErrorKind::AddrInUse));
 }

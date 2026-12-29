@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sfs.ko — online-maintenance ioctl dispatch (WS11). The three SFS_IOC_*
- * commands (sfs_ioctl.h) are FS-WIDE and accepted on any open fd of the
- * mount (file or directory); the heavy lifting lives in sfs_write.c
- * (sfs_maint_evict / sfs_maint_defrag / sfs_maint_trim) because the passes
- * share the writer's commit machinery.
- *
- * Gates: CAP_SYS_ADMIN (fstrim precedent) + a writable mount (the passes
- * publish a header flip; a read-only or signed container never mutates).
+ * The maintenance ioctls (sfs_ioctl.h, FITRIM). They act on the whole container
+ * and take any open file or directory of the mount; the work is in sfs_maint.c.
+ * CAP_SYS_ADMIN, as for fstrim, and a mount that can write.
  */
 #include <linux/fs.h>
 #include <linux/capability.h>
 #include <linux/uaccess.h>
 
 #include "sfs_fs.h"
-#include "sfs_internal.h"
 
 long sfs_fs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -33,7 +27,7 @@ long sfs_fs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EROFS;
 		if (copy_from_user(&a, argp, sizeof(a)))
 			return -EFAULT;
-		err = sfs_maint_evict(sb, a.now, 0, &a);   /* no pressure cap: honour eviction_code */
+		err = sfs_maint_evict(sb, a.now, 0, &a);
 		if (err)
 			return err;
 		if (copy_to_user(argp, &a, sizeof(a)))

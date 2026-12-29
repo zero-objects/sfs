@@ -1,4 +1,4 @@
-//! sfs-evict — retention cross-check helper (kernel WS11 verification).
+//! sfs-evict — retention cross-check helper (for the kernel tools).
 //!
 //! Two modes, both running the AUTHORITATIVE sfs-core retention code:
 //!
@@ -51,7 +51,13 @@ fn main() -> ExitCode {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
-            "--now" => now = args.next().and_then(|v| v.parse().ok()),
+            "--now" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(v) => now = Some(v),
+                None => {
+                    eprintln!("sfs-evict: bad --now");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--code" => match args.next().and_then(|v| v.parse().ok()) {
                 Some(v) => code = v,
                 None => {
@@ -66,7 +72,13 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            "--cap" => cap = args.next().and_then(|v| v.parse().ok()),
+            "--cap" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(v) => cap = Some(v),
+                None => {
+                    eprintln!("sfs-evict: bad --cap");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--engine" => engine = true,
             other => container = Some(other.to_string()),
         }
@@ -85,7 +97,14 @@ fn main() -> ExitCode {
     };
     let cap = cap.unwrap_or_else(|| backend.len());
 
-    let blocks = match scan_eviction_tail(&backend, frontier, cap) {
+    let header = match sfs_core::container::header::ContainerHeader::load(&backend, None) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("sfs-evict: header: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let blocks = match scan_eviction_tail(&backend, frontier, cap, sfs_core::version::store::alt_suites(header.cipher)) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("sfs-evict: scan: {e}");

@@ -4,18 +4,17 @@
  * over OpenSSL libcrypto (EVP). Mirrors the kernel crypto-API backend so the
  * shared format parsers can be verified in the harness.
  *
- * Spec: docs/kernel-driver/04-crypto.md (byte-exact against the Rust reference
- * crates/sfs-core/src/crypto/{xts.rs, aead.rs, mod.rs}). The golden vectors in
- * §10 of that doc are the acceptance criterion for this file.
+ * Byte-exact against crates/sfs-core/src/crypto/{xts.rs, aead.rs, mod.rs}; the
+ * vectors of sfs-mkgolden decide.
  *
  * Three primitives:
- *   hmac_sha256 — HMAC-SHA256 one-shot via EVP_MAC (HKDF foundation, §3.1).
- *   xts_decrypt — AES-256-XTS decrypt with IEEE-1619 ciphertext stealing (§5.3).
+ *   hmac_sha256 — HMAC-SHA256 one-shot via EVP_MAC (HKDF foundation).
+ *   xts_decrypt — AES-256-XTS decrypt with IEEE-1619 ciphertext stealing.
  *                 Implemented BY HAND around EVP single-block AES-256-ECB rather
  *                 than EVP's aes-256-xts, so the CTS block/tweak swap is
  *                 byte-identical to the spec pseudocode regardless of OpenSSL's
- *                 XTS-CTS behaviour or offload quirks (§5.5, §11.1/11.2).
- *   gcm_open    — AES-256-GCM open, 12-byte nonce, tag at the tail (§6.2).
+ *                 XTS-CTS behaviour or offload quirks.
+ *   gcm_open    — AES-256-GCM open, 12-byte nonce, tag in a buffer of its own.
  *
  * USERSPACE ONLY: this file includes OpenSSL and must never enter the kernel
  * build. Every function returns 0 on success and a negative errno on failure.
@@ -36,7 +35,7 @@
 /*
  * Negative errno values. The kernel backend uses -Exxx; we mirror them. Guard
  * against platforms whose <errno.h> lacks a symbol (e.g. some libcs and
- * EBADMSG) so the return values stay stable and negative (docs 04 §9). The
+ * EBADMSG) so the return values stay stable and negative. The
  * numeric fallbacks match Linux asm-generic/errno-base.h / errno.h.
  */
 #ifndef EBADMSG
@@ -75,7 +74,7 @@ static void sfs_xor16(u8 *dst, const u8 *src)
 
 /*
  * GF(2^128) multiply-by-alpha, little-endian bit order, reduction feedback
- * 0x87 — == Linux gf128mul_x_ble, == xts.rs:149-158 (docs 04 §5.3). Operates
+ * 0x87 — == Linux gf128mul_x_ble, == xts.rs:149-158. Operates
  * in place on the 16-byte tweak.
  */
 static void sfs_mul_alpha(u8 t[16])
@@ -88,10 +87,11 @@ static void sfs_mul_alpha(u8 t[16])
 	sfs_put_le64(t + 8, nhi);
 }
 
-/* ── HMAC-SHA256 (docs 04 §3.1) ─────────────────────────────────────────── */
+/* ── HMAC-SHA256 ─────────────────────────────────────────── */
 
-static int sfs_openssl_hmac_sha256(const u8 *key, u32 key_len,
-				   const u8 *msg, u32 msg_len, u8 out[32])
+static int sfs_openssl_hmac_sha256_2(const u8 *key, u32 key_len,
+				     const u8 *p1, u32 l1,
+				     const u8 *p2, u32 l2, u8 out[32])
 {
 	EVP_MAC *mac = NULL;
 	EVP_MAC_CTX *ctx = NULL;
@@ -106,7 +106,7 @@ static int sfs_openssl_hmac_sha256(const u8 *key, u32 key_len,
 		key = &empty;
 		key_len = 0;
 	}
-	if (msg == NULL && msg_len != 0)
+	if ((p1 == NULL && l1 != 0) || (p2 == NULL && l2 != 0))
 		return -EINVAL;
 
 	mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
@@ -124,7 +124,9 @@ static int sfs_openssl_hmac_sha256(const u8 *key, u32 key_len,
 
 	if (EVP_MAC_init(ctx, key, key_len, params) != 1)
 		goto out;
-	if (msg_len != 0 && EVP_MAC_update(ctx, msg, msg_len) != 1)
+	if (l1 != 0 && EVP_MAC_update(ctx, p1, l1) != 1)
+		goto out;
+	if (l2 != 0 && EVP_MAC_update(ctx, p2, l2) != 1)
 		goto out;
 	if (EVP_MAC_final(ctx, out, &outl, 32) != 1)
 		goto out;
@@ -138,10 +140,18 @@ out:
 	return ret;
 }
 
-/* ── SHA-512 over up to three segments (WS10: Ed25519's injected hash) ───── */
+static int sfs_openssl_hmac_sha256(const u8 *key, u32 key_len,
+				   const u8 *msg, u32 msg_len, u8 out[32])
+{
+	return sfs_openssl_hmac_sha256_2(key, key_len, msg, msg_len, NULL, 0,
+					 out);
+}
 
-static int sfs_openssl_sha512(const u8 *p1, u32 l1, const u8 *p2, u32 l2,
-			      const u8 *p3, u32 l3, u8 out[64])
+/* ── SHA-2 over up to three segments ────────────────────────────────────── */
+
+static int sfs_openssl_digest(const EVP_MD *md, unsigned int want,
+			      const u8 *p1, u32 l1, const u8 *p2, u32 l2,
+			      const u8 *p3, u32 l3, u8 *out)
 {
 	EVP_MD_CTX *ctx;
 	unsigned int outl = 0;
@@ -153,7 +163,7 @@ static int sfs_openssl_sha512(const u8 *p1, u32 l1, const u8 *p2, u32 l2,
 	ctx = EVP_MD_CTX_new();
 	if (!ctx)
 		return -ENOMEM;
-	if (EVP_DigestInit_ex(ctx, EVP_sha512(), NULL) != 1)
+	if (EVP_DigestInit_ex(ctx, md, NULL) != 1)
 		goto out;
 	if (l1 && EVP_DigestUpdate(ctx, p1, l1) != 1)
 		goto out;
@@ -161,12 +171,27 @@ static int sfs_openssl_sha512(const u8 *p1, u32 l1, const u8 *p2, u32 l2,
 		goto out;
 	if (l3 && EVP_DigestUpdate(ctx, p3, l3) != 1)
 		goto out;
-	if (EVP_DigestFinal_ex(ctx, out, &outl) != 1 || outl != 64)
+	if (EVP_DigestFinal_ex(ctx, out, &outl) != 1 || outl != want)
 		goto out;
 	ret = 0;
 out:
 	EVP_MD_CTX_free(ctx);
 	return ret;
+}
+
+static int sfs_openssl_sha256(const u8 *p1, u32 l1, const u8 *p2, u32 l2,
+			      const u8 *p3, u32 l3, u8 out[32])
+{
+	return sfs_openssl_digest(EVP_sha256(), 32, p1, l1, p2, l2, p3, l3,
+				  out);
+}
+
+/* Ed25519's injected hash. */
+static int sfs_openssl_sha512(const u8 *p1, u32 l1, const u8 *p2, u32 l2,
+			      const u8 *p3, u32 l3, u8 out[64])
+{
+	return sfs_openssl_digest(EVP_sha512(), 64, p1, l1, p2, l2, p3, l3,
+				  out);
 }
 
 /* ── AES-256-ECB single block (building block for hand-rolled XTS) ───────── */
@@ -186,7 +211,7 @@ static int sfs_aes_block(EVP_CIPHER_CTX *ctx, const u8 in[16], u8 out[16])
 	return 0;
 }
 
-/* ── AES-256-XTS decrypt with IEEE-1619 CTS (docs 04 §5.3) ──────────────── */
+/* ── AES-256-XTS decrypt with IEEE-1619 CTS ──────────────── */
 
 static int sfs_openssl_xts_decrypt(const u8 key[64], const u8 iv[16],
 				   const u8 *in, u8 *out, u32 len)
@@ -197,7 +222,7 @@ static int sfs_openssl_xts_decrypt(const u8 key[64], const u8 iv[16],
 	u32 m, rem, full, i;
 	int ret = -EIO;
 
-	/* min sector length 16; sub-block input is invalid (docs 04 §5.4). */
+	/* min sector length 16; sub-block input is invalid. */
 	if (len < 16)
 		return -EINVAL;
 	if (in == NULL || out == NULL)
@@ -210,7 +235,7 @@ static int sfs_openssl_xts_decrypt(const u8 key[64], const u8 iv[16],
 		goto out;
 	}
 
-	/* key = K1‖K2 (docs 04 §5.1): K1 = key[0..32] data, K2 = key[32..64] tweak. */
+	/* key = K1‖K2: K1 = key[0..32] data, K2 = key[32..64] tweak. */
 	if (EVP_DecryptInit_ex(dctx, EVP_aes_256_ecb(), NULL, key, NULL) != 1)
 		goto out;
 	if (EVP_CIPHER_CTX_set_padding(dctx, 0) != 1)
@@ -225,7 +250,7 @@ static int sfs_openssl_xts_decrypt(const u8 key[64], const u8 iv[16],
 		memcpy(out, in, len);
 
 	/* T = E_K2(raw tweak) — always ENCRYPT, even on the decrypt path
-	 * (docs 04 §5.3, xts.rs:189). The raw HKDF tweak is the 16-byte IV. */
+	 *. The raw HKDF tweak is the 16-byte IV. */
 	memcpy(T, iv, 16);
 	ret = sfs_aes_block(tctx, T, T);
 	if (ret)
@@ -246,7 +271,7 @@ static int sfs_openssl_xts_decrypt(const u8 key[64], const u8 iv[16],
 	}
 
 	if (rem) {
-		/* Ciphertext stealing (docs 04 §5.3, xts.rs:222-258). Decrypt
+		/* Ciphertext stealing. Decrypt
 		 * swaps the tweak order vs encrypt: last block uses T_last,
 		 * partial/stolen block uses T_penult. */
 		u8 Tpen[16], Tlast[16];
@@ -289,12 +314,12 @@ out:
 	return ret;
 }
 
-/* ── AES-256-XTS encrypt with IEEE-1619 CTS (docs 04 §5.3, seal) ─────────── */
+/* ── AES-256-XTS encrypt with IEEE-1619 CTS ─────────── */
 
 /*
  * Exact inverse of sfs_openssl_xts_decrypt: data blocks run through E_K1 and
  * the ciphertext-stealing tail uses the tweak order T_penult (t1), T_last (t2)
- * — the mirror of the decrypt swap (docs 04 §5.3 / write-02 §7.2).
+ * — the mirror of the decrypt swap.
  */
 static int sfs_openssl_xts_encrypt(const u8 key[64], const u8 iv[16],
 				   const u8 *in, u8 *out, u32 len)
@@ -317,7 +342,7 @@ static int sfs_openssl_xts_encrypt(const u8 key[64], const u8 iv[16],
 		goto out;
 	}
 
-	/* key = K1‖K2 (docs 04 §5.1): K1 = key[0..32] data, K2 = key[32..64]. */
+	/* key = K1‖K2: K1 = key[0..32] data, K2 = key[32..64]. */
 	if (EVP_EncryptInit_ex(ectx, EVP_aes_256_ecb(), NULL, key, NULL) != 1)
 		goto out;
 	if (EVP_CIPHER_CTX_set_padding(ectx, 0) != 1)
@@ -330,7 +355,7 @@ static int sfs_openssl_xts_encrypt(const u8 key[64], const u8 iv[16],
 	if (out != in)
 		memcpy(out, in, len);
 
-	/* T = E_K2(raw tweak) (docs 04 §5.3, xts.rs:189). */
+	/* T = E_K2(raw tweak). */
 	memcpy(T, iv, 16);
 	ret = sfs_aes_block(tctx, T, T);
 	if (ret)
@@ -351,7 +376,7 @@ static int sfs_openssl_xts_encrypt(const u8 key[64], const u8 iv[16],
 	}
 
 	if (rem) {
-		/* Ciphertext stealing (docs 04 §5.3). Encrypt uses t1=T_penult
+		/* Ciphertext stealing. Encrypt uses t1=T_penult
 		 * for the last full block, t2=T_last for the stolen block —
 		 * the opposite order of decrypt. */
 		u8 Tpen[16], Tlast[16];
@@ -394,18 +419,18 @@ out:
 	return ret;
 }
 
-/* ── AES-256-GCM seal (docs 04 §6.2 / §7, write-02 §7.3) ─────────────────── */
+/* ── AES-256-GCM seal ─────────────────── */
 
 static int sfs_openssl_gcm_seal(const u8 key[32], const u8 nonce[12],
 				const u8 *aad, u32 aad_len,
-				const u8 *in, u32 in_len, u8 *out)
+				const u8 *in, u32 in_len, u8 *out, u8 tag[16])
 {
 	EVP_CIPHER_CTX *ctx = NULL;
 	int outl = 0;
 	int finl = 0;
 	int ret = -EIO;
 
-	if (out == NULL)
+	if (out == NULL || tag == NULL)
 		return -EINVAL;
 	if (in == NULL && in_len != 0)
 		return -EINVAL;
@@ -424,7 +449,7 @@ static int sfs_openssl_gcm_seal(const u8 key[32], const u8 nonce[12],
 	if (EVP_EncryptInit_ex(ctx, NULL, NULL, key, nonce) != 1)
 		goto out;
 
-	/* AAD before ciphertext; empty for the content path (docs 04 §6.2). */
+	/* AAD before ciphertext; empty for the content path. */
 	if (aad_len != 0 &&
 	    EVP_EncryptUpdate(ctx, NULL, &outl, aad, (int)aad_len) != 1)
 		goto out;
@@ -435,9 +460,8 @@ static int sfs_openssl_gcm_seal(const u8 key[32], const u8 nonce[12],
 	if (EVP_EncryptFinal_ex(ctx, out + outl, &finl) != 1)
 		goto out;
 
-	/* Tag at the tail: out = ct(in_len) ‖ tag(16) (docs 04 §6.2). */
 	if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG,
-				SFS_GCM_TAG_LEN, out + in_len) != 1)
+				SFS_GCM_TAG_LEN, tag) != 1)
 		goto out;
 	ret = 0;
 
@@ -446,30 +470,22 @@ out:
 	return ret;
 }
 
-/* ── AES-256-GCM open (docs 04 §6.2 / §7) ───────────────────────────────── */
+/* ── AES-256-GCM open ───────────────────────────────── */
 
 static int sfs_openssl_gcm_open(const u8 key[32], const u8 nonce[12],
 				const u8 *aad, u32 aad_len,
-				const u8 *in, u32 in_len, u8 *out)
+				const u8 *in, u32 ct_len, const u8 tag[16],
+				u8 *out)
 {
 	EVP_CIPHER_CTX *ctx = NULL;
-	const u8 *tag;
-	u32 ct_len;
 	int outl = 0;
 	int finl = 0;
 	int ret = -EIO;
 
-	/* stored blob = ct ‖ tag16; below 16 bytes it cannot even hold a tag
-	 * (docs 04 §6.2, §9). Treat as auth failure. */
-	if (in_len < SFS_GCM_TAG_LEN)
-		return -EBADMSG;
-	if (in == NULL || out == NULL)
+	if ((in == NULL && ct_len != 0) || out == NULL || tag == NULL)
 		return -EINVAL;
 	if (aad_len != 0 && aad == NULL)
 		return -EINVAL;
-
-	ct_len = in_len - SFS_GCM_TAG_LEN;
-	tag = in + ct_len;
 
 	ctx = EVP_CIPHER_CTX_new();
 	if (ctx == NULL)
@@ -477,14 +493,14 @@ static int sfs_openssl_gcm_open(const u8 key[32], const u8 nonce[12],
 
 	if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1)
 		goto out;
-	/* 12-byte nonce (docs 04 §6, §7). */
+	/* 12-byte nonce. */
 	if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN,
 				SFS_GCM_NONCE_LEN, NULL) != 1)
 		goto out;
 	if (EVP_DecryptInit_ex(ctx, NULL, NULL, key, nonce) != 1)
 		goto out;
 
-	/* AAD before ciphertext; empty for the content path (docs 04 §6.2). */
+	/* AAD before ciphertext; empty for the content path. */
 	if (aad_len != 0 &&
 	    EVP_DecryptUpdate(ctx, NULL, &outl, aad, (int)aad_len) != 1)
 		goto out;
@@ -493,7 +509,7 @@ static int sfs_openssl_gcm_open(const u8 key[32], const u8 nonce[12],
 	    EVP_DecryptUpdate(ctx, out, &outl, in, (int)ct_len) != 1)
 		goto out;
 
-	/* Set expected tag, then finalise: mismatch ⇒ -EBADMSG (docs 04 §9). */
+	/* Set expected tag, then finalise: mismatch ⇒ -EBADMSG. */
 	if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG,
 				SFS_GCM_TAG_LEN, (void *)(uintptr_t)tag) != 1)
 		goto out;
@@ -513,6 +529,8 @@ out:
 
 const struct sfs_crypto_backend sfs_openssl_backend = {
 	.hmac_sha256 = sfs_openssl_hmac_sha256,
+	.hmac_sha256_2 = sfs_openssl_hmac_sha256_2,
+	.sha256      = sfs_openssl_sha256,
 	.sha512      = sfs_openssl_sha512,
 	.xts_decrypt = sfs_openssl_xts_decrypt,
 	.gcm_open    = sfs_openssl_gcm_open,

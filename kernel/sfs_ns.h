@@ -1,29 +1,21 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * sfs namespace overlay (WS4 4.1/4.2) — the writer's PENDING key-catalog
- * mutations between commits.
+ * sfs namespace overlay: the changes of the key catalog, and the times of the
+ * directories they were made in, between two commits.
  *
- * Rust semantics being mirrored (crates/sfs-core/src/version/store.rs):
- *   Engine::remove (:3168)        — drops the key from the KEY catalog ONLY.
- *     The uuid→record IdCatalog entry, the record chain and its blocks stay
- *     allocated (unlink-not-purge, D-13): orphan history. No tombstone.
- *   Engine::rename (:3010)        — put new key → uuid, remove old key.
- *     uuid stable (D-18); IdCatalog/records/meta untouched.
- *   Engine::rename_prefix (:3099) — O(n) rewrite of the exact key + every
- *     `old + '/' + rest` child (never the byte-prefix trap: '/ab' does not
- *     move with '/a'); one atomic publish.
+ *   remove — the key goes from the KEY catalog. The unit, its record chain and
+ *     its blocks stay: without another name it becomes a tombstone.
+ *   rename — the new key gets the uuid, the old one goes; the uuid is stable.
+ *   rename of a directory — the same for its key and every key below it (an
+ *     old key + '/' + rest, so '/ab' does not move with '/a').
  *
- * The kernel folds these into its commit: the full-set trie rebuild simply
- * does not seed keys in `removed` and additionally seeds every `added`
- * (key → uuid) pair. Between the op and the commit the overlay also answers
- * lookups/readdir so the mount stays POSIX-coherent with itself.
+ * sfs_nscommit.h folds this into a commit. Until then the overlay also answers
+ * lookups and readdir, so a mount agrees with itself.
  *
- * Both arrays are kept sorted by raw key bytes (memcmp order — the same
- * order the catalog trie scans yield), so lookups are O(log n) and readdir
- * can merge `added` into the sorted trie scan. An `add` supersedes a
- * `remove` of the same key and vice versa (last op wins), while a removal
- * is ALWAYS recorded (a rename target that also exists on disk must drop
- * its old on-disk key).
+ * All arrays are sorted by raw bytes (the order of a catalog scan): lookups are
+ * O(log n), and readdir merges `added` into the scan. An `add` supersedes a
+ * `remove` of the same key and vice versa, but a removal is ALWAYS recorded (a
+ * replaced rename target may be on disk too).
  *
  * Pure portable code (kernel + userspace harness); the caller provides
  * locking.
@@ -39,11 +31,20 @@ struct sfs_ns_key {
 	u8 uuid[SFS_UUID_LEN];   /* meaningful for `added` entries only */
 };
 
+/* When an entry of a directory was added or removed last. */
+struct sfs_ns_time {
+	u8  dir[SFS_UUID_LEN];	/* sfs_root_parent for the root */
+	s64 secs;
+	u32 nsec;
+};
+
 struct sfs_ns {
 	struct sfs_ns_key *removed;
 	u32 removed_n, removed_cap;
 	struct sfs_ns_key *added;
 	u32 added_n, added_cap;
+	struct sfs_ns_time *times;
+	u32 times_n, times_cap;
 };
 
 /* sfs_ns_lookup results. */
@@ -65,6 +66,10 @@ int sfs_ns_remove(struct sfs_ns *ns, const u8 *key, u32 len);
 int sfs_ns_add(struct sfs_ns *ns, const u8 *key, u32 len,
 	       const u8 uuid[SFS_UUID_LEN]);
 
+/* Both in one: `from` is gone, `to` maps to uuid. On -ENOMEM neither. */
+int sfs_ns_move(struct sfs_ns *ns, const u8 *from, u32 from_len, const u8 *to,
+		u32 to_len, const u8 uuid[SFS_UUID_LEN]);
+
 /* Overlay state of `key`: SFS_NS_ADDED (uuid_out filled if non-NULL),
  * SFS_NS_REMOVED, or SFS_NS_NONE (fall through to the on-disk catalog). */
 int sfs_ns_lookup(const struct sfs_ns *ns, const u8 *key, u32 len,
@@ -76,6 +81,14 @@ int sfs_ns_is_removed(const struct sfs_ns *ns, const u8 *key, u32 len);
 /* Erase a pending `added` entry without recording a removal (rollback of a
  * half-applied rename). No-op when absent. */
 void sfs_ns_forget_added(struct sfs_ns *ns, const u8 *key, u32 len);
+
+/* An entry of `dir` was added or removed at this time. An earlier time than the
+ * noted one changes nothing. 0 or -ENOMEM. */
+int sfs_ns_touch(struct sfs_ns *ns, const u8 dir[SFS_UUID_LEN], s64 secs,
+		 u32 nsec);
+/* The noted time of `dir`, or NULL. */
+const struct sfs_ns_time *sfs_ns_time_of(const struct sfs_ns *ns,
+					 const u8 dir[SFS_UUID_LEN]);
 
 /* Index of the first `added` entry with key >= (pfx,len); entries are
  * sorted, so iterating from here while sfs_ns_added_at(i) still starts
@@ -94,8 +107,8 @@ int sfs_ns_added_has_prefix(const struct sfs_ns *ns, const u8 *pfx, u32 len);
  * Commit protocol: the commit deep-copies the live overlay (`snapshot`),
  * seeds the new catalogs from the copy WITHOUT holding the overlay lock,
  * and — only after the header published — erases exactly the consumed
- * entries from the live overlay (`consume`; an added entry is only erased
- * when its uuid still matches, so ops accepted DURING the commit survive
+ * entries from the live overlay (`consume`; an added entry or a time is only
+ * erased when it is still the same, so ops accepted DURING the commit survive
  * for the next one). A failed commit touches nothing: the overlay simply
  * stays pending.
  */

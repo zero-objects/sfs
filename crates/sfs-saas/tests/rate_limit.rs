@@ -1,11 +1,13 @@
-//! Phase 6 Task 9 — rate-limiting integration tests.
+//! Rate-limiting integration tests.
 //!
 //! Verifies:
 //!
 //! - Auth endpoints return 429 after the per-IP burst is exhausted.
 //! - The token bucket refills over time (a brief sleep lets requests through again).
-//! - Transport endpoints rate-limit per account; account A's exhausted bucket does
-//!   NOT affect account B.
+//! - Bearer-authenticated account endpoints rate-limit per account; account A's
+//!   exhausted bucket does NOT affect account B.
+//! - Requests with a recovery-scoped token are exempt from the per-account
+//!   limit.
 //!
 //! Tests use tiny rate limits (`burst=2, 2/min`) so the bucket drains in two
 //! requests and we don't wait minutes for refill tests.
@@ -18,7 +20,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use sfs_saas::config::RateLimiterConfig;
 use sfs_saas::server::{self, ServerHandle};
-use sfs_saas::store::EngineStore;
+use sfs_saas::account::AccountStore;
 use sfs_saas::srp;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -56,7 +58,7 @@ struct RateLimitedService {
 }
 
 impl RateLimitedService {
-    fn start(store: EngineStore, rate_cfg: RateLimiterConfig) -> Self {
+    fn start(store: AccountStore, rate_cfg: RateLimiterConfig) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -75,7 +77,6 @@ impl RateLimitedService {
                 store, cert_der, key_der, 3600,
                 "127.0.0.1:0".parse().unwrap(),
                 rate_cfg,
-                false,
                 sfs_saas::config::RuntimeOptions::default(),
             ))
             .expect("serve_tls_with_config");
@@ -111,13 +112,22 @@ impl Drop for RateLimitedService {
 
 const PASSWORD: &str = "test-rate-limit-password";
 
-/// Register an account and return an authenticated bearer token.
+/// Register an account (with a wrapped-key blob, so `GET /v1/wrapped` answers
+/// 200) and return an authenticated bearer token.
 fn register_and_get_token(base_url: &str, cert_der: &[u8], account: &str) -> String {
     let salt_hex = "beef0001";
     let x = srp::compute_x(salt_hex, account, PASSWORD);
     let verifier = srp::compute_verifier(&x);
-    sfs_saas::net::NetTransport::register(base_url, cert_der, account, salt_hex, &verifier, None)
-        .expect("register");
+    let wrapped: &[u8] = b"opaque-wrapped-root-key-blob";
+    sfs_saas::net::NetTransport::register(
+        base_url,
+        cert_der,
+        account,
+        salt_hex,
+        &verifier,
+        Some(wrapped),
+    )
+    .expect("register");
     let t = sfs_saas::net::NetTransport::login(base_url, cert_der, account, PASSWORD)
         .expect("login");
     t.token().to_owned()
@@ -132,7 +142,7 @@ fn register_and_get_token(base_url: &str, cert_der: &[u8], account: &str) -> Str
 #[test]
 fn auth_rate_limit_429() {
     let tmp = TempDir::new("auth-rl");
-    let store = EngineStore::open(tmp.path(), &sfs_saas::config::AtRest::None)
+    let store = AccountStore::open(tmp.path(), &sfs_saas::config::AtRest::None)
         .expect("open store");
 
     // Very tiny rate limit: 2 tokens/min, burst=2.
@@ -195,7 +205,7 @@ fn auth_rate_limit_429() {
 #[test]
 fn rate_limit_refills() {
     let tmp = TempDir::new("rl-refill");
-    let store = EngineStore::open(tmp.path(), &sfs_saas::config::AtRest::None)
+    let store = AccountStore::open(tmp.path(), &sfs_saas::config::AtRest::None)
         .expect("open store");
 
     // 60 tokens/min (= 1/sec), burst=2.  After 2 seconds, the bucket refills ~2 tokens.
@@ -235,13 +245,14 @@ fn rate_limit_refills() {
     );
 }
 
-// ── Test 3: transport rate limit is per-account (accounts don't affect each other)
+// ── Test 3: per-account rate limit (accounts don't affect each other) ────────
 
-/// Exhaust the transport bucket for account A; verify account B is still allowed.
+/// Exhaust the per-account bucket for account A on the account route
+/// `GET /v1/wrapped`; verify account B is still allowed.
 #[test]
 fn transport_rate_limit_per_account() {
     let tmp = TempDir::new("rl-transport");
-    let store = EngineStore::open(tmp.path(), &sfs_saas::config::AtRest::None)
+    let store = AccountStore::open(tmp.path(), &sfs_saas::config::AtRest::None)
         .expect("open store");
 
     // Tiny transport burst (3) so we can exhaust A quickly.
@@ -259,23 +270,23 @@ fn transport_rate_limit_per_account() {
     let token_a = register_and_get_token(svc.base_url(), svc.cert_der(), "account_a");
     let token_b = register_and_get_token(svc.base_url(), svc.cert_der(), "account_b");
 
-    // Use the /v1/units endpoint as a cheap authenticated transport request.
-    let units_url = format!("{}/v1/units", svc.base_url());
+    // Use the account route GET /v1/wrapped as a cheap authenticated request.
+    let wrapped_url = format!("{}/v1/wrapped", svc.base_url());
 
     let authed_get = |token: &str| {
         client
-            .get(&units_url)
+            .get(&wrapped_url)
             .header("Authorization", format!("Bearer {token}"))
             .send()
             .expect("request")
     };
 
-    // Exhaust account A's transport bucket (burst=3).
+    // Exhaust account A's bucket (burst=3).
     for _ in 0..3 {
         let resp = authed_get(&token_a);
-        assert_ne!(
+        assert_eq!(
             resp.status(),
-            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::OK,
             "A should be allowed while bucket has tokens"
         );
     }
@@ -287,12 +298,123 @@ fn transport_rate_limit_per_account() {
         "account A should be rate-limited after burst exhausted"
     );
 
-    // Account B's bucket is separate and still full — must NOT be 429.
+    // Account B's bucket is separate and still full — must be served.
     let b_allowed = authed_get(&token_b);
-    assert_ne!(
+    assert_eq!(
         b_allowed.status(),
-        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::OK,
         "account B should NOT be affected by account A's exhausted bucket"
+    );
+}
+
+// ── Test 3b: recovery-scoped requests are exempt from the per-account limit ──
+
+/// The per-account bucket applies to password-scoped tokens only.  Drain
+/// the account's bucket with password-token requests (→ 429); a recovery-scoped
+/// token for the same account must still read the recovery blob (200), so a
+/// holder of a password token cannot lock the recovery flow out.
+#[test]
+fn recovery_scope_not_rate_limited() {
+    let tmp = TempDir::new("rl-recovery-scope");
+    let store = AccountStore::open(tmp.path(), &sfs_saas::config::AtRest::None)
+        .expect("open store");
+
+    // Tiny per-account burst (3) with a slow refill (1/min, so no token comes
+    // back during the test); auth limit generous so the SRP steps of the
+    // password and recovery logins are never rate-limited.
+    let rate_cfg = RateLimiterConfig {
+        auth_per_min: 600.0,
+        auth_burst: 200,
+        transport_per_min: 1.0,
+        transport_burst: 3,
+    };
+    let svc = RateLimitedService::start(store, rate_cfg);
+    let client = svc.reqwest_client();
+    let account = "account_rec";
+
+    // Register + password login.
+    let salt_hex = "beef0002";
+    let x = srp::compute_x(salt_hex, account, PASSWORD);
+    let verifier = srp::compute_verifier(&x);
+    let wrapped: &[u8] = b"opaque-wrapped-root-key-blob";
+    sfs_saas::net::NetTransport::register(
+        svc.base_url(),
+        svc.cert_der(),
+        account,
+        salt_hex,
+        &verifier,
+        Some(wrapped),
+    )
+    .expect("register");
+    let t = sfs_saas::net::NetTransport::login(svc.base_url(), svc.cert_der(), account, PASSWORD)
+        .expect("login");
+
+    // Configure recovery (two password-scoped requests: consume 2 of 3 tokens).
+    let recovery_code = sfs_saas::recovery::generate_recovery_code();
+    let rec_salt_hex = "beef0003";
+    let rec_x = srp::compute_x(rec_salt_hex, account, &recovery_code);
+    let rec_verifier = srp::compute_verifier(&rec_x);
+    t.put_recovery_credential(rec_salt_hex, &rec_verifier)
+        .expect("PUT /v1/recovery-credential");
+    let recovery_blob = b"opaque-recovery-blob".to_vec();
+    t.put_recovery_blob(recovery_blob.clone())
+        .expect("PUT /v1/recovery");
+
+    // Drain the rest of the bucket with password-token requests until 429.
+    let wrapped_url = format!("{}/v1/wrapped", svc.base_url());
+    let mut saw_429 = false;
+    for _ in 0..10 {
+        let status = client
+            .get(&wrapped_url)
+            .bearer_auth(t.token())
+            .send()
+            .expect("request")
+            .status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::OK, "password-token request before 429");
+    }
+    assert!(saw_429, "the account's bucket must be exhausted by password-token requests");
+
+    // Recovery login (per-IP-limited SRP steps only) → recovery-scoped token.
+    let t_rec = sfs_saas::net::NetTransport::recovery_login(
+        svc.base_url(),
+        svc.cert_der(),
+        account,
+        &recovery_code,
+    )
+    .expect("recovery login");
+
+    // The recovery-scoped read is exempt from the exhausted per-account bucket.
+    let recovery_url = format!("{}/v1/recovery", svc.base_url());
+    let resp = client
+        .get(&recovery_url)
+        .bearer_auth(t_rec.token())
+        .send()
+        .expect("GET /v1/recovery (recovery token)");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "a recovery-scoped GET /v1/recovery must not be rate-limited by the account bucket"
+    );
+    assert_eq!(
+        resp.bytes().expect("recovery body").to_vec(),
+        recovery_blob,
+        "recovery-scoped read returns the stored blob"
+    );
+
+    // The same route with the password token is still limited (scope decides).
+    let resp = client
+        .get(&recovery_url)
+        .bearer_auth(t.token())
+        .send()
+        .expect("GET /v1/recovery (password token)");
+    assert_eq!(
+        resp.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a password-scoped GET /v1/recovery stays rate-limited"
     );
 }
 

@@ -1,11 +1,11 @@
-//! Task 7 — real-mount E2E (Windows / WinFsp).
+//! Real-mount E2E (Windows / WinFsp).
 //!
 //! Mounts a real sfs container through WinFsp and drives it with ordinary
 //! `std::fs` operations — the same shape as the Unix E2E
 //! (`e2e_mount_unix.rs`) — then unmounts, remounts, and checks persistence.
 //!
 //! Gated on `all(windows, feature = "winfsp")`, so it compiles to nothing
-//! elsewhere.  Running it needs WinFsp installed at runtime (the glr2 CI runner
+//! elsewhere.  Running it needs WinFsp installed at runtime (the Windows runner of the CI
 //! has it via `choco install winfsp`).
 //!
 //! ```text
@@ -74,7 +74,7 @@ fn e2e_mount_real_filesystem_roundtrip_windows() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let container = tmp.path().join("test.sfs");
 
-    // ── Phase 1: mount a fresh container, exercise real filesystem ops ───────
+    // ── mount a fresh container, exercise real filesystem ops ────────────────
     {
         let (target, mp) = free_drive();
         let adapter = FsAdapter::create(&container, 0, 0).expect("create container");
@@ -116,7 +116,7 @@ fn e2e_mount_real_filesystem_roundtrip_windows() {
     // Give WinFsp a moment to fully tear down and release the container file.
     sleep(Duration::from_millis(500));
 
-    // ── Phase 2: remount the same container, verify persistence ──────────────
+    // ── remount the same container, verify persistence ───────────────────────
     {
         let (target, mp) = free_drive();
         let adapter = FsAdapter::open(&container, 0, 0).expect("reopen container");

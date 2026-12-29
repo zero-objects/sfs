@@ -52,6 +52,11 @@ struct Args {
     container: String,
     mountpoint: String,
     readonly: bool,
+    /// Give back the space nothing needs any more before mounting.
+    gc: bool,
+    /// Let other users use the mount.
+    #[cfg_attr(windows, allow(dead_code))]
+    allow_other: bool,
     /// Content cipher for a freshly-created container: `none`, `gcm`, or `xts`.
     /// Ignored when the container already exists (its cipher is fixed at create).
     /// `None` here means "default" (GCM).
@@ -79,16 +84,28 @@ enum Parsed {
     Args(Args),
     /// `-h`/`--help` was requested — print usage to stdout, exit success.
     Help,
+    /// `-V`/`--version`.
+    Version,
     /// Malformed arguments — print `msg` to stderr, then usage, exit failure.
     Bad(String),
 }
 
 const USAGE: &str = "\
-Usage: sfs-mount <container> <mountpoint> [--readonly] [--cipher none|gcm|xts] <KEY SOURCE>
+Usage: sfs-mount <container> <mountpoint> [--readonly] [--gc] [--allow-other]
+                 [--cipher none|gcm|xts] <KEY SOURCE>
+       sfs-mount --version
 
   <container>       Path to the sfs container file (created if absent).
   <mountpoint>      Existing empty directory to mount the filesystem at.
   --readonly        Mount in read-only mode (optional, also -r).
+  --gc              First give back the space of old versions and of files
+                    removed more than 30 days ago (as `sfs gc` does).
+                    Without it a mount uses the space of old versions again
+                    that the retention strategy keeps no longer; the
+                    container does not get smaller.
+  --allow-other     Let other users use the mount, as far as the modes of the
+                    files let them (as root, or with `user_allow_other` in
+                    /etc/fuse.conf; not on Windows).
   --cipher <suite>  Content cipher for a NEW container: none|gcm|xts
                     (default gcm).  Ignored if the container already exists.
 
@@ -115,6 +132,8 @@ Unmount with Ctrl-C, or `fusermount3 -u <mountpoint>` from another shell.";
 fn parse_from(argv: &[String]) -> Parsed {
     let mut positionals: Vec<String> = Vec::new();
     let mut readonly = false;
+    let mut gc = false;
+    let mut allow_other = false;
     let mut cipher: Option<String> = None;
     let mut key_file: Option<String> = None;
     let mut password = false;
@@ -125,7 +144,10 @@ fn parse_from(argv: &[String]) -> Parsed {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--readonly" | "-r" => readonly = true,
+            "--gc" => gc = true,
+            "--allow-other" => allow_other = true,
             "-h" | "--help" => return Parsed::Help,
+            "-V" | "--version" => return Parsed::Version,
             "--sign-key-file" => match iter.next() {
                 Some(v) => sign_key_file = Some(v.clone()),
                 None => return Parsed::Bad("--sign-key-file needs a path".into()),
@@ -201,6 +223,8 @@ fn parse_from(argv: &[String]) -> Parsed {
         container: positionals[0].clone(),
         mountpoint: positionals[1].clone(),
         readonly,
+        gc,
+        allow_other,
         cipher,
         key_source,
         sign_source,
@@ -224,6 +248,10 @@ fn main() -> ExitCode {
         Parsed::Args(args) => run(args),
         Parsed::Help => {
             println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Parsed::Version => {
+            println!("sfs-mount {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Parsed::Bad(msg) => {
@@ -300,12 +328,21 @@ fn resolve_key(
     }
 }
 
+/// `--gc`.  A run that fails changes nothing; the container is mounted anyway.
+#[cfg(any(all(unix, feature = "fuse"), all(windows, feature = "winfsp")))]
+fn gc(adapter: &sfs_mount::FsAdapter) {
+    match adapter.gc() {
+        Ok(r) => println!("sfs-mount: gc: {} → {} bytes ({} free inside)", r.len_before, r.len_after, r.reusable_bytes),
+        Err(e) => eprintln!("sfs-mount: gc: {e}; mounting without it"),
+    }
+}
+
 /// Real mount path — only when compiled for Unix with the `fuse` feature.
 #[cfg(all(unix, feature = "fuse"))]
 fn run(args: Args) -> ExitCode {
     use std::path::Path;
     use std::sync::mpsc;
-    use sfs_mount::fuse_unix::spawn_mount_unix;
+    use sfs_mount::fuse_unix::{mount_owner, spawn_mount_unix_for};
     use sfs_mount::FsAdapter;
 
     let container = Path::new(&args.container);
@@ -329,9 +366,10 @@ fn run(args: Args) -> ExitCode {
     };
     let root_key = resolved.key;
 
-    // Open an existing container, or create a fresh one.  The root entry is
-    // owned by uid/gid 0 by default; per-operation ownership comes from each
-    // FUSE request.
+    // Open an existing container, or create a fresh one.  The mount
+    // root belongs to the mounting user; a new entry belongs to the user of
+    // its FUSE request.
+    let (uid, gid) = mount_owner();
     let adapter = if creating {
         let cipher = args.cipher.as_deref().unwrap_or("gcm");
         eprintln!(
@@ -341,7 +379,7 @@ fn run(args: Args) -> ExitCode {
         // A --password create stamps its Argon2id salt into the header (v12,
         // D8c); other key sources leave the field zero/inert.
         let salt = resolved.create_salt.unwrap_or([0u8; 16]);
-        FsAdapter::create_with_cipher_key_and_salt(container, 0, 0, cipher, root_key, salt)
+        FsAdapter::create_with_cipher_key_and_salt(container, uid, gid, cipher, root_key, salt)
     } else {
         if args.cipher.is_some() {
             eprintln!(
@@ -356,7 +394,7 @@ fn run(args: Args) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        FsAdapter::open_with_key_and_sign(container, 0, 0, root_key, sign_seed)
+        FsAdapter::open_with_key_and_sign(container, uid, gid, root_key, sign_seed)
     };
     let adapter = match adapter {
         Ok(a) => a,
@@ -365,11 +403,14 @@ fn run(args: Args) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.gc && !args.readonly {
+        gc(&adapter);
+    }
 
     // Mount in the background so we can wait for a termination signal, then
     // unmount and join the session thread (the fuser blocking mount does not
     // return on SIGINT/SIGTERM by itself).
-    let session = match spawn_mount_unix(adapter, mountpoint, args.readonly) {
+    let session = match spawn_mount_unix_for(adapter, mountpoint, args.readonly, args.allow_other) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sfs-mount: mount failed: {e}");
@@ -422,9 +463,8 @@ fn run(args: Args) -> ExitCode {
     // Drop-join, so a bare drop only unmounts and DETACHES the FS thread.  The
     // durability point (FsAdapter::drop → commit of the open write batch) runs
     // on that thread; exiting main before joining it races process death
-    // against the commit and loses staged writes (write-26 finding,
-    // scripts/fuse-sigterm-flush-repro.sh).  Joining first guarantees the
-    // commit finished before the process exits.
+    // against the commit and loses staged writes.  Joining first
+    // guarantees the commit finished before the process exits.
     let finish_result = if externally_unmounted {
         session.join()
     } else {
@@ -493,6 +533,9 @@ fn run(args: Args) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.gc && !args.readonly {
+        gc(&adapter);
+    }
     if args.readonly {
         eprintln!("sfs-mount: note: --readonly is not yet enforced on the WinFsp binding");
     }
@@ -532,11 +575,13 @@ fn run(args: Args) -> ExitCode {
         container,
         mountpoint,
         readonly,
+        gc,
+        allow_other,
         cipher,
         key_source,
         sign_source,
     } = args;
-    let _ = (container, mountpoint, readonly, cipher, key_source, sign_source);
+    let _ = (container, mountpoint, readonly, gc, allow_other, cipher, key_source, sign_source);
     eprintln!(
         "sfs-mount: this binary was built without a mount binding.\n\
          Rebuild with: cargo build -p zero-sfs-mount --features fuse    (Linux/macOS)\n\
@@ -570,6 +615,16 @@ mod tests {
                 assert_eq!(a.mountpoint, "/mnt");
             }
             _ => panic!("expected Args"),
+        }
+    }
+
+    #[test]
+    fn gc_parses_and_defaults_to_off() {
+        for (argv, want) in [(&["c.sfs", "/mnt", "--insecure-test-key"][..], false), (&["c.sfs", "/mnt", "--gc", "--insecure-test-key"][..], true)] {
+            match parse_from(&v(argv)) {
+                Parsed::Args(a) => assert_eq!(a.gc, want),
+                _ => panic!("expected Args"),
+            }
         }
     }
 
@@ -666,6 +721,7 @@ mod tests {
     #[test]
     fn help_flag() {
         assert!(matches!(parse_from(&v(&["--help"])), Parsed::Help));
+        assert!(matches!(parse_from(&v(&["--version"])), Parsed::Version));
     }
 
     #[test]

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sfs ATTR codec (meta-stream plaintext) — v1/v2. docs 03 §7,
- * crates/sfs-mount/src/attr.rs. Self-describing record; CRC32 over all but the
- * last 4 bytes. Decode order: magic → version → CRC → fields.
+ * sfs ATTR codec (meta-stream plaintext), versions 1 to 3 (attr.rs of the Rust
+ * engine). Self-describing record; CRC32 over all but the last 4 bytes. Decode order: magic → version → CRC → fields.
  *
  * kind: 0=File, 1=Dir, 2=Symlink. The symlink TARGET is not read here — the
- * mount writer stores it in the CONTENT stream (docs 03 §7.3).
+ * mount writer stores it in the CONTENT stream.
  */
 #include "sfs_format.h"
 #include "sfs_encode.h"   /* sfs_put16/32/64 for the v3 re-encode path */
@@ -24,8 +23,8 @@
 /*
  * Parse an ATTR record. On success fills *out and *kind_out (0/1/2), returns 0.
  * On any structural/CRC error returns a negative value AND leaves out/kind_out
- * untouched — the caller applies default synthesis (Availability > Integrity,
- * docs 03 §7.2), which needs to know content-stream presence and so lives in
+ * untouched — the caller applies default synthesis (Availability > Integrity),
+ * which needs to know content-stream presence and so lives in
  * the caller, not here.
  */
 int sfs_xattr_validate(const u8 *raw, u32 len);

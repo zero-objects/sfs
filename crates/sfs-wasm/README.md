@@ -1,4 +1,4 @@
-# sfs-wasm — WASM adapter for sfs-core (Schritt 1: READ, Schritt 2: WRITE)
+# sfs-wasm — WASM adapter for sfs-core (read and write)
 
 Opens, **creates and writes** sfs container images in JS/Browser. Supports the
 content ciphers `none` / `xts` / `gcm`, password (Argon2id) containers, and
@@ -77,22 +77,17 @@ RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \
   cargo build -p zero-sfs-wasm --target wasm32-unknown-unknown
 ```
 
-## Browser smoke test (sketch — not yet implemented)
+## Browser test
 
-```js
-import init, { SfsReader } from "./pkg/sfs_wasm.js";
-await init();
-const bytes = new Uint8Array(await (await fetch("demo.sfs")).arrayBuffer());
-const r = SfsReader.openWithPassword(bytes, "correct horse battery staple");
-console.log(r.list("/"));                 // ["/big.bin", "/small", ...]
-const data = r.read("/big.bin");          // Uint8Array
+```sh
+cargo install wasm-bindgen-cli --version <the version in Cargo.lock>
+python3 crates/sfs-wasm/tests/browser/run.py            # or: run.py chrome, run.py firefox
 ```
 
-`wasm-pack test --headless --firefox` (with `wasm-bindgen-test`) is the intended
-in-browser harness; it is left for a follow-up. It requires the same
-`--cfg getrandom_backend="wasm_js"` flag (already in `.cargo/config.toml`) so the
-write path's `crypto.getRandomValues` is available at runtime. The native suite
-below covers the read and write logic.
+Builds the package and opens `tests/browser/index.html` in Chrome and Firefox
+without a window. The page makes containers in every cipher, with a password and
+signed, keeps them in IndexedDB, opens them again and compares what it reads. It
+also checks that another key, another password and a changed byte are refused.
 
 ## Native tests (read + write verification)
 
@@ -111,7 +106,7 @@ calls `SfsWriter` makes — create → `writeFile` (incl. a ≥4-fragment file) 
 signed container (create_signed → write → snapshot → reopen verify + read, and a
 byte-flip tamper that fails closed), a RAM password round-trip and `truncate`.
 
-## Schritt 2 scope
+## Scope of the write surface
 
 `SfsWriter` covers create / write / mkdir / truncate / sign / snapshot in RAM.
 Not exposed: the version/commit history (`commit`), Writer-Set membership

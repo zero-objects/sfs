@@ -1,15 +1,14 @@
-//! Tests für `Engine::seal_to_fit()` — das Verkleinern eines Containers auf
-//! den tatsächlich belegten Inhalt (Grundlage von `sfs-pack`).
+//! Tests for `Engine::seal_to_fit()`, which cuts a container to what it holds
+//! (used by `sfs-pack`).
 
 use sfs_core::container::alloc::round_up_to_block;
 use sfs_core::container::backend::BASE_BLOCK;
 use sfs_core::version::store::Engine;
 use tempfile::tempdir;
 
-/// Ein frisch beschriebener Container hat allocator-Slack (exponentielles
-/// `grow_for`), also `container_len() > round_up(live_hwm)`.  Nach
-/// `seal_to_fit()` gilt `container_len() == round_up(live_hwm)`; der Inhalt
-/// liest byte-identisch zurück und ein Remount gelingt ohne Fehler.
+/// A container just written to has slack (`grow_for` grows exponentially):
+/// `container_len() > round_up(live_hwm)`.  After `seal_to_fit()` the two are
+/// equal, the content reads as before, and the container opens again.
 #[test]
 fn seal_to_fit_shrinks_and_content_survives_remount() {
     let dir = tempdir().unwrap();
@@ -25,55 +24,66 @@ fn seal_to_fit_shrinks_and_content_survives_remount() {
         eng.create_unit("/b.bin").unwrap();
         eng.write("/b.bin", 0, &payload_b).unwrap();
 
+        // The container needs slack for the test.  Whether the two units leave
+        // some depends on how full the last `grow_for` step is (format v13
+        // adds the change-set trie); add small units until it grows again.
+        for i in 0..16 {
+            if eng.container_len() > round_up_to_block(eng.alloc_live_hwm()) {
+                break;
+            }
+            let pad = format!("/pad{i}");
+            eng.create_unit(&pad).unwrap();
+            eng.write(&pad, 0, &[0x5a; 512]).unwrap();
+        }
         let live_hwm = eng.alloc_live_hwm();
         let want = round_up_to_block(live_hwm);
         let before = eng.container_len();
         assert!(
             before > want,
-            "Vorbedingung: Slack erwartet, before={before} want={want}"
+            "the test needs slack: before={before} want={want}"
         );
-        // Eviction-Tail muss bei frischem Pack leer sein.
-        assert_eq!(eng.alloc_tail_low(), before, "frischer Pack: Tail leer");
+        // Nothing is in the eviction tail yet.
+        assert_eq!(eng.alloc_tail_low(), before, "the tail is empty");
 
         let sealed = eng.seal_to_fit().unwrap();
-        assert_eq!(sealed, want, "seal_to_fit gibt round_up(live_hwm) zurueck");
+        assert_eq!(sealed, want, "seal_to_fit returns round_up(live_hwm)");
         assert_eq!(
             eng.container_len(),
             want,
-            "nach seal_to_fit == round_up(live_hwm)"
+            "after seal_to_fit"
         );
-        assert_eq!(want % BASE_BLOCK as u64, 0, "Ergebnis block-aligned");
+        assert_eq!(want % BASE_BLOCK as u64, 0, "block-aligned");
         want
     };
 
-    // Reopen (Remount) ohne Fehler + Inhalt byte-identisch.
+    // Opened again: same content.
     {
         let eng = Engine::open(&path).unwrap();
         assert_eq!(
             eng.container_len(),
             hwm_block,
-            "reopen sieht die verkleinerte Groesse"
+            "the size after a reopen"
         );
         let got_a = eng.read_at("/a/data.bin", 0, payload_a.len()).unwrap();
-        assert_eq!(got_a, payload_a, "/a/data.bin byte-identisch nach reopen");
+        assert_eq!(got_a, payload_a, "/a/data.bin after a reopen");
         let got_b = eng.read_at("/b.bin", 0, payload_b.len()).unwrap();
-        assert_eq!(got_b, payload_b, "/b.bin byte-identisch nach reopen");
+        assert_eq!(got_b, payload_b, "/b.bin after a reopen");
     }
 
-    // Zweiter Remount: tail_low == EOF, kein Recovery-Scan-Fehler.
+    // And once more: the tail begins at the end of the file.
     {
         let eng = Engine::open(&path).unwrap();
         assert_eq!(eng.container_len(), hwm_block);
         assert_eq!(
             eng.alloc_tail_low(),
             hwm_block,
-            "tail_low mit-committet: zeigt auf neues EOF, nicht darueber"
+            "tail_low is committed with the new size"
         );
     }
 }
 
-/// `seal_to_fit()` verweigert die Arbeit, wenn oberhalb des Live-HWM ein
-/// belegter Eviction-Tail-Block liegt (statt Daten zu zerstoeren).
+/// `seal_to_fit()` refuses when a block of the eviction tail is in use above
+/// the live content.
 #[test]
 fn seal_to_fit_refuses_when_tail_occupied() {
     let dir = tempdir().unwrap();
@@ -81,8 +91,7 @@ fn seal_to_fit_refuses_when_tail_occupied() {
 
     let mut eng = Engine::create(&path).unwrap();
     eng.create_unit("/f").unwrap();
-    // Wiederholtes In-Place-Overwrite auf einem fixed-size Container erzeugt
-    // Eviction-Tail-Blöcke (superseded Undo-Images) oberhalb des Live-HWM.
+    // Overwriting in place puts the replaced blocks into the tail.
     eng.write("/f", 0, &vec![1u8; 4096]).unwrap();
     for i in 0..8 {
         eng.write("/f", 0, &vec![(i as u8) + 2; 4096]).unwrap();
@@ -90,6 +99,6 @@ fn seal_to_fit_refuses_when_tail_occupied() {
 
     if eng.alloc_tail_low() < eng.container_len() {
         let err = eng.seal_to_fit();
-        assert!(err.is_err(), "belegter Tail: seal_to_fit muss Fehler liefern");
+        assert!(err.is_err(), "seal_to_fit with a tail in use");
     }
 }

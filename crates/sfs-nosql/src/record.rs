@@ -1,4 +1,4 @@
-//! Record model + content codec (Phase 8.3 · task 8-3).
+//! Record model + content codec.
 //!
 //! A record is a flat `property -> Value` map with a store name and a 16-byte
 //! primary key.  It is serialized (serde-free) as the **content** of a KV unit;

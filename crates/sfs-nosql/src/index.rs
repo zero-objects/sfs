@@ -1,9 +1,9 @@
-//! Secondary index `(store, property, value) -> {pk}` (Phase 8.3 · task 8-5).
+//! Secondary index `(store, property, value) -> {pk}`.
 //!
 //! Each distinct `(store, property, value)` maps to an index unit at
 //! `.db/_idx/<hash128(store)>/<hash128(property)>/<order_key(value)>` whose
 //! content is the set of primary keys carrying that value.  The value segment is
-//! an **order-preserving** encoding (see [`order_key`]) rendered as hex, so a
+//! an **order-preserving** encoding (see `order_key`) rendered as hex, so a
 //! prefix scan of a property's index returns entries in ascending value order —
 //! giving both equality lookups (exact path) and range queries (sorted scan)
 //! from one structure.
@@ -115,7 +115,8 @@ pub(crate) fn decode_pks(buf: &[u8]) -> Vec<[u8; 16]> {
         return Vec::new();
     }
     let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    let mut out = Vec::with_capacity(count);
+    // The count comes with the synced content: reserve what is there at most.
+    let mut out = Vec::with_capacity(count.min(buf.len() / 16));
     let mut p = 4;
     for _ in 0..count {
         let Some(chunk) = buf.get(p..p + 16) else { break };

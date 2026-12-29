@@ -39,9 +39,11 @@
 //! reader without sealed-archive support sees a corrupt catalog root and fails
 //! closed.
 //!
-//! Unit records and content fragments use the regular sfs encodings
-//! ([`UnitRecord`], the GCM content suite), so the engine's existing read path
-//! decrypts and verifies them unchanged.
+//! Unit records and content fragments use the sfs encodings of format v12
+//! (records in the layout before v14, [`crate::alt::record`], written by
+//! `crate::alt::record::encode`; content fragments under the GCM suite with
+//! the tag in the block), so the engine's read path decrypts and verifies
+//! them as it reads any record before v14 ([`crate::unit::UnitRecord::decode`]).
 //!
 //! # Nonces
 //!
@@ -114,17 +116,17 @@ use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom, Write};
 
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 use crate::block::{derive_fragsize_exp, FRAGSIZE_FLOOR_EXP};
 use crate::container::backend::{Backend, BASE_BLOCK};
-use crate::container::header::{
-    CatalogRoots, ContainerHeader, ContainerParams, SignMode, FORMAT_VERSION, MAGIC,
-};
+use crate::alt::header::FORMAT_VERSION_V12;
+use crate::container::header::{CatalogRoots, ContainerHeader, ContainerParams, SignMode, MAGIC};
 use crate::container::segment::BlockLoc;
 use crate::crypto::{derive_meta_key, AeadAes256Gcm, BlockCtx, CipherRegistry, CIPHER_AES256_GCM};
-use crate::unit::{StreamMeta, UnitRecord, Uuid};
+use crate::alt::record::{AltRecord, AltStreamMeta};
+use crate::unit::Uuid;
 use crate::version::vector::VersionVector;
 use crate::{Error, Result};
 
@@ -253,7 +255,7 @@ fn io_err(e: std::io::Error) -> Error {
 struct PendingFile {
     path: String,
     uuid: Uuid,
-    stream: StreamMeta,
+    stream: AltStreamMeta,
 }
 
 /// Writes a sealed archive in one pass.
@@ -329,13 +331,15 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             derive_fragsize_exp(data.len() as u64, FRAGSIZE_FLOOR_EXP, DEFAULT_MAX_FRAGSIZE_EXP)
         });
         let fragsize = 1usize << exp;
-        let mut stream = StreamMeta {
+        let mut stream = AltStreamMeta {
             unit_map: Vec::new(),
             locations: Vec::new(),
             vv: VersionVector::new(),
             fragsize_exp: exp,
             last_frag_length: 0,
             pins: Vec::new(),
+            macs: Vec::new(),
+            frag_tags: Vec::new(),
         };
         for (i, chunk) in data.chunks(fragsize).enumerate() {
             let frag = u32::try_from(i)
@@ -373,7 +377,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         index_plain.push(INDEX_FORMAT);
         index_plain.extend_from_slice(&(self.files.len() as u32).to_le_bytes());
         for file in std::mem::take(&mut self.files) {
-            let rec = UnitRecord {
+            let rec = AltRecord {
                 uuid: file.uuid,
                 streams: [Some(file.stream), None],
                 parent: None,
@@ -383,8 +387,10 @@ impl<W: Write + Seek> ArchiveWriter<W> {
                 signature: None,
                 db: None,
                 superseded: Vec::new(),
+                binding: None,
+                ws_key_epoch: None,
             };
-            let encoded = rec.encode();
+            let encoded = crate::alt::record::encode(&rec);
             let addr = self.pos;
             let aad = record_aad(addr);
             let nonce = self.keys.meta_nonce(&aad, &encoded);
@@ -417,9 +423,14 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let total = self.pos;
 
         // Header, the same in both slots.
+        // Archives stay format v12: they never change, so the fields after
+        // the salt (forward frontier, change set, HEAD, key ring) mean
+        // nothing for them, and a v12
+        // header keeps them readable by rc.1 / rc.2 readers and byte-identical
+        // to archives written by those versions.
         let header = ContainerHeader {
             magic: MAGIC,
-            format_version: FORMAT_VERSION,
+            format_version: FORMAT_VERSION_V12,
             cipher: CIPHER_AES256_GCM,
             content_cipher: CIPHER_AES256_GCM,
             params: ContainerParams {
@@ -443,8 +454,12 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             key_epoch: 0,
             tail_low: total,
             salt: self.options.salt,
+            frontier: 0,
+            changes_root: 0,
+            commit_head: [0u8; 16],
+            key_ring: [0u8; 16],
         };
-        let wire = header.to_wire(Some(&self.root_key));
+        let wire = crate::alt::header::encode_v12_slot(&header, &self.root_key);
         for slot in [0u64, BASE_BLOCK as u64] {
             self.sink.seek(SeekFrom::Start(slot)).map_err(io_err)?;
             self.sink.write_all(&wire).map_err(io_err)?;

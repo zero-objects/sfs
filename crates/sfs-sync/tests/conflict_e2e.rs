@@ -1,4 +1,4 @@
-//! Phase 5 Task 4c — End-to-end conflict propagation tests.
+//! End-to-end conflict propagation tests.
 //!
 //! These tests verify that the Transport's concurrent-frontier record store
 //! propagates conflicts (strain-splits) through a full `SyncEngine::sync`
@@ -17,7 +17,7 @@
 //!
 //! The `LocalTransport` stores and compares opaque ciphertext blobs and
 //! `VersionVector`s only.  It never decrypts any blob.  The VV is permitted
-//! sync metadata per the spec ("nur verschlüsselte Blöcke + Version-Vectors").
+//! sync metadata per the spec (encrypted blocks and version vectors only).
 
 #![forbid(unsafe_code)]
 
@@ -110,7 +110,7 @@ fn strain_split_propagates_through_full_sync() {
 
     let mut transport = LocalTransport::new();
 
-    // ── Phase 1: converge on base content ─────────────────────────────────────
+    // ── converge on base content ──────────────────────────────────────────────
     engine_a.create_unit("/f").expect("A create /f");
     engine_a.write("/f", 0, b"base").expect("A write /f=base");
 
@@ -123,14 +123,14 @@ fn strain_split_propagates_through_full_sync() {
     assert_eq!(engine_a.read("/f").unwrap(), b"base", "A pre-conflict read");
     assert_eq!(engine_b.read("/f").unwrap(), b"base", "B pre-conflict read");
 
-    // ── Phase 2: concurrent writes (no sync between them) ─────────────────────
+    // ── concurrent writes (no sync between them) ──────────────────────────────
     let a_content: Vec<u8> = b"AAAAAAAAAAAAAAAA".to_vec(); // A's version
     let b_content: Vec<u8> = b"BBBBBBBBBBBBBBBB".to_vec(); // B's version
 
     engine_a.write("/f", 0, &a_content).expect("A concurrent write");
     engine_b.write("/f", 0, &b_content).expect("B concurrent write");
 
-    // ── Phase 3: full bidirectional sync ──────────────────────────────────────
+    // ── full bidirectional sync ───────────────────────────────────────────────
     // Step 4: A pushes its update. Transport frontier = {blob_A}.
     SyncEngine::sync(&mut engine_a, &mut transport, ACCOUNT).expect("step 4: A push update");
 
@@ -231,7 +231,7 @@ fn disjoint_frag_auto_merge_through_full_sync() {
     engine_a.create_unit("/big").expect("A create /big");
     engine_a.write("/big", 0, &base_content).expect("A write /big base");
 
-    // ── Phase 1: converge on base ──────────────────────────────────────────────
+    // ── converge on base ───────────────────────────────────────────────────────
     SyncEngine::sync(&mut engine_a, &mut transport, ACCOUNT).expect("step 1: A push base");
     SyncEngine::sync(&mut engine_b, &mut transport, ACCOUNT).expect("step 2: B pull base");
     SyncEngine::sync(&mut engine_a, &mut transport, ACCOUNT).expect("step 3: A converge");
@@ -239,7 +239,7 @@ fn disjoint_frag_auto_merge_through_full_sync() {
     assert_eq!(engine_a.read("/big").unwrap(), base_content, "A pre-edit");
     assert_eq!(engine_b.read("/big").unwrap(), base_content, "B pre-edit");
 
-    // ── Phase 2: A edits frag 0, B edits frag 1 (concurrently, no sync) ───────
+    // ── A edits frag 0, B edits frag 1 (concurrently, no sync) ────────────────
     // A rewrites from offset 0 (covers frag 0) with distinct bytes.
     let frag0_new: Vec<u8> = vec![0x11; fragsize]; // A's edit to frag 0
     engine_a
@@ -252,7 +252,7 @@ fn disjoint_frag_auto_merge_through_full_sync() {
         .write("/big", fragsize as u64, &frag1_new)
         .expect("B write frag 1 edit");
 
-    // ── Phase 3: full bidirectional sync ──────────────────────────────────────
+    // ── full bidirectional sync ───────────────────────────────────────────────
     SyncEngine::sync(&mut engine_a, &mut transport, ACCOUNT).expect("step 4: A push frag0 edit");
     SyncEngine::sync(&mut engine_b, &mut transport, ACCOUNT)
         .expect("step 5: B push frag1 edit + pull A's frag0");

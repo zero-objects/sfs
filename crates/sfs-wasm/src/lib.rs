@@ -1,16 +1,16 @@
-//! `sfs-wasm` — WASM adapter over `sfs-core` (Schritt 1: READ, Schritt 2: WRITE).
+//! `sfs-wasm` — WASM adapter over `sfs-core` (read and write).
 //!
 //! Opens an sfs container image (the bytes of a `.sfs` file / an
 //! [`sfs_core::Engine::snapshot`]) in JS/Browser and exposes list + read over
 //! the encrypted (`none` / `xts` / `gcm`) and signed (WriterSet) formats
-//! ([`SfsReader`]), and — Schritt 2 — **creates, writes and signs** containers
+//! ([`SfsReader`]), and **creates, writes and signs** containers
 //! entirely in RAM, handing the persistable bytes back to JS ([`SfsWriter`]).
 //!
 //! # Why in-memory only
 //!
 //! wasm32 has no filesystem, so the adapter docks onto sfs-core's **in-RAM
 //! backend** (`Backend::Mem`), whose byte layout is identical to the file
-//! backend — [`Engine::open_in_memory_with_key`] drives the exact same open
+//! backend — `Engine::open_in_memory_with_key` drives the exact same open
 //! path (header load, allocator rebuild, WAL replay) a file open would.
 //!
 //! # Thread pool
@@ -22,7 +22,7 @@
 //! below builds sfs-core with that same feature, so it verifies exactly the
 //! serial path the browser runs.
 //!
-//! # Randomness on wasm32 (Schritt 2)
+//! # Randomness on wasm32
 //!
 //! The write path draws randomness: GCM content/metadata nonces on every write,
 //! and an Argon2id salt in [`SfsWriter::create_with_password`].  All of it goes
@@ -31,7 +31,7 @@
 //! and `.cargo/config.toml`).  A CREATE/WRITE therefore does not panic in the
 //! browser.  Native builds use the OS RNG unchanged.
 //!
-//! # Clock on wasm32 (Schritt 2)
+//! # Clock on wasm32
 //!
 //! The write path stamps fragment write timestamps via
 //! `sfs_core::retention::system_time_utc`, which calls `SystemTime::now()` — a
@@ -470,7 +470,7 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    // ── Schritt 2: WRITE round-trips ──────────────────────────────────────────
+    // ── Write round-trips ─────────────────────────────────────────────────────
     // These drive the exact Engine write calls the `SfsWriter` JS surface makes:
     // create in RAM → write files (incl. a ≥4-fragment file) → snapshot →
     // reopen through the reader path → assert byte-identical.

@@ -1,4 +1,4 @@
-//! Shared library for the sfs OS-integration binaries (WS12).
+//! Shared library for the sfs OS-integration binaries.
 //!
 //! Houses the pieces the `mkfs.sfs` / `fsck.sfs` / `mount.sfs` / blkid-probe /
 //! `sfsd` binaries share: root-key acquisition ([`keysrc`], byte-identical to
@@ -43,10 +43,12 @@ pub fn parse_cipher(name: &str) -> Result<sfs_core::crypto::CipherSuiteId, Strin
 
 /// Human-readable name for a cipher suite id (for `mkfs.sfs` summaries).
 pub fn cipher_name(id: sfs_core::crypto::CipherSuiteId) -> &'static str {
-    use sfs_core::crypto::{CIPHER_AES256_GCM, CIPHER_NONE, CIPHER_XTS_AES256};
+    use sfs_core::crypto::{CIPHER_AES256_GCM, CIPHER_AES256_GCM_NT, CIPHER_AES256_GCM_RT, CIPHER_NONE, CIPHER_XTS_AES256};
     match id {
         x if x == CIPHER_NONE => "none",
         x if x == CIPHER_AES256_GCM => "gcm",
+        x if x == CIPHER_AES256_GCM_RT => "gcm-rt",
+        x if x == CIPHER_AES256_GCM_NT => "gcm-nt",
         x if x == CIPHER_XTS_AES256 => "xts",
         _ => "unknown",
     }

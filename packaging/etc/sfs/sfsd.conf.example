@@ -1,14 +1,24 @@
-# sfsd.service configuration (WS12 12.6).  Installed to /etc/sfs/sfsd.conf.
+# sfsd.service configuration.  Installed to /etc/sfs/sfsd.conf.
 #
 # Container / device the daemon serves.  Prefer a stable by-uuid path.
 SFSD_CONTAINER=/dev/disk/by-uuid/CHANGE-ME
 
-# Extra sfsd arguments: key source, host alias, sync mirror, etc.
+# Extra sfsd arguments: key source, host alias, sync.
 #   --key-file /etc/sfs/vault.key
 #   --alias 1
 #   --account myvault
 #   --mirror /srv/sfs/mirror.sfs --mirror-key-file /etc/sfs/vault.key
+#     (and `systemctl edit sfsd.service`: [Service] ReadWritePaths=/srv/sfs)
+#
+# Or kept in step with the other replicas over a relay (sfs-saas).  The key is
+# the one the account holds (`sfs-sync init`), every replica has its own alias:
+#   --relay https://relay.example:8443 --account NAME --alias 1 --state-dir /var/lib/sfs
 SFSD_ARGS=--key-file /etc/sfs/vault.key
 
 # For a --password container instead, drop --key-file above and set:
 # SFS_PASSWORD=...   (keep this file mode 0640, root only)
+
+# For --relay: the password of the account, and the relay's certificate (DER as
+# base64, `base64 -w0 relay.der`).
+# SFS_RELAY_PASSWORD=...
+# SFS_CERT_DER_B64=...

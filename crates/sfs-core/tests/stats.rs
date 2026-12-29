@@ -1,9 +1,9 @@
-//! Integration tests for the Phase 4 / Task 0 Stats instrumentation (read path)
-//! and Task 1 Stats instrumentation (write, alloc, resolve, and syscall paths).
+//! Integration tests for the counters of the read, write, alloc, resolve and
+//! syscall paths.
 //!
 //! Only compiled and run when `--features stats` is active.
 
-// ── Task 0: read / decrypt path ───────────────────────────────────────────────
+// ── read / decrypt path ───────────────────────────────────────────────────────
 
 #[cfg(feature = "stats")]
 #[test]
@@ -22,7 +22,7 @@ fn stats_counts_a_read() {
     assert!(d.decrypt_calls >= 1, "a read must decrypt at least once");
 }
 
-// ── Task 1: write / encrypt / alloc / pwrite syscall path ────────────────────
+// ── write / encrypt / alloc / pwrite syscall path ────────────────────────────
 
 #[cfg(feature = "stats")]
 #[test]
@@ -80,7 +80,7 @@ fn stats_counts_a_write() {
     );
 }
 
-// ── Task 1: pread syscall path (trie-node reads count as preads) ──────────────
+// ── pread syscall path (trie-node reads count as preads) ──────────────────────
 
 #[cfg(feature = "stats")]
 #[test]

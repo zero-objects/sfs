@@ -24,8 +24,8 @@
 //!
 //! On Windows: `set_len` calls `SetEndOfFile`, which zero-fills but does NOT
 //! create a sparse hole (that would require `FSCTL_SET_SPARSE` +
-//! `FSCTL_SET_ZERO_DATA` via `DeviceIoControl`). We do NOT implement sparse
-//! on Windows in Task 2. This is a documented gap.
+//! `FSCTL_SET_ZERO_DATA` via `DeviceIoControl`). Sparse files are not
+//! implemented on Windows.
 //!
 //! # flush semantics
 //!
@@ -34,11 +34,12 @@
 //! we use `sync_all()` to ensure the file size is visible after a crash, which
 //! is important for the atomic-commit protocol described in D-20.
 
-use std::fs::{File, OpenOptions};
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 #[cfg(unix)] // only the unix probe_backing_len seeks; the fallback does not
 use std::io::{Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // The bump! macro is always defined (its body is cfg-gated). Importing it here
 // makes bump!(...) calls below work unconditionally; the macro itself is a
@@ -46,6 +47,7 @@ use std::path::Path;
 #[allow(unused_imports)]
 use crate::bump;
 
+use super::claim::{self, Held};
 use crate::Result;
 
 /// The fundamental IO block size: 4 KiB.
@@ -54,6 +56,9 @@ use crate::Result;
 /// operations may use arbitrary sub-block offsets, but the block size is the
 /// unit of allocation, journalling, and encryption (D-6).
 pub const BASE_BLOCK: u32 = 4096;
+
+/// How much [`Backend::copy_within`] and [`Backend::clear`] hold in memory.
+const PIECE: u64 = 1024 * 1024;
 
 /// Returns `true` if `off` is a multiple of [`BASE_BLOCK`].
 #[inline]
@@ -73,9 +78,81 @@ pub fn is_aligned(off: u64) -> bool {
 enum Store {
     /// File-backed: positioned IO via pread/pwrite (Unix) or seek_read/seek_write
     /// (Windows).
-    File(File),
+    File(Held),
     /// In-RAM: a plain `Vec<u8>` addressed exactly like the file (offset = index).
     Mem(Vec<u8>),
+    /// A file that is only read, with what is written over it in RAM.
+    Scratch(Scratch),
+}
+
+/// The bytes of a file with changes in RAM ([`Backend::open_scratch`]).
+struct Scratch {
+    file: Held,
+    /// The bytes of the file that still count; past them it reads as zeros.
+    file_len: u64,
+    /// The blocks written, by block number.
+    blocks: BTreeMap<u64, Box<[u8]>>,
+}
+
+impl Scratch {
+    /// Calls `f` for every block `[off, off + len)` touches, with its number,
+    /// the offset inside it and the range of the buffer.
+    fn each_block(off: u64, len: usize, mut f: impl FnMut(u64, usize, std::ops::Range<usize>) -> io::Result<()>) -> io::Result<()> {
+        let size = BASE_BLOCK as usize;
+        let mut done = 0;
+        while done < len {
+            let at = off + done as u64;
+            let inside = (at % size as u64) as usize;
+            let n = (size - inside).min(len - done);
+            f(at / size as u64, inside, done..done + n)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn read_file(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let have = self.file_len.saturating_sub(off).min(buf.len() as u64) as usize;
+        crate::pio::read_exact_at(&self.file, &mut buf[..have], off)?;
+        buf[have..].fill(0);
+        Ok(())
+    }
+
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let size = BASE_BLOCK as u64;
+        self.read_file(off, buf)?;
+        for (n, block) in self.blocks.range(off / size..(off + buf.len() as u64).div_ceil(size)) {
+            let start = (n * size).max(off);
+            let end = ((n + 1) * size).min(off + buf.len() as u64);
+            if start < end {
+                buf[(start - off) as usize..(end - off) as usize]
+                    .copy_from_slice(&block[(start - n * size) as usize..(end - n * size) as usize]);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, off: u64, buf: &[u8]) -> io::Result<()> {
+        Self::each_block(off, buf.len(), |n, inside, range| {
+            if !self.blocks.contains_key(&n) {
+                let mut block = vec![0u8; BASE_BLOCK as usize].into_boxed_slice();
+                self.read_file(n * BASE_BLOCK as u64, &mut block)?;
+                self.blocks.insert(n, block);
+            }
+            let block = self.blocks.get_mut(&n).expect("inserted above");
+            block[inside..inside + range.len()].copy_from_slice(&buf[range]);
+            Ok(())
+        })
+    }
+
+    /// Drops everything from `len` on, so a later grow reads zeros there.
+    fn truncate(&mut self, len: u64) {
+        let size = BASE_BLOCK as u64;
+        self.file_len = self.file_len.min(len);
+        self.blocks.split_off(&len.div_ceil(size));
+        if let Some(block) = self.blocks.get_mut(&(len / size)) {
+            block[(len % size) as usize..].fill(0);
+        }
+    }
 }
 
 /// Raw IO backend for an sfs container, over a file **or** an in-RAM buffer.
@@ -94,6 +171,9 @@ enum Store {
 /// through the stable `std::os::{unix,windows}::fs::FileExt` traits.
 pub struct Backend {
     store: Store,
+    /// Where the container file was opened or created; `None` in RAM and for
+    /// a section.
+    path: Option<PathBuf>,
     len: u64,
     /// When `true` the backing store has a **fixed** length that cannot be
     /// extended by `ftruncate` — i.e. it is a raw block device or partition
@@ -114,12 +194,28 @@ pub struct Backend {
     /// and by the engine for sealed archives, so a read-only engine can never
     /// change a byte of its container — not even in RAM.
     read_only: bool,
-    /// Always-on count of positioned `read_at` calls (item O instrumentation).
+    /// A failed change could not be taken back ([`Backend::give_up`]).
+    gave_up: bool,
+    /// Always-on count of positioned `read_at` calls.
     ///
     /// Unlike the feature-gated `stats::BLOCKS_READ`, this counter is always
     /// compiled in so the lazy-CoW bitmap fast-path can be measured under the
     /// default test build.  A single relaxed atomic add per read — negligible.
     reads: std::sync::atomic::AtomicU64,
+    /// Positioned writes, grows and shrinks since open.  The engine compares
+    /// it before and after an operation to tell whether a failed operation
+    /// changed the file.
+    writes: u64,
+    /// Test seam: the positioned write with this `writes` count fails once
+    /// with an I/O error and writes nothing ([`Self::fail_write_after`]).
+    fail_write: Option<u64>,
+    /// Test seam: the flush at which this counts down to zero fails with an I/O
+    /// error; 0 = none ([`Self::fail_flush_after`]).
+    fail_flush: std::sync::atomic::AtomicU64,
+    /// The file behind the loop device that the container is on: open for its
+    /// lock ([`claim`]).
+    #[allow(dead_code)]
+    backing: Option<Held>,
 }
 
 /// Determine the usable byte length of an opened backing store.
@@ -156,6 +252,24 @@ fn probe_backing_len(file: &File) -> Result<(u64, bool)> {
 }
 
 impl Backend {
+    /// A backend over `store` that can be written and can grow.
+    fn over(store: Store, path: Option<&Path>, len: u64) -> Self {
+        Backend {
+            store,
+            path: path.map(Path::to_path_buf),
+            len,
+            no_grow: false,
+            base: 0,
+            read_only: false,
+            gave_up: false,
+            reads: std::sync::atomic::AtomicU64::new(0),
+            writes: 0,
+            fail_write: None,
+            fail_flush: std::sync::atomic::AtomicU64::new(0),
+            backing: None,
+        }
+    }
+
     /// Creates a new container file at `path` with exactly `len` bytes.
     ///
     /// The file is created (or truncated if it exists) and extended to `len`
@@ -164,18 +278,9 @@ impl Backend {
     ///
     /// Returns `Err` if the file cannot be created or sized.
     pub fn create(path: &Path, len: u64) -> Result<Self> {
-        // Deliberately NOT `truncate(true)`: truncation must happen only AFTER
-        // the exclusive lock is held, otherwise a failing `create` on a container
-        // that another process has open would still wipe that container's bytes
-        // before the lock check rejects us (P8.7a).
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false) // explicit: truncation happens AFTER the lock (below)
-            .open(path)
-            .map_err(crate::Error::Io)?;
-        Self::lock_exclusive(&file, path)?;
+        // Truncated only after the lock is held (below): a failing `create` on a
+        // container that another process has open must not wipe it.
+        let (file, backing) = claim::open_writable(path, true)?;
 
         // 12.8: a raw block device / partition cannot be `ftruncate`d — its size
         // is fixed by the partition table.  `mkfs.sfs` on such a device must lay
@@ -195,14 +300,14 @@ impl Backend {
             // The whole device is the container: hand the allocator the full
             // fixed length as slack so it never needs to grow.  `no_grow` makes a
             // later `grow()` fail cleanly (ENOSPC) instead of silently no-op'ing.
-            return Ok(Backend { store: Store::File(file), len: dev_len, no_grow: true, base: 0, read_only: false, reads: std::sync::atomic::AtomicU64::new(0) });
+            return Ok(Backend { no_grow: true, backing, ..Self::over(Store::File(file), Some(path), dev_len) });
         }
 
         // Regular file: reset to empty, then size up (zero-filled — observably
         // identical to `truncate(true)` + `set_len(len)`).
         file.set_len(0).map_err(crate::Error::Io)?;
         file.set_len(len).map_err(crate::Error::Io)?;
-        Ok(Backend { store: Store::File(file), len, no_grow: false, base: 0, read_only: false, reads: std::sync::atomic::AtomicU64::new(0) })
+        Ok(Backend { backing, ..Self::over(Store::File(file), Some(path), len) })
     }
 
     /// Creates a fresh **in-RAM** container backend of exactly `len` zero bytes
@@ -220,7 +325,7 @@ impl Backend {
                 "in-memory container length exceeds addressable memory",
             ))
         })?;
-        Ok(Backend { store: Store::Mem(vec![0u8; cap]), len, no_grow: false, base: 0, read_only: false, reads: std::sync::atomic::AtomicU64::new(0) })
+        Ok(Self::over(Store::Mem(vec![0u8; cap]), None, len))
     }
 
     /// Creates a fresh **in-RAM** container backend of `len` zero bytes that is
@@ -239,7 +344,7 @@ impl Backend {
                 "in-memory container length exceeds addressable memory",
             ))
         })?;
-        Ok(Backend { store: Store::Mem(vec![0u8; cap]), len, no_grow: true, base: 0, read_only: false, reads: std::sync::atomic::AtomicU64::new(0) })
+        Ok(Backend { no_grow: true, ..Self::over(Store::Mem(vec![0u8; cap]), None, len) })
     }
 
     /// Re-opens an existing in-RAM container from the raw bytes produced by
@@ -251,7 +356,7 @@ impl Backend {
     /// that when it reads the header.
     pub fn open_in_memory(bytes: Vec<u8>) -> Result<Self> {
         let len = bytes.len() as u64;
-        Ok(Backend { store: Store::Mem(bytes), len, no_grow: false, base: 0, read_only: false, reads: std::sync::atomic::AtomicU64::new(0) })
+        Ok(Self::over(Store::Mem(bytes), None, len))
     }
 
     /// Returns a full byte copy of the backing store's current contents.
@@ -265,7 +370,7 @@ impl Backend {
     pub fn snapshot(&self) -> Result<Vec<u8>> {
         match &self.store {
             Store::Mem(buf) => Ok(buf.clone()),
-            Store::File(_) => {
+            Store::File(_) | Store::Scratch(_) => {
                 let n = self.len as usize;
                 let mut out = vec![0u8; n];
                 if n > 0 {
@@ -282,17 +387,12 @@ impl Backend {
     ///
     /// Returns `Err` if the file does not exist or cannot be opened.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(crate::Error::Io)?;
-        Self::lock_exclusive(&file, path)?;
+        let (file, backing) = claim::open_writable(path, false)?;
         // 12.8: use the device-aware probe.  On a block device / partition
         // `st_size` is 0, so the real length comes from `lseek(SEEK_END)`; such a
         // backend is marked `no_grow` so the engine treats it as a fixed store.
         let (len, is_device) = probe_backing_len(&file)?;
-        Ok(Backend { store: Store::File(file), len, no_grow: is_device, base: 0, read_only: false, reads: std::sync::atomic::AtomicU64::new(0) })
+        Ok(Backend { no_grow: is_device, backing, ..Self::over(Store::File(file), Some(path), len) })
     }
 
     /// Opens an existing container file at `path` **read-only**.
@@ -314,26 +414,24 @@ impl Backend {
     ///
     /// [`open`]: Backend::open
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new().read(true).open(path).map_err(crate::Error::Io)?;
-        match file.try_lock_shared() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(crate::Error::Integrity(format!(
-                    "container is locked for writing by another process: {}",
-                    path.display()
-                )))
-            }
-            Err(std::fs::TryLockError::Error(_)) => {}
-        }
+        let (file, backing) = claim::open_readable(path)?;
         let (len, _is_device) = probe_backing_len(&file)?;
-        Ok(Backend {
-            store: Store::File(file),
-            len,
-            no_grow: true,
-            base: 0,
-            read_only: true,
-            reads: std::sync::atomic::AtomicU64::new(0),
-        })
+        Ok(Backend { no_grow: true, read_only: true, backing, ..Self::over(Store::File(file), Some(path), len) })
+    }
+
+    /// Opens the container file at `path` without write access and keeps every
+    /// change in RAM: the backend can be written, the file never changes.
+    ///
+    /// For work on a container that cannot be opened as it is and must not be
+    /// written ([`crate::recovery::salvage`]).  Locked as by
+    /// [`open_read_only`](Backend::open_read_only).
+    pub fn open_scratch(path: &Path) -> Result<Self> {
+        let b = Self::open_read_only(path)?;
+        let Store::File(file) = b.store else {
+            unreachable!("open_read_only opens a file");
+        };
+        let store = Store::Scratch(Scratch { file, file_len: b.len, blocks: BTreeMap::new() });
+        Ok(Backend { store, no_grow: false, read_only: false, ..b })
     }
 
     /// Uses the byte range `[offset, offset + len)` of an already opened
@@ -365,14 +463,7 @@ impl Backend {
                 )));
             }
         }
-        Ok(Backend {
-            store: Store::File(file),
-            len,
-            no_grow: true,
-            base: offset,
-            read_only: true,
-            reads: std::sync::atomic::AtomicU64::new(0),
-        })
+        Ok(Backend { no_grow: true, base: offset, read_only: true, ..Self::over(Store::File(Held::unlocked(file)), None, len) })
     }
 
     /// Makes this backend read-only from now on: every later `write_at`,
@@ -397,7 +488,24 @@ impl Backend {
         self.base
     }
 
+    /// A change failed and could not be taken back: what the engine holds is not a
+    /// state of the container.  Nothing is written from here on; the next open takes
+    /// back what this session left, as after a crash.
+    pub fn give_up(&mut self) {
+        self.gave_up = true;
+    }
+
+    /// Whether [`Self::give_up`] was called.
+    pub fn gave_up(&self) -> bool {
+        self.gave_up
+    }
+
     fn refuse_write(&self, what: &str) -> Result<()> {
+        if self.gave_up {
+            return Err(crate::Error::Io(io::Error::other(format!(
+                "{what}: a failed change could not be taken back; open the container again"
+            ))));
+        }
         if self.read_only {
             return Err(crate::Error::Io(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -405,32 +513,6 @@ impl Backend {
             )));
         }
         Ok(())
-    }
-
-    /// Take an **exclusive advisory lock** on the container file (P8.7a).
-    ///
-    /// The engine's allocator, freelist, and write-back state live in RAM and
-    /// assume a single writer per container.  Two processes opening the same
-    /// container would each build an independent allocator and overwrite each
-    /// other's blocks — silent corruption.  The original design serialized
-    /// intra-host writers through a daemon; as an embeddable library, the lock
-    /// re-anchors that guarantee at the file level.
-    ///
-    /// Non-blocking: a second open fails immediately with a clear error instead
-    /// of deadlocking.  The lock is released automatically when the `File` (and
-    /// with it the `Backend` / `Engine`) is dropped — including on crash, since
-    /// the OS releases advisory locks with the file handle.  Advisory means a
-    /// non-sfs process *could* still write the file; the lock protects against
-    /// the realistic failure (two sfs engines), not against sabotage.
-    fn lock_exclusive(file: &File, path: &Path) -> Result<()> {
-        match file.try_lock() {
-            Ok(()) => Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) => Err(crate::Error::Integrity(format!(
-                "container is locked by another process: {}",
-                path.display()
-            ))),
-            Err(std::fs::TryLockError::Error(e)) => Err(crate::Error::Io(e)),
-        }
     }
 
     /// Reads exactly `buf.len()` bytes starting at byte offset `off`.
@@ -448,13 +530,32 @@ impl Backend {
     /// side-effect.  The seek and read are NOT atomic, so concurrent `read_at` calls
     /// on the same `Backend` from multiple threads are NOT safe: one thread's seek
     /// can be overwritten by another thread's seek before the read completes.
-    /// Phase 1 is single-threaded, so this is not a current concern; it is
-    /// documented here as a forward-looking contract for future callers.
+    /// The engine holds `&mut self` or a lock around every read, so it never does this.
     /// Number of positioned `read_at` calls since the last [`reset_read_ops`].
     ///
     /// [`reset_read_ops`]: Backend::reset_read_ops
     pub fn read_ops(&self) -> u64 {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test seam: let the `n`-th positioned write from now (0 = the next one)
+    /// fail once with an I/O error that writes nothing; `None` clears it.
+    #[doc(hidden)]
+    pub fn fail_write_after(&mut self, n: Option<u64>) {
+        self.fail_write = n.map(|n| self.writes + n);
+    }
+
+    /// Test seam: let the `n`-th flush from now (0 = the next one) fail once
+    /// with an I/O error; `None` clears it.
+    #[doc(hidden)]
+    pub fn fail_flush_after(&mut self, n: Option<u64>) {
+        *self.fail_flush.get_mut() = n.map_or(0, |n| n + 1);
+    }
+
+    /// Number of positioned writes, grows and shrinks since the backend was
+    /// opened.
+    pub fn write_ops(&self) -> u64 {
+        self.writes
     }
 
     /// Reset the [`read_ops`](Backend::read_ops) counter to zero.
@@ -478,7 +579,7 @@ impl Backend {
         // Count this positioned read at the syscall level.
         bump!(SYSCALLS_PREAD, 1);
         bump!(BLOCKS_READ, 1);
-        // Always-on read counter (item O): measures the lazy-CoW bitmap fast path.
+        // Always-on read counter: measures the lazy-CoW bitmap fast path.
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match &self.store {
             Store::File(file) => {
@@ -491,6 +592,7 @@ impl Backend {
                 buf.copy_from_slice(&mem[start..start + buf.len()]);
                 Ok(())
             }
+            Store::Scratch(s) => s.read_at(off, buf).map_err(crate::Error::Io),
         }
     }
 
@@ -512,6 +614,12 @@ impl Backend {
                 "write past end of container",
             )));
         }
+        // At or after: a grow counts as a write as well and does not fail.
+        if self.fail_write.is_some_and(|at| self.writes >= at) {
+            self.fail_write = None;
+            return Err(crate::Error::Io(io::Error::other("injected write failure")));
+        }
+        self.writes += 1;
         // Count this positioned write at the syscall level.
         bump!(SYSCALLS_PWRITE, 1);
         crate::prof_add!(PWRITES, 1);
@@ -524,6 +632,7 @@ impl Backend {
                 mem[start..start + buf.len()].copy_from_slice(buf);
                 Ok(())
             }
+            Store::Scratch(s) => s.write_at(off, buf).map_err(crate::Error::Io),
         }
     }
 
@@ -532,19 +641,49 @@ impl Backend {
     /// `sync_all` flushes both file data and metadata (size, mtime) to the
     /// underlying storage device. This is stronger than `sync_data`, which may
     /// skip metadata on some platforms.
+    ///
+    /// macOS: `sync_all` issues `fcntl(F_FULLFSYNC)`, which network file systems
+    /// such as smbfs reject with `ENOTSUP`. There `flush` falls back to
+    /// `fsync(2)`, which smbfs forwards to the server as an SMB2 FLUSH; how
+    /// durable that is depends on the server's storage.
     pub fn flush(&self) -> Result<()> {
         crate::prof_add!(FLUSHES, 1);
+        if self.gave_up {
+            return self.refuse_write("flush");
+        }
         if self.read_only {
             // Nothing was written; a read-only descriptor may not even allow
             // `fsync` (Windows: FlushFileBuffers needs write access).
             return Ok(());
         }
+        let ord = std::sync::atomic::Ordering::Relaxed;
+        if self.fail_flush.fetch_update(ord, ord, |n| n.checked_sub(1)) == Ok(1) {
+            return Err(crate::Error::Io(io::Error::other("injected flush failure")));
+        }
         match &self.store {
-            Store::File(file) => file.sync_all().map_err(crate::Error::Io),
+            Store::File(file) => match file.sync_all() {
+                Ok(()) => Ok(()),
+                #[cfg(target_vendor = "apple")]
+                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error()) => {
+                    rustix::fs::fsync(&**file).map_err(|e| crate::Error::Io(e.into()))
+                }
+                Err(e) => Err(crate::Error::Io(e)),
+            },
             // Nothing to sync: the buffer *is* the durable state (there is no
             // device behind it).  Callers wanting persistence use `snapshot()`.
-            Store::Mem(_) => Ok(()),
+            Store::Mem(_) | Store::Scratch(_) => Ok(()),
         }
+    }
+
+    /// Makes the block at `off` zeros.  One that reads as zeros can be a hole of
+    /// the file, and on a full disk there is no room to write it.
+    pub fn zero_block(&mut self, off: u64) -> Result<()> {
+        let mut block = [0u8; BASE_BLOCK as usize];
+        self.read_at(off, &mut block)?;
+        if block.iter().all(|&b| b == 0) {
+            return Ok(());
+        }
+        self.write_at(off, &[0u8; BASE_BLOCK as usize])
     }
 
     /// Extends the container file to `new_len` bytes.
@@ -579,8 +718,10 @@ impl Backend {
             // Zero-extend the buffer — the in-RAM analogue of a sparse
             // `set_len`: new bytes read back as zero, identical to a file hole.
             Store::Mem(mem) => mem.resize(new_len as usize, 0),
+            Store::Scratch(_) => {}
         }
         self.len = new_len;
+        self.writes += 1;
         Ok(())
     }
 
@@ -613,8 +754,78 @@ impl Backend {
         match &mut self.store {
             Store::File(file) => file.set_len(new_len).map_err(crate::Error::Io)?,
             Store::Mem(mem) => mem.truncate(new_len as usize),
+            Store::Scratch(s) => s.truncate(new_len),
         }
         self.len = new_len;
+        self.writes += 1;
+        Ok(())
+    }
+
+    /// Copies the `len` bytes at `from` to `to`, piece by piece; the two ranges
+    /// do not overlap.
+    pub(crate) fn copy_within(&mut self, from: u64, to: u64, len: u64) -> Result<()> {
+        debug_assert!(from + len <= to || to + len <= from, "copy_within: ranges overlap");
+        let mut buf = vec![0u8; PIECE.min(len) as usize];
+        let mut done = 0;
+        while done < len {
+            let piece = &mut buf[..PIECE.min(len - done) as usize];
+            self.read_at(from + done, piece)?;
+            self.write_at(to + done, piece)?;
+            done += piece.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Makes the `len` bytes at `off`, which are zeros, take their space on the
+    /// disk: a later write to them does not run out of it.  Where the file system
+    /// can do that; ZFS cannot, and says nothing.
+    pub(crate) fn reserve(&mut self, off: u64, len: u64) -> Result<()> {
+        self.refuse_write("reserve")?;
+        #[cfg(target_os = "linux")]
+        if let Store::File(file) = &self.store {
+            use rustix::fs::{fallocate, FallocateFlags};
+            match fallocate(&**file, FallocateFlags::KEEP_SIZE, self.base + off, len) {
+                Ok(()) => {
+                    self.writes += 1;
+                    return Ok(());
+                }
+                Err(e) if e == rustix::io::Errno::NOSPC => return Err(crate::Error::Io(e.into())),
+                // Not every file system can do that: write the zeros.
+                Err(_) => {}
+            }
+        }
+        self.write_zeros(off, len)
+    }
+
+    /// Makes the `len` bytes at `off` read as zeros.  A file gives their room
+    /// back where the system can do that; else zeros are written.
+    pub(crate) fn clear(&mut self, off: u64, len: u64) -> Result<()> {
+        self.refuse_write("clear")?;
+        if len == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if let (Store::File(file), false) = (&self.store, self.no_grow) {
+            use rustix::fs::{fallocate, FallocateFlags};
+            if off + len <= self.len
+                && fallocate(&**file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, self.base + off, len).is_ok()
+            {
+                self.writes += 1;
+                return Ok(());
+            }
+            // Not every file system has holes: write the zeros.
+        }
+        self.write_zeros(off, len)
+    }
+
+    fn write_zeros(&mut self, off: u64, len: u64) -> Result<()> {
+        let zeros = vec![0u8; PIECE.min(len) as usize];
+        let mut done = 0;
+        while done < len {
+            let piece = &zeros[..PIECE.min(len - done) as usize];
+            self.write_at(off + done, piece)?;
+            done += piece.len() as u64;
+        }
         Ok(())
     }
 
@@ -624,6 +835,12 @@ impl Backend {
     #[inline]
     pub fn is_fixed_device(&self) -> bool {
         self.no_grow
+    }
+
+    /// The path the container file was opened or created with; `None` for a
+    /// container in RAM or in a section of another file.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Returns the current file length in bytes.
@@ -648,6 +865,30 @@ impl Backend {
 mod tests {
     use super::*;
 
+    /// The range reads as zeros and nothing around it changes, on a file as in
+    /// RAM; a file gives the room back on Linux.
+    #[test]
+    fn copy_and_clear_a_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let len = 3 * PIECE;
+        let (file, ram) = (Backend::create(&dir.path().join("b"), len).unwrap(), Backend::create_in_memory(len).unwrap());
+        for mut b in [file, ram] {
+            let bytes: Vec<u8> = (0..len as usize).map(|i| (i % 251) as u8 + 1).collect();
+            b.write_at(0, &bytes).unwrap();
+            b.grow(3 * len).unwrap();
+            let (at, n) = (4096, len - 8192 - 5);
+            b.copy_within(at, 2 * len, n).unwrap();
+            b.clear(at, n).unwrap();
+            let mut got = vec![0u8; len as usize];
+            b.read_at(2 * len, &mut got).unwrap();
+            assert_eq!(got[..n as usize], bytes[at as usize..(at + n) as usize]);
+            b.read_at(0, &mut got).unwrap();
+            let mut want = bytes;
+            want[at as usize..(at + n) as usize].fill(0);
+            assert!(got == want);
+        }
+    }
+
     #[test]
     fn test_base_block_value() {
         assert_eq!(BASE_BLOCK, 4096u32);
@@ -665,6 +906,49 @@ mod tests {
         assert!(!is_aligned(1));
         assert!(!is_aligned(4095));
         assert!(!is_aligned(4097));
+    }
+
+    /// A scratch backend reads the file with the changes over it, grows and
+    /// shrinks as a file does, and never writes the file.
+    #[test]
+    fn scratch_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c");
+        let b = BASE_BLOCK as usize;
+        let bytes: Vec<u8> = (0..3 * b + 100).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut s = Backend::open_scratch(&path).unwrap();
+        let mut want = bytes.clone();
+        let check = |s: &Backend, want: &[u8]| {
+            assert_eq!(s.len(), want.len() as u64);
+            assert!(s.snapshot().unwrap() == want);
+            for (off, len) in [(0, 10), (b - 5, 10), (b, b), (b / 2, 2 * b), (want.len() - 7, 7)] {
+                let mut got = vec![0; len];
+                s.read_at(off as u64, &mut got).unwrap();
+                assert!(got == want[off..off + len], "{off}+{len}");
+            }
+        };
+        check(&s, &want);
+        for (off, len, fill) in [(b - 3, 6, 1u8), (2 * b, b, 2), (3 * b + 90, 10, 3)] {
+            s.write_at(off as u64, &vec![fill; len]).unwrap();
+            want[off..off + len].fill(fill);
+            check(&s, &want);
+        }
+        s.grow(6 * b as u64).unwrap();
+        want.resize(6 * b, 0);
+        check(&s, &want);
+        s.write_at(4 * b as u64 + 7, &[9; 50]).unwrap();
+        want[4 * b + 7..4 * b + 57].fill(9);
+        check(&s, &want);
+        s.shrink(2 * b as u64 + 11).unwrap();
+        s.grow(5 * b as u64).unwrap();
+        want.truncate(2 * b + 11);
+        want.resize(5 * b, 0);
+        check(&s, &want);
+        s.flush().unwrap();
+        assert!(Backend::open(&path).is_err(), "locked while it is read");
+        drop(s);
+        assert!(std::fs::read(&path).unwrap() == bytes);
     }
 
     // ── In-memory backend (D-6) ───────────────────────────────────────────────

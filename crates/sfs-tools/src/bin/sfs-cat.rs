@@ -2,15 +2,20 @@
 #![forbid(unsafe_code)]
 use std::io::Write;
 use std::process::ExitCode;
+use sfs_core::{version::store::Engine, Result};
 use sfs_tools::open_ro;
+
+/// Bytes read at once: a file can be longer than the memory.
+const STEP: usize = 4 << 20;
 
 const USAGE: &str = "Usage: sfs-cat [--version N] <container> <path>
 
   Write the current content of <path> inside <container> to stdout.
-  If --version N is given, output the content at that block version.
+  If --version N is given, output the content as of that version: the newest
+  version there still is at or below N (`sfs-log` lists them).
 
 Options:
-  --version N   Output content at block version N (u64).
+  --version N   Output the content as of block version N (u64).
   -h, --help    Show this help and exit";
 
 enum ParsedCat {
@@ -46,6 +51,19 @@ fn parse_args(argv: impl Iterator<Item = String>) -> ParsedCat {
     ParsedCat::Args { version, positionals }
 }
 
+fn cat(engine: &Engine, path: &str, version: Option<u64>, out: &mut impl Write) -> Result<()> {
+    match version {
+        Some(at) => engine.checkout_to(path, at, &mut |piece| Ok(out.write_all(piece)?))?,
+        None => {
+            let len = engine.content_len(path)?;
+            for at in (0..len).step_by(STEP) {
+                out.write_all(&engine.read_at(path, at, STEP)?)?;
+            }
+        }
+    }
+    Ok(out.flush()?)
+}
+
 fn main() -> ExitCode {
     let (version, positionals) = match parse_args(std::env::args()) {
         ParsedCat::Help => {
@@ -73,23 +91,11 @@ fn main() -> ExitCode {
         }
     };
 
-    let path = &positionals[1];
-    let bytes = match version {
-        None => engine.read(path),
-        Some(v) => engine.checkout(path, v),
-    };
-
-    match bytes {
+    match cat(&engine, &positionals[1], version, &mut std::io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("sfs-cat: {e}");
             ExitCode::FAILURE
-        }
-        Ok(data) => {
-            if let Err(e) = std::io::stdout().write_all(&data) {
-                eprintln!("sfs-cat: write error: {e}");
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
         }
     }
 }

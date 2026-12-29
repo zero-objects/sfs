@@ -1,4 +1,4 @@
-//! `Db` — the NoSQL key-value / document API over the engine (Phase 8.3 · task 8-4).
+//! `Db` — the NoSQL key-value / document API over the engine.
 //!
 //! Each record is stored as a KV unit (stamped with a
 //! [`DbHead`](sfs_core::unit::DbHead)) at the keyspace path
@@ -162,7 +162,7 @@ impl<'e> Db<'e> {
     ///
     /// This is the API to use for bulk loads.  All record writes and their
     /// secondary-index updates commit atomically under **one** header commit, and
-    /// — crucially — the transaction opens a catalog **reclaim scope** (P8.6), so
+    /// — crucially — the transaction opens a catalog **reclaim scope**, so
     /// the copy-on-write catalog spines superseded between records are recycled in
     /// place instead of accumulating.  Container growth is thus bounded by the
     /// final live-trie size rather than the number of records.
@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(rec.props.get("k"), Some(&Value::I64(42)));
     }
 
-    // ── P8.6: put_many bulk load (batched reclamation) ────────────────────────
+    // ── put_many bulk load (batched reclamation) ──────────────────────────────
 
     fn bulk_records(n: u32) -> Vec<Record> {
         (0..n)
@@ -637,7 +637,7 @@ mod tests {
         }
         let size_batched = std::fs::metadata(&path_a).unwrap().len();
 
-        // (b) put per record → N transactions → no cross-record reclamation.
+        // (b) put per record → N transactions.
         let dir_b = tempfile::tempdir().unwrap();
         let path_b = dir_b.path().join("perput.sfs");
         {
@@ -649,15 +649,12 @@ mod tests {
         }
         let size_perput = std::fs::metadata(&path_b).unwrap().len();
 
+        // One transaction per record frees the replaced catalog nodes with its
+        // commit; before, each record left a full catalog spine behind and the
+        // container took several times as much.
         assert!(
-            size_batched < size_perput,
-            "put_many container {size_batched} must be smaller than per-put {size_perput}",
-        );
-        // The consumer's runaway: per-put leaks a full catalog spine per record.
-        // Batched must land well under half the per-put footprint.
-        assert!(
-            size_batched.saturating_mul(2) < size_perput,
-            "put_many should cut container size by >2×: batched={size_batched} per-put={size_perput}",
+            size_perput <= size_batched + size_batched / 4,
+            "batched={size_batched} per-put={size_perput}",
         );
     }
 

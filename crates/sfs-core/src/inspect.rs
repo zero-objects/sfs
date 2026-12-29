@@ -4,7 +4,7 @@
 //! fields).  No serialization here — the CLI layer (`sfs-tools`) renders.
 #![forbid(unsafe_code)]
 
-use crate::crypto::{CIPHER_AES256_GCM, CIPHER_NONE, CIPHER_XTS_AES256};
+use crate::crypto::{CIPHER_AES256_GCM, CIPHER_AES256_GCM_NT, CIPHER_AES256_GCM_RT, CIPHER_NONE, CIPHER_XTS_AES256};
 use crate::version::store::Engine;
 
 /// Summary of key container properties, filled by [`container_info`].
@@ -14,8 +14,9 @@ use crate::version::store::Engine;
 pub struct ContainerInfo {
     /// Human-readable **content** cipher name (`header.content_cipher`).
     ///
-    /// `"none"` (id 0), `"aead-gcm"` (AES-256-GCM, id 1), `"xts"` (AES-256-XTS,
-    /// id 2), or `"unknown-<id>"` for any unrecognised suite.  The metadata
+    /// `"none"` (id 0), `"aead-gcm"` (AES-256-GCM, tag in the block, id 1),
+    /// `"aead-gcm-rt"` (AES-256-GCM, tag in the record, id 3), `"xts"`
+    /// (AES-256-XTS, id 2), or `"unknown-<id>"` for any unrecognised suite.  The metadata
     /// cipher (`header.cipher`) is always GCM in v10 (Security-Fix #5) and is
     /// therefore not surfaced here.
     pub cipher: String,
@@ -35,10 +36,11 @@ pub struct ContainerInfo {
     /// Allocator eviction-tail low address, in bytes.
     pub tail_low: u64,
 
-    /// Number of live units (entries reachable from the catalog root).
-    pub unit_count: u64,
+    /// Number of live units (entries reachable from the catalog root); `None`
+    /// when the key catalog does not read.
+    pub unit_count: Option<u64>,
 
-    /// Signing mode: `"unsigned"`, `"signed"`, or `"writer-set"` (Phase 8.1).
+    /// Signing mode: `"unsigned"`, `"signed"`, or `"writer-set"`.
     pub sign_mode: String,
 
     /// Human-verifiable fingerprint of this container's own signing identity
@@ -57,6 +59,8 @@ fn cipher_name(id: u16) -> String {
     match id {
         CIPHER_NONE => "none".to_string(),
         CIPHER_AES256_GCM => "aead-gcm".to_string(),
+        CIPHER_AES256_GCM_RT => "aead-gcm-rt".to_string(),
+        CIPHER_AES256_GCM_NT => "aead-gcm-nt".to_string(),
         CIPHER_XTS_AES256 => "xts".to_string(),
         other => format!("unknown-{other}"),
     }
@@ -92,6 +96,12 @@ pub struct SpaceStats {
     /// Gap between the live frontier and the eviction tail, in bytes
     /// (`tail_low - live_hwm`, clamped to 0 if they overlap).
     pub free_bytes: u64,
+    /// Bytes in blocks freed in this session, inside the two regions: the next
+    /// writes take them first.
+    pub reusable_bytes: u64,
+    /// The part of `reusable_bytes` in the eviction tail.  Old versions take
+    /// it, new data only after `Engine::make_room` or `Engine::gc`.
+    pub reusable_tail_bytes: u64,
     /// Minimum allocation granularity (fragsize floor), in bytes.
     /// Equal to `1 << FRAGSIZE_FLOOR_EXP` (currently 4096).
     pub block_size: u64,
@@ -119,6 +129,8 @@ pub fn space_stats(engine: &Engine) -> SpaceStats {
         live_bytes,
         evicted_bytes,
         free_bytes,
+        reusable_bytes: engine.alloc_freed_bytes(),
+        reusable_tail_bytes: engine.alloc_freed_tail_bytes(),
         block_size,
         head_region: (data_start, live_bytes),
         tail_region: (tail_low, container_len),
@@ -133,7 +145,7 @@ pub fn container_info(engine: &Engine) -> ContainerInfo {
     use crate::crypto::fingerprint::fingerprint;
 
     let h = engine.header();
-    let unit_count = engine.list("/").map(|v| v.len() as u64).unwrap_or(0);
+    let unit_count = engine.list("/").map(|v| v.len() as u64).ok();
 
     let (sign_mode, signer_fingerprint) = match h.sign_mode {
         SignMode::Unsigned => ("unsigned".to_string(), None),
@@ -172,14 +184,15 @@ pub fn container_info(engine: &Engine) -> ContainerInfo {
     }
 }
 
-// ── Conflict listing (Phase 8.2) ──────────────────────────────────────────────
+// ── Conflict listing ──────────────────────────────────────────────────────────
 
 /// A unit that currently has concurrent strains (an unresolved conflict).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConflictInfo {
     /// Absolute path of the conflicted unit.
     pub path: String,
-    /// Total number of strains (primary + concurrent); always ≥ 2 here.
+    /// Total number of strains (primary + concurrent), at least 2; 0 when one
+    /// of them does not read.
     pub strain_count: usize,
 }
 
@@ -187,24 +200,40 @@ pub struct ConflictInfo {
 /// (`concurrent_strains` non-empty).  Pure read.
 ///
 /// Scans all registered paths (empty prefix) and keeps those where
-/// [`Engine::has_conflict`] is true.  Units that error on read are skipped
-/// (a corrupt unit is an fsck concern, not a conflict-listing one).
-pub fn conflicts(engine: &Engine) -> Vec<ConflictInfo> {
+/// [`Engine::has_conflict`] is true.
+///
+/// # Errors
+///
+/// A unit that does not read ends the listing: before, a damaged container had
+/// no conflicts.
+pub fn conflicts(engine: &Engine) -> crate::Result<Vec<ConflictInfo>> {
     let mut out = Vec::new();
-    let paths = engine.list("").unwrap_or_default();
-    for path in paths {
-        if engine.has_conflict(path.as_bytes()).unwrap_or(false) {
-            let strain_count = engine
-                .unit_strains(path.as_bytes())
-                .map(|v| v.len())
-                .unwrap_or(0);
+    for path in engine.list("")? {
+        if engine.has_conflict(path.as_bytes())? {
+            // A strain that does not read is no reason to hide the conflict.
+            let strain_count = engine.unit_strains(path.as_bytes()).map_or(0, |v| v.len());
             out.push(ConflictInfo { path, strain_count });
         }
     }
-    out
+    Ok(out)
 }
 
-// ── Unit listing (Phase 3 / Task 3) ──────────────────────────────────────────
+/// What reads, and what does not: a damaged entry is named, not left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing<T> {
+    pub items: Vec<T>,
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// An entry of a [`Listing`] that does not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    /// The path of a unit, the id of a commit.
+    pub name: String,
+    pub error: String,
+}
+
+// ── Unit listing ─────────────────────────────────────────────────────────────
 
 /// Per-unit summary returned by [`unit_list`] and [`unit_stat`].
 ///
@@ -226,71 +255,57 @@ pub struct UnitInfo {
     pub version: u64,
 }
 
-/// Return a [`UnitInfo`] for every registered unit, sorted ascending by path.
-///
-/// Paths that cannot be summarised (e.g. due to an integrity error on their
-/// unit record) are silently skipped rather than causing a panic or early
-/// return.
+/// Return a [`UnitInfo`] for every registered unit, sorted ascending by path,
+/// and the units whose record does not read; before, those were missing from
+/// the list without a word.
 ///
 /// This is a pure read — no writes, no locks, no side effects.
-pub fn unit_list(engine: &Engine) -> Vec<UnitInfo> {
-    let paths = match engine.list("/") {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut infos: Vec<UnitInfo> = paths
-        .into_iter()
-        .filter_map(|path| {
-            let summary = engine.unit_summary(&path).ok()?;
-            let uuid = summary
-                .uuid
-                .iter()
-                .fold(String::with_capacity(32), |mut s, b| {
-                    use std::fmt::Write;
-                    let _ = write!(s, "{b:02x}");
-                    s
-                });
-            Some(UnitInfo {
-                path,
-                uuid,
-                is_dir: summary.is_dir,
-                size: summary.size,
-                fragment_count: summary.fragment_count,
-                version: summary.version,
-            })
-        })
-        .collect();
-
-    infos.sort_by(|a, b| a.path.cmp(&b.path));
-    infos
+///
+/// # Errors
+///
+/// The key catalog does not read.
+pub fn unit_list(engine: &Engine) -> crate::Result<Listing<UnitInfo>> {
+    let mut list = Listing { items: Vec::new(), unreadable: Vec::new() };
+    let mut paths = engine.list("/")?;
+    paths.sort();
+    for path in paths {
+        match engine.unit_summary(&path) {
+            Ok(summary) => list.items.push(unit_info(path, &summary)),
+            Err(e) => list.unreadable.push(Unreadable { name: path, error: e.to_string() }),
+        }
+    }
+    Ok(list)
 }
 
 /// Return a [`UnitInfo`] for the unit at `path`, or `None` if the path does
-/// not exist or its record cannot be read.
+/// not exist.
 ///
 /// This is a pure read — no writes, no locks, no side effects.
-pub fn unit_stat(engine: &Engine, path: &str) -> Option<UnitInfo> {
-    let summary = engine.unit_summary(path).ok()?;
-    let uuid = summary
-        .uuid
-        .iter()
-        .fold(String::with_capacity(32), |mut s, b| {
-            use std::fmt::Write;
-            let _ = write!(s, "{b:02x}");
-            s
-        });
-    Some(UnitInfo {
-        path: path.to_string(),
-        uuid,
+///
+/// # Errors
+///
+/// The record of the unit does not read; before, that was `None` as well.
+pub fn unit_stat(engine: &Engine, path: &str) -> crate::Result<Option<UnitInfo>> {
+    match engine.unit_summary(path) {
+        Ok(summary) => Ok(Some(unit_info(path.to_string(), &summary))),
+        // A path that has a unit without a record is damage.
+        Err(crate::Error::NotFound(_)) if matches!(engine.uuid_for_path(path), Err(crate::Error::NotFound(_))) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn unit_info(path: String, summary: &crate::version::store::UnitSummary) -> UnitInfo {
+    UnitInfo {
+        path,
+        uuid: uuid_to_hex(&summary.uuid),
         is_dir: summary.is_dir,
         size: summary.size,
         fragment_count: summary.fragment_count,
         version: summary.version,
-    })
+    }
 }
 
-// ── History + Commits (Phase 3 / Task 4) ─────────────────────────────────────
+// ── History + Commits ────────────────────────────────────────────────────────
 
 /// Per-version summary returned by [`history`].
 ///
@@ -329,94 +344,77 @@ fn uuid_to_hex(uuid: &crate::unit::Uuid) -> String {
     })
 }
 
-/// Return a [`CommitInfo`] for every commit stored in the container, sorted
-/// ascending by commitish string for determinism.
-///
-/// Commits that cannot be read or decoded are silently skipped.  This is a
-/// pure read — no writes, no locks, no side effects.
-pub fn commits(engine: &Engine) -> Vec<CommitInfo> {
-    let commit_paths = match engine.list(".sfs/commits/") {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut infos: Vec<CommitInfo> = commit_paths
-        .into_iter()
-        .filter_map(|path| {
-            let bytes = engine.read(&path).ok()?;
-            let commit = crate::commit::Commit::decode(&bytes).ok()?;
-            Some(CommitInfo {
-                commitish: uuid_to_hex(&commit.commitish),
-                title: commit.title,
-                message: commit.message,
-                parents: commit.parents.iter().map(uuid_to_hex).collect(),
-            })
-        })
-        .collect();
-
-    infos.sort_by(|a, b| a.commitish.cmp(&b.commitish));
-    infos
-}
-
-/// Return the content-version history for `path`, mapping each
-/// [`crate::block::BlockVersion`] to a [`VersionInfo`].
-///
-/// The `commitish` field of each [`VersionInfo`] is populated by scanning all
-/// commits in the container for one whose `entries` contains the unit's UUID at
-/// that exact content version.
-///
-/// Entries are returned in the same order as `Engine::history` (newest first).
-/// If `path` does not exist or has no content stream, an empty `Vec` is
-/// returned.
+/// Return a [`CommitInfo`] for every commit the container holds, each once,
+/// sorted ascending by commitish: the commits reachable from HEAD over parent
+/// links (commit units have no path since rc.3) and the commits stored under
+/// `.sfs/commits/` (written before rc.3).  Those that do not read or decode
+/// are named beside; their parents are then reached only through another
+/// commit.  A parent that is not in this container (not synced) is left out.
 ///
 /// This is a pure read — no writes, no locks, no side effects.
-pub fn history(engine: &Engine, path: &str) -> Vec<VersionInfo> {
-    let versions = engine.history(path).unwrap_or_default();
-    if versions.is_empty() {
-        return Vec::new();
-    }
-
-    // Resolve the unit's UUID once.
-    let unit_uuid = match engine.uuid_for_path(path) {
-        Ok(u) => u,
-        Err(_) => {
-            // Can't look up UUID — return versions without commitish.
-            return versions
-                .into_iter()
-                .map(|v| VersionInfo { version: v, commitish: None })
-                .collect();
-        }
-    };
-
-    // Build a lookup: content_ver → commitish_hex (for our specific unit_uuid).
-    // Enumerate all commit units and decode each one.
-    let commit_paths = engine.list(".sfs/commits/").unwrap_or_default();
-    let mut ver_to_commit: std::collections::HashMap<u64, String> =
-        std::collections::HashMap::new();
-
-    for path_str in &commit_paths {
-        let bytes = match engine.read(path_str) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        let commit = match crate::commit::Commit::decode(&bytes) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        for (entry_uuid, content_ver, _meta_ver) in &commit.entries {
-            if entry_uuid == &unit_uuid {
-                ver_to_commit
-                    .entry(*content_ver)
-                    .or_insert_with(|| uuid_to_hex(&commit.commitish));
+///
+/// # Errors
+///
+/// The key catalog or the commit HEAD points to does not read.
+pub fn commits(engine: &Engine) -> crate::Result<Listing<CommitInfo>> {
+    let mut seen: std::collections::HashSet<crate::unit::Uuid> = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    let mut unreadable = Vec::new();
+    let mut stack: Vec<crate::unit::Uuid> = Vec::new();
+    for path in engine.list(".sfs/commits/")? {
+        match engine.read(&path).and_then(|b| crate::commit::Commit::decode(&b)) {
+            Ok(commit) if seen.insert(commit.commitish) => {
+                stack.extend(commit.parents.iter().copied());
+                found.push(commit);
             }
+            Ok(_) => {}
+            Err(e) => unreadable.push(Unreadable { name: path, error: e.to_string() }),
         }
     }
-
-    versions
+    stack.extend(engine.commit_heads()?);
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match engine.commit_record(id).map(|record| record.commit) {
+            Ok(commit) => {
+                stack.extend(commit.parents.iter().copied());
+                found.push(commit);
+            }
+            Err(crate::Error::NotFound(_)) => {}
+            Err(e) => unreadable.push(Unreadable { name: uuid_to_hex(&id), error: e.to_string() }),
+        }
+    }
+    let mut items: Vec<CommitInfo> = found
         .into_iter()
-        .map(|v| VersionInfo {
-            version: v,
-            commitish: ver_to_commit.get(&v).cloned(),
+        .map(|commit| CommitInfo {
+            commitish: uuid_to_hex(&commit.commitish),
+            title: commit.title,
+            message: commit.message,
+            parents: commit.parents.iter().map(uuid_to_hex).collect(),
         })
-        .collect()
+        .collect();
+    items.sort_by(|a, b| a.commitish.cmp(&b.commitish));
+    Ok(Listing { items, unreadable })
+}
+
+/// Return the content-version history for `path`, newest first, each version
+/// with a commit that holds it ([`Engine::history_with_commits`]); empty if
+/// `path` does not exist or has no content stream.
+///
+/// This is a pure read — no writes, no locks, no side effects.
+///
+/// # Errors
+///
+/// A record of the history does not read; before, the history was empty then.
+pub fn history(engine: &Engine, path: &str) -> crate::Result<Vec<VersionInfo>> {
+    let states = match engine.history_with_commits(path) {
+        Err(crate::Error::NotFound(_)) => return Ok(Vec::new()),
+        states => states?,
+    };
+    let info = |(version, commits): (u64, Vec<[u8; 16]>)| VersionInfo {
+        version,
+        commitish: commits.first().map(uuid_to_hex),
+    };
+    Ok(states.into_iter().map(info).collect())
 }

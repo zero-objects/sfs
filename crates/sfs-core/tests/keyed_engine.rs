@@ -1,4 +1,4 @@
-//! Phase-5 key-injection tests: verify that `create_with_key` / `open_with_key`
+//! Key-injection tests: verify that `create_with_key` / `open_with_key`
 //! actually bind a real per-container root key.
 
 use sfs_core::version::store::Engine;

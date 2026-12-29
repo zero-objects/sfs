@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use std::process::ExitCode;
 use sfs_core::inspect;
-use sfs_tools::{open_ro, print_json, Args, Parsed};
+use sfs_tools::{open_ro, print_json, report_unreadable, Args, Parsed};
 
 const USAGE: &str = "Usage: sfs-ls [--json] [-l] <container>
 
@@ -10,6 +10,9 @@ const USAGE: &str = "Usage: sfs-ls [--json] [-l] <container>
 
   The sfs keyspace is flat (all paths enumerated directly); -R / --recursive
   is therefore a no-op and is accepted silently for script compatibility.
+
+  A unit whose record does not read is named on stderr, and the exit code
+  is not zero.
 
 Options:
   --json    Print a JSON array of objects with fields:
@@ -37,7 +40,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let units = inspect::unit_list(&engine);
+    let list = match inspect::unit_list(&engine) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("sfs-ls: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let units = list.items;
     if args.json {
         let arr: serde_json::Value = serde_json::Value::Array(
             units
@@ -69,5 +79,5 @@ fn main() -> ExitCode {
             println!("{}", u.path);
         }
     }
-    ExitCode::SUCCESS
+    report_unreadable("sfs-ls", &list.unreadable)
 }

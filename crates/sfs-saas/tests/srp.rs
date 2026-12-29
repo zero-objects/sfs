@@ -10,7 +10,7 @@ use sfs_saas::srp::{
     compute_u, compute_verifier, compute_x, h, strip0, to_hex, unwrap_root_key, wrap_root_key,
     SrpClientSession, SrpServerSession, K_HEX_CONST,
 };
-use sfs_saas::ServerStore;
+use sfs_saas::account::AccountStore;
 
 // ── Fixture path ──────────────────────────────────────────────────────────────
 
@@ -81,16 +81,19 @@ fn round_trip_handshake_correct_password() {
     let x = compute_x(salt, identity, password);
     let verifier = compute_verifier(&x);
 
-    let mut store = ServerStore::new();
-    let _ = store.register(identity, salt, &verifier);
+    let mut store = AccountStore::new_in_memory_tmp();
+    assert!(store.register(identity, salt, &verifier).expect("register"));
 
     // Step 1: client sends A.
     let client = SrpClientSession::new();
     let a_hex = client.step1();
 
     // Step 1: server reads credentials, creates session, sends B.
-    let (stored_salt, stored_verifier) = store.get_credentials(identity).unwrap();
-    let server = SrpServerSession::new(stored_salt, stored_verifier).unwrap();
+    let (stored_salt, stored_verifier) = store
+        .get_credentials(identity)
+        .expect("get_credentials")
+        .expect("registered");
+    let server = SrpServerSession::new(&stored_salt, &stored_verifier).unwrap();
     let b_hex = server.step1();
 
     // Step 2: client computes M1, K, and S_hex (needed for mutual-auth verify).
@@ -124,14 +127,17 @@ fn round_trip_handshake_wrong_password_fails() {
     let x = compute_x(salt, identity, correct_pw);
     let verifier = compute_verifier(&x);
 
-    let mut store = ServerStore::new();
-    let _ = store.register(identity, salt, &verifier);
+    let mut store = AccountStore::new_in_memory_tmp();
+    assert!(store.register(identity, salt, &verifier).expect("register"));
 
     let client = SrpClientSession::new();
     let a_hex = client.step1();
 
-    let (stored_salt, stored_verifier) = store.get_credentials(identity).unwrap();
-    let server = SrpServerSession::new(stored_salt, stored_verifier).unwrap();
+    let (stored_salt, stored_verifier) = store
+        .get_credentials(identity)
+        .expect("get_credentials")
+        .expect("registered");
+    let server = SrpServerSession::new(&stored_salt, &stored_verifier).unwrap();
     let b_hex = server.step1();
 
     // Client uses WRONG password — will compute wrong x → wrong S → wrong M1.
@@ -155,10 +161,13 @@ fn verifier_only_zk_no_password_in_store() {
     let x = compute_x(salt, identity, password);
     let verifier = compute_verifier(&x);
 
-    let mut store = ServerStore::new();
-    let _ = store.register(identity, salt, &verifier);
+    let mut store = AccountStore::new_in_memory_tmp();
+    assert!(store.register(identity, salt, &verifier).expect("register"));
 
-    let (_, stored_verifier) = store.get_credentials(identity).unwrap();
+    let (_, stored_verifier) = store
+        .get_credentials(identity)
+        .expect("get_credentials")
+        .expect("registered");
 
     // The password bytes must NOT appear in the stored verifier hex string.
     assert!(
@@ -228,18 +237,24 @@ fn root_key_wrap_blob_does_not_contain_raw_key() {
 }
 
 #[test]
-fn root_key_wrap_serverstore_roundtrip() {
-    let mut store = ServerStore::new();
+fn root_key_wrap_account_store_roundtrip() {
+    let mut store = AccountStore::new_in_memory_tmp();
     let account = "eve@example.com";
     let password = "eve-password";
     let salt = b"eve-wrap-salt";
     let root_key: [u8; 32] = [0xEEu8; 32];
 
     let blob = wrap_root_key(password, salt, &root_key).expect("wrap");
-    store.put_wrapped_key(account, blob.clone());
+    store
+        .put_wrapped_key(account, blob.clone())
+        .expect("put_wrapped_key");
 
-    let retrieved = store.get_wrapped_key(account).expect("must be stored");
-    let recovered = unwrap_root_key(password, salt, retrieved).expect("unwrap");
+    let retrieved = store
+        .get_wrapped_key(account)
+        .expect("get_wrapped_key")
+        .expect("must be stored");
+    assert_eq!(retrieved, blob, "stored blob must round-trip verbatim");
+    let recovered = unwrap_root_key(password, salt, &retrieved).expect("unwrap");
 
     assert_eq!(recovered, root_key);
 }
@@ -284,11 +299,14 @@ fn attack_a_equals_n_rejected() {
     let x = compute_x(salt, identity, password);
     let verifier = compute_verifier(&x);
 
-    let mut store = ServerStore::new();
-    let _ = store.register(identity, salt, &verifier);
+    let mut store = AccountStore::new_in_memory_tmp();
+    assert!(store.register(identity, salt, &verifier).expect("register"));
 
-    let (stored_salt, stored_verifier) = store.get_credentials(identity).unwrap();
-    let server = SrpServerSession::new(stored_salt, stored_verifier).unwrap();
+    let (stored_salt, stored_verifier) = store
+        .get_credentials(identity)
+        .expect("get_credentials")
+        .expect("registered");
+    let server = SrpServerSession::new(&stored_salt, &stored_verifier).unwrap();
 
     // A = N: non-zero as BigUint but A mod N == 0 → auth-bypass if unchecked.
     let result_n = server.step2(N_HEX, "any_m1");
@@ -352,15 +370,18 @@ fn full_mutual_auth_round_trip() {
     let x = compute_x(salt, identity, password);
     let verifier = compute_verifier(&x);
 
-    let mut store = ServerStore::new();
-    let _ = store.register(identity, salt, &verifier);
+    let mut store = AccountStore::new_in_memory_tmp();
+    assert!(store.register(identity, salt, &verifier).expect("register"));
 
     // Step 1.
     let client = SrpClientSession::new();
     let a_hex = client.step1();
 
-    let (stored_salt, stored_verifier) = store.get_credentials(identity).unwrap();
-    let server = SrpServerSession::new(stored_salt, stored_verifier).unwrap();
+    let (stored_salt, stored_verifier) = store
+        .get_credentials(identity)
+        .expect("get_credentials")
+        .expect("registered");
+    let server = SrpServerSession::new(&stored_salt, &stored_verifier).unwrap();
     let b_hex = server.step1();
 
     // Step 2 (client): returns (M1, K_client, S_hex).

@@ -1,6 +1,6 @@
-//! Ed25519 sign/verify primitive (Phase 7 Subsystem 1).
+//! Ed25519 sign/verify primitive.
 //!
-//! Wraps `ed25519-dalek` v2 with an opaque newtype so no dalek type ever
+//! Wraps `ed25519-dalek` v3 with an opaque newtype so no dalek type ever
 //! appears in a public function signature.  All functions are panic-free and
 //! `#![forbid(unsafe_code)]`-compatible.
 

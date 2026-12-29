@@ -1,0 +1,9 @@
+# For every build in this workspace.
+[env]
+# Random numbers of TLS and QUIC from the operating system and the CPU, without
+# AWS-LC's CPU jitter source: it checks itself at the start of a process and
+# calls abort() when the check fails, so a program ends without a word. In a
+# Windows VM that failed 27 of 30 runs of the tests in sync_cli.rs, and none
+# without the source. A build outside this workspace has to set the variable
+# itself; crates/sfs-saas/build.rs asks for it on Windows.
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

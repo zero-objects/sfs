@@ -183,6 +183,16 @@ int main(int argc, char **argv) {
         assert(nr == sizeof(bigdata) && "out_read should hold required size");
         fprintf(stdout, "  OK  buffer-too-small → code=%d needed=%zu\n",
                 rc, nr);
+
+        /* The same buffer reads the file in parts. */
+        size_t total = 0;
+        do {
+            CHECK(sfs_read_part(h, "/bigdata", total, tiny, sizeof(tiny), &nr),
+                  "sfs_read_part");
+            assert(memcmp(tiny, bigdata + total, nr) == 0);
+            total += nr;
+        } while (nr == sizeof(tiny));
+        assert(total == sizeof(bigdata) && nr == 0);
     }
 
     sfs_close(h);

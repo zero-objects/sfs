@@ -2,12 +2,16 @@
 #![forbid(unsafe_code)]
 use std::process::ExitCode;
 use sfs_core::inspect;
-use sfs_tools::{open_ro, print_json, Args, Parsed};
+use sfs_tools::{open_ro, print_json, report_unreadable, Args, Parsed};
 
 const USAGE: &str = "Usage: sfs-log [--json] <container> [<path>]
 
   Without <path>: list all commits in the container.
-  With <path>:    list the version history for that unit.
+  With <path>:    list the version history for that unit: the versions
+                  that sfs-cat --version can still read.
+
+  A commit that does not read is named on stderr, and the exit code is not
+  zero.
 
 Options:
   --json      Print JSON output.
@@ -40,11 +44,17 @@ fn main() -> ExitCode {
         // Distinguish "no such unit" from "exists, no history": history() maps a
         // missing path to an empty list, which would otherwise exit 0 silently
         // (inconsistent with sfs-stat/sfs-cat). Verify the path exists first.
-        if engine.uuid_for_path(path).is_err() {
-            eprintln!("sfs-log: no such unit: {path}");
-            return ExitCode::FAILURE;
-        }
-        let versions = inspect::history(&engine, path);
+        let versions = match engine.uuid_for_path(path).and_then(|_| inspect::history(&engine, path)) {
+            Ok(versions) => versions,
+            Err(sfs_core::Error::NotFound(_)) => {
+                eprintln!("sfs-log: no such unit: {path}");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("sfs-log: {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         if args.json {
             let arr: Vec<serde_json::Value> = versions
                 .iter()
@@ -66,7 +76,14 @@ fn main() -> ExitCode {
         }
     } else {
         // All commits.
-        let commits = inspect::commits(&engine);
+        let list = match inspect::commits(&engine) {
+            Ok(list) => list,
+            Err(e) => {
+                eprintln!("sfs-log: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let commits = list.items;
         if args.json {
             let arr: Vec<serde_json::Value> = commits
                 .iter()
@@ -85,6 +102,7 @@ fn main() -> ExitCode {
                 println!("{} {}", c.commitish, c.title);
             }
         }
+        return report_unreadable("sfs-log", &list.unreadable);
     }
 
     ExitCode::SUCCESS

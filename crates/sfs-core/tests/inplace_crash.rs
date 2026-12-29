@@ -7,7 +7,7 @@
 //! N overwrites, exactly-once history storage (no double-store / no orphaned live
 //! block), and an O(1) mount that does not walk parent chains.
 //!
-//! The overwrite steps (from write-16 / the store.rs implementation):
+//! The overwrite steps (`version/store/write.rs`):
 //!   1. read + RMW + reseal in one buffer            (no disk mutation)
 //!   2. copy OLD block to the tail as the undo image, fsync
 //!   3. overwrite the live slot in place
@@ -37,15 +37,17 @@ fn live_locs(eng: &Engine, path: &str) -> Vec<sfs_core::container::segment::Bloc
     rec.streams[StreamKind::Content as usize]
         .as_ref()
         .unwrap()
-        .locations
-        .clone()
+        .frags
+        .iter()
+        .map(|f| f.loc)
+        .collect()
 }
 
 /// Current version dot of fragment `frag` of `path`.
 fn frag_version(eng: &Engine, path: &str, frag: usize) -> u64 {
     let head = eng.head_record_addr(path).unwrap();
     let rec = eng.read_record_at(head).unwrap();
-    rec.streams[StreamKind::Content as usize].as_ref().unwrap().unit_map[frag]
+    rec.streams[StreamKind::Content as usize].as_ref().unwrap().frags[frag].version
 }
 
 /// Count self-describing evicted blocks in the eviction tail (magic occurrences).
@@ -303,11 +305,13 @@ fn o1_mount_does_not_walk_parent_chain() {
         }
     }
     let eng = reopen(&path);
-    // Mount decoded exactly ONE unit record (the head), NOT the 40-deep chain.
+    // Mount must not walk the 40-deep parent chain.  Format v13: the
+    // header records the forward frontier, so open decodes no unit record at
+    // all (before v13 it decoded exactly the one live head).
     assert_eq!(
         eng.mount_head_decodes(),
-        1,
-        "mount must decode only live heads (O(live)), not walk parent chains"
+        0,
+        "mount must not decode records (v13 frontier), let alone walk parent chains"
     );
     // Sanity: the deep history is intact and reads correctly.
     assert_eq!(eng.read("/f").unwrap(), vec![39u8; FRAG]);

@@ -1,4 +1,4 @@
-//! Integration tests for Task 13: Retention / Time-Machine-Eviction (D-3).
+//! Integration tests: Retention / Time-Machine-Eviction (D-3).
 //!
 //! # Test levels
 //!
@@ -56,6 +56,9 @@ fn make_scanned_block(
         timestamp,
         inplace_addr: 0,
         target_commit_seq: 0,
+        payload_off: 84,
+        tag: Vec::new(),
+        suite: None,
     }
 }
 
@@ -111,10 +114,12 @@ fn evicted_block_timestamp_roundtrip() {
         timestamp: 1_700_000_000,
         inplace_addr: 0,
         target_commit_seq: 0,
+        suite: sfs_core::crypto::CIPHER_AES256_GCM,
+        tag: Vec::new(),
     };
-    let encoded = block.encode();
+    let encoded = block.encode().unwrap();
     assert_eq!(&encoded[..8], &EVICT_MAGIC, "must start with EVICT_MAGIC");
-    let decoded = EvictedBlock::decode(&encoded, 5).expect("decode");
+    let decoded = EvictedBlock::decode(&encoded, 5, sfs_core::version::store::alt_suites(sfs_core::crypto::CIPHER_AES256_GCM)).expect("decode");
     assert_eq!(decoded.uuid, block.uuid);
     assert_eq!(decoded.frag, block.frag);
     assert_eq!(decoded.length, block.length);
@@ -136,9 +141,11 @@ fn evicted_block_zero_timestamp_roundtrip() {
         timestamp: 0,
         inplace_addr: 0,
         target_commit_seq: 0,
+        suite: sfs_core::crypto::CIPHER_AES256_GCM,
+        tag: Vec::new(),
     };
-    let encoded = block.encode();
-    let decoded = EvictedBlock::decode(&encoded, 4).expect("decode");
+    let encoded = block.encode().unwrap();
+    let decoded = EvictedBlock::decode(&encoded, 4, sfs_core::version::store::alt_suites(sfs_core::crypto::CIPHER_AES256_GCM)).expect("decode");
     assert_eq!(decoded.timestamp, 0);
 }
 
@@ -154,10 +161,12 @@ fn evicted_block_crc_corruption_rejected() {
         timestamp: 42,
         inplace_addr: 0,
         target_commit_seq: 0,
+        suite: sfs_core::crypto::CIPHER_AES256_GCM,
+        tag: Vec::new(),
     };
-    let mut encoded = block.encode();
+    let mut encoded = block.encode().unwrap();
     encoded[10] ^= 0xFF; // corrupt body
-    assert!(EvictedBlock::decode(&encoded, 4).is_err());
+    assert!(EvictedBlock::decode(&encoded, 4, sfs_core::version::store::alt_suites(sfs_core::crypto::CIPHER_AES256_GCM)).is_err());
 }
 
 // ── Unit: Schedule bucketing ─────────────────────────────────────────────────
@@ -271,6 +280,20 @@ fn time_machine_keeps_all_full_res_blocks() {
     ];
     let drop = apply_strategy(&blocks, &strategy, now);
     assert!(drop.is_empty(), "all full-res blocks must be kept; drop={drop:?}");
+}
+
+/// Timestamps are seconds: of the versions of one second the last stays, wherever
+/// its block lies.
+#[test]
+fn time_machine_keeps_the_last_version_of_a_second() {
+    let now = 1_000_000i64;
+    let strategy = EvictionStrategy::TimeMachine(Schedule::DEFAULT);
+    for age in [60, 5 * SECS_PER_HOUR] {
+        let blocks: Vec<_> = [7, 9, 8]
+            .map(|version| ScannedEvictedBlock { old_version: version, ..make_scanned_block(1, 0, now - age, vec![]) })
+            .into();
+        assert_eq!(apply_strategy(&blocks, &strategy, now), vec![0, 2], "{age} s old");
+    }
 }
 
 #[test]
@@ -782,7 +805,7 @@ fn e2e_evict_drops_unpinned_version_makes_it_unavailable() {
     // live block was NOT evicted (it's still in LiveMid).  The EvictionTail
     // block that was dropped was the copy of v1 pushed there when v2 was written.
     //
-    // NOTE: checkout uses PersistenceStore::resolve_with_version which walks
+    // NOTE: checkout uses PersistenceStore::resolve_exact_version which walks
     // the unit record chain and reads from the LIVE block locations, not from
     // the EvictionTail.  The eviction drops the tail copy, not the live block.
     // So checkout of v1 still resolves (via the parent record's live location).
@@ -841,4 +864,107 @@ fn forward_grow_after_eviction_keeps_tail_block_visible() {
     );
     // And it must still be pinned-and-kept (v1 is committed), never dropped.
     assert_eq!(report.dropped, 0, "pinned tail block must not be dropped");
+}
+
+// ── What evict reads ─────────────────────────────────────────────────────────
+
+/// `evict` decides by the header of an old version.  Its content may be damaged;
+/// a header that says nothing stays where it is.
+#[test]
+fn evict_reads_the_headers() {
+    let dir = tempdir().unwrap();
+    let content = |round: u8| vec![round; 256 << 10];
+    // The damage is there at the open, or comes while the engine has the container
+    // open.  Windows does not let anybody else write then.
+    for at_open in [true, false] {
+        if cfg!(windows) && !at_open {
+            continue;
+        }
+        let path = dir.path().join(format!("headers-{at_open}.sfs"));
+        let mut e = Engine::create(&path).unwrap();
+        for unit in ["/a", "/b", "/c"] {
+            e.create_unit(unit).unwrap();
+            e.write_with_timestamp(unit, 0, &content(1), 1_000).unwrap();
+            e.write_with_timestamp(unit, 0, &content(2), 1_000).unwrap();
+        }
+        let engine = (!at_open).then_some(e);
+        let raw = std::fs::read(&path).unwrap();
+        let old: Vec<usize> = (0..raw.len()).step_by(4096).filter(|&at| raw[at..].starts_with(&EVICT_MAGIC)).collect();
+        assert_eq!(old.len(), 3);
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            for at in [old[0] + 5000, old[1] + 28] {
+                file.seek(SeekFrom::Start(at as u64)).unwrap();
+                file.write_all(&[0xa5; 4]).unwrap();
+            }
+        }
+        let mut e = engine.unwrap_or_else(|| Engine::open(&path).unwrap());
+        let report = e.evict_with_strategy(1_000_000, EvictionStrategy::Horizon { keep: SECS_PER_HOUR }).unwrap();
+        assert_eq!((report.scanned, report.dropped), (2, 2), "damaged at the open: {at_open}");
+        for unit in ["/a", "/b", "/c"] {
+            assert_eq!(e.read(unit).unwrap(), content(2));
+        }
+    }
+}
+
+/// What a session has not written is from before it, or from when somebody says.
+/// Before, it got the time of the overwrite, and thinning kept only the next
+/// version of the same second.
+#[test]
+fn the_version_from_before_the_session_is_the_oldest() {
+    let dir = tempdir().unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    for date in [None, Some(now - 3 * SECS_PER_DAY), Some(now + SECS_PER_DAY)] {
+        let path = dir.path().join(format!("{date:?}.sfs"));
+        let mut e = Engine::create(&path).unwrap();
+        e.create_unit("/a").unwrap();
+        e.write("/a", 0, b"before").unwrap();
+        drop(e);
+        let mut e = Engine::open(&path).unwrap();
+        assert!(!e.content_dated("/a").unwrap() && e.content_dated("/b").unwrap());
+        if date.is_some() {
+            e.date_content("/a", date).unwrap();
+            assert!(e.content_dated("/a").unwrap());
+        }
+        for i in 0..4u8 {
+            e.write("/a", 0, &[i; 6]).unwrap();
+        }
+        let old = scan(&e);
+        let first = old.iter().min_by_key(|b| b.old_version).unwrap();
+        assert!(old.iter().all(|b| b.old_version == first.old_version || b.timestamp > first.timestamp), "{date:?}");
+        match date {
+            Some(date) if date < now => assert_eq!(first.timestamp, date),
+            _ => assert!((now - 1..now + 60).contains(&first.timestamp)),
+        }
+        // Five days on the versions of one day are one.
+        let report = e.evict(now + 5 * SECS_PER_DAY).unwrap();
+        let days = if date.is_some_and(|d| d < now) { 2 } else { 1 };
+        assert!((days..=days + 1).contains(&report.kept), "{date:?}: {report:?}");
+        assert!(days == 1 || scan(&e).iter().any(|b| b.old_version == first.old_version), "{date:?}");
+    }
+}
+
+fn scan(e: &Engine) -> Vec<ScannedEvictedBlock> {
+    let (low, end) = sfs_core::inspect::space_stats(e).tail_region;
+    let alt = sfs_core::version::store::alt_suites(e.header().cipher);
+    sfs_core::retention::scan_eviction_tail(e.backend(), low, end, alt).unwrap()
+}
+
+/// The commits of a version can take more than the first block of it.
+#[test]
+fn evict_sees_a_pin_behind_the_first_block() {
+    let dir = tempdir().unwrap();
+    let mut e = Engine::create(&dir.path().join("pins.sfs")).unwrap();
+    e.create_unit("/a").unwrap();
+    e.write_with_timestamp("/a", 0, b"named often", 1_000).unwrap();
+    let first = e.commit(&["/a"], "0", "").unwrap();
+    for i in 1..300 {
+        e.commit(&["/a"], &i.to_string(), "").unwrap();
+    }
+    e.write_with_timestamp("/a", 0, b"named never", 1_000).unwrap();
+    e.write_with_timestamp("/a", 0, b"the last one", 1_000).unwrap();
+    let report = e.evict_with_strategy(1_000_000, EvictionStrategy::Horizon { keep: SECS_PER_HOUR }).unwrap();
+    assert_eq!((report.scanned, report.dropped, report.pinned_kept), (2, 1, 1));
+    assert_eq!(e.checkout_at_commit("/a", first).unwrap(), b"named often");
 }

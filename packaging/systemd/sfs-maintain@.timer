@@ -1,4 +1,4 @@
-# sfs online maintenance timer (WS12 12.7).
+# sfs online maintenance timer.
 #
 # Enable per mounted container, e.g.:
 #   systemctl enable --now 'sfs-maintain@mnt-vault.timer'

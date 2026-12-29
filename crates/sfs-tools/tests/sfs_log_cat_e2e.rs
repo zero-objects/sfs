@@ -15,6 +15,26 @@ fn cat_current_content() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"v2");
 }
+/// A content of several parts with a hole, and the version before it.
+#[test]
+fn cat_reads_in_parts() {
+    let c = make();
+    let mut e = Engine::open(&c).unwrap();
+    let content: Vec<u8> = (0..5 << 20).map(|i: u32| (i ^ (i >> 9)) as u8).collect();
+    e.write("/f", 0, &content).unwrap();
+    let version = e.history("/f").unwrap()[0];
+    e.extend("/f", 14 << 20).unwrap();
+    drop(e);
+    let cat = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sfs-cat")).args(args).arg(&*c).arg("/f").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    assert!(cat(&["--version", &version.to_string()]) == content);
+    let mut longer = content;
+    longer.resize(14 << 20, 0);
+    assert!(cat(&[]) == longer);
+}
 #[test]
 #[allow(clippy::len_zero)]
 fn log_lists_versions() {

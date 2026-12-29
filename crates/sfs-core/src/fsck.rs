@@ -16,25 +16,24 @@
 //!
 //! 1. **Catalog integrity** — every path in the live catalog resolves to a
 //!    decodable head `UnitRecord` (via [`Engine::unit_summary`]).
-//! 2. **Content integrity** — every live unit's content is read and
-//!    AEAD-verified (via [`Engine::read`]).  With the default AES-256-GCM
-//!    cipher, any tampered ciphertext byte causes the auth-tag verification to
-//!    fail, and `Engine::read` returns `Err` — so content corruption is
-//!    detected deterministically.
+//! 2. **Content integrity** — the metadata of every live unit and every
+//!    block of its content and of its diverged versions is read and checked
+//!    ([`Engine::verify_unit`]), one fragment at a time, so a file longer than
+//!    the memory is no problem.  Under AES-256-GCM the auth tag shows any
+//!    changed byte; under XTS and NONE it is the MAC the record names.  A
+//!    block that a sync has not brought yet is reported as well: reading
+//!    there fails.
 //! 3. **Allocator sanity** — the live high-water-mark, eviction-tail low
 //!    watermark, and container length are cross-checked for three invariants.
 //!
 //! # Known limitations
 //!
-//! - **XTS cipher — no auth tag**: if the container was created with an
-//!   XTS-mode cipher (Design Doc D-7), there is no AEAD authentication tag.
-//!   A tampered content byte will decrypt silently to garbage; `Engine::read`
-//!   will return `Ok` with wrong bytes.  This limitation is inherent to
-//!   XTS and cannot be detected by a read-only `check`.  Containers using
-//!   XTS must maintain an out-of-band hash to detect content tampering.
+//! - **XTS and NONE before format v14** — a record from before v14 names no
+//!   MACs, so a changed byte in a block under one of these suites is not
+//!   found.  The first write to such a unit gives it MACs.
 //! - **Orphan detection** — deep orphan detection (scanning raw blocks for
 //!   unit records not reachable from the live catalog) is performed by
-//!   `fsck::repair` (Task 9), which calls `recovery::scan_recover`.  A
+//!   `fsck::repair`, which calls `recovery::scan_recover`.  A
 //!   read-only `check` cannot determine orphanhood without a raw block scan
 //!   that would require writing to rebuild the catalog.  The `orphans` field
 //!   is therefore always empty here; see `FsckReport::orphans` for details.
@@ -61,7 +60,7 @@ pub struct FsckReport {
     /// Total number of live units checked (one increment per path visited).
     pub blocks_checked: u64,
 
-    /// Paths whose content failed AEAD verification (`Engine::read` returned
+    /// Paths whose content failed AEAD verification (`Engine::verify_unit` returned
     /// `Err`).  For AES-256-GCM containers this means either the ciphertext or
     /// the auth tag was corrupted.  For XTS containers this field will be empty
     /// even if content was tampered (XTS has no auth tag — see module docs).
@@ -81,8 +80,8 @@ pub struct FsckReport {
 
     /// Units that exist as records on disk but are not reachable from the live
     /// catalog.  **Always empty** in the read-only `check`; deep orphan
-    /// detection requires a raw block scan and is performed by `fsck::repair`
-    /// (Task 9), which calls `recovery::scan_recover`.
+    /// detection requires a raw block scan and is performed by `fsck::repair`,
+    /// which calls `recovery::scan_recover`.
     pub orphans: Vec<String>,
 }
 
@@ -98,7 +97,7 @@ pub struct FsckReport {
 /// 2. For each path:
 ///    - Call `engine.unit_summary(path)` to verify the head record decodes
 ///      cleanly.  Failure → push to `catalog_issues`.
-///    - Call `engine.read(path)` to read and AEAD-verify the full content.
+///    - Call `engine.verify_unit(path)` to read and check metadata and content.
 ///      Failure → push to `crc_failures`.
 ///    - Increment `blocks_checked`.
 /// 3. Check allocator invariants (`live_hwm`, `tail_low`, `container_len`).
@@ -137,10 +136,7 @@ pub fn check(engine: &Engine) -> FsckReport {
             catalog_issues.push(format!("path {path}: head record decode failed: {e}"));
         }
 
-        // Read and AEAD-verify content.  For AES-256-GCM (the default cipher),
-        // any tampered ciphertext byte causes the auth tag check to fail and
-        // `read` returns Err.
-        if let Err(e) = engine.read(path) {
+        if let Err(e) = engine.verify_unit(path) {
             crc_failures.push(format!("path {path}: content read/verify failed: {e}"));
         }
 
@@ -220,7 +216,7 @@ pub struct RepairOutcome {
 /// Repair the container at `path` with a mandatory pre-repair backup.
 ///
 /// `root_key` is the per-container AEAD root key the container was created with.
-/// For keyless/local containers pass [`PHASE1_KEY`]; for keyed (synced / client-encrypted)
+/// For keyless/local containers pass `PHASE1_KEY`; for keyed (synced / client-encrypted)
 /// containers pass the real 32-byte key (e.g. obtained via password-unwrap of
 /// the server-stored wrapped blob).  The key is threaded into both the
 /// `open_with_key` reports and the `scan_recover` rebuild; a wrong key makes
@@ -317,6 +313,12 @@ pub fn repair(
             recover_report.uuid_heads_rebuilt
         ));
     }
+    if recover_report.units_named_by_record > 0 {
+        actions.push(format!(
+            "took the paths of {} units from their records",
+            recover_report.units_named_by_record
+        ));
+    }
     if recover_report.units_relinked_lostfound > 0 {
         actions.push(format!(
             "re-linked {} units to lost+found",
@@ -331,6 +333,24 @@ pub fn repair(
     }
     if recover_report.header_recovered_from_backup {
         actions.push("header recovered from backup".to_string());
+    }
+    if recover_report.commit_units_kept > 0 {
+        actions.push(format!(
+            "kept {} commit units reachable from HEAD",
+            recover_report.commit_units_kept
+        ));
+    }
+    if recover_report.commits_unreadable > 0 {
+        actions.push(format!(
+            "{} commits reachable from HEAD unreadable",
+            recover_report.commits_unreadable
+        ));
+    }
+    if let Some(e) = &recover_report.commit_pass_error {
+        actions.push(format!("commit unit pass failed: {e}"));
+    }
+    if let Some(e) = &recover_report.commit_head_error {
+        actions.push(format!("HEAD in .sfs/COMMIT_HEAD not moved into the header: {e}"));
     }
 
     // ── 4. After report ───────────────────────────────────────────────────────

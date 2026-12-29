@@ -1,4 +1,4 @@
-//! `sfs-peer` — serve or sync an sfs container peer-to-peer (P8.4 S4, D-8).
+//! `sfs-peer` — serve or sync an sfs container peer-to-peer (D-8).
 //!
 //! ```text
 //! sfs-peer serve <container.sfs> [--bind 0.0.0.0:7440] [--account p2p] [--key-hex <64 hex>]
@@ -7,16 +7,16 @@
 //! sfs-peer pair  <cert.der>
 //! ```
 //!
-//! # Pairing model (S4, manual — deliberately no mDNS/DHT)
+//! # Pairing model (manual — deliberately no mDNS/DHT)
 //!
 //! `serve` generates (or reuses) a self-signed TLS identity next to the
 //! container (`<container>.peer-cert.der` / `.peer-key.der`) and prints its
 //! **fingerprint**.  The operator transfers the cert file to the other peer
 //! once (any channel) and verifies the fingerprint out-of-band — the same
-//! trust ceremony as the P8.1 identity fingerprints.  `sync` pins exactly
+//! trust ceremony as the identity fingerprints.  `sync` pins exactly
 //! that certificate; no CA, no TOFU.
 //!
-//! Auth on the wire is the P8.4 key-possession proof: both sides must hold
+//! Auth on the wire is a proof of key possession: both sides must hold
 //! the container root key (no accounts, no passwords).
 
 use std::net::SocketAddr;
@@ -27,7 +27,7 @@ use sfs_core::crypto::fingerprint::fingerprint;
 use sfs_core::version::store::Engine;
 use sfs_saas::net::NetTransport;
 use sfs_saas::p2p::serve_p2p_tls;
-use sfs_sync::{SyncEngine, SyncOutcome};
+use sfs_sync::SyncEngine;
 
 /// The PUBLIC insecure test key (32 × 0x42) — same constant the rest of the
 /// tree calls PHASE1_KEY. A container keyed with it has NO confidentiality.
@@ -93,7 +93,7 @@ fn root_key_from(args: &[String]) -> Result<[u8; 32], String> {
 }
 
 /// Cert fingerprint for the pairing ceremony: SHA-256 of the DER, rendered
-/// with the P8.1 fingerprint encoding (Crockford base32, grouped).
+/// with the fingerprint encoding (Crockford base32, grouped).
 fn cert_fingerprint(cert_der: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(cert_der);
@@ -235,7 +235,7 @@ fn cmd_sync(args: &[String]) -> ExitCode {
     };
 
     // WriterSet containers with an identity seed converge re-keys incrementally.
-    let outcome = match flag(args, "--seed-hex") {
+    let report = match flag(args, "--seed-hex") {
         Some(seed_hex) => {
             let Some(seed) = parse_hex32(&seed_hex) else {
                 eprintln!("sync: --seed-hex must be 64 hex chars");
@@ -252,14 +252,53 @@ fn cmd_sync(args: &[String]) -> ExitCode {
             }
         }
         None => match SyncEngine::sync(&mut engine, &mut transport, &account) {
-            Ok(()) => SyncOutcome::Converged,
+            Ok(r) => r,
             Err(e) => {
                 eprintln!("sync: {e}");
                 return ExitCode::FAILURE;
             }
         },
     };
-    println!("sync outcome: {outcome:?}");
+    println!("sync outcome: {:?}", report.outcome);
+    for s in &report.skipped {
+        let side = if s.refused_by_peer { "the peer" } else { "this replica" };
+        match &s.reason {
+            sfs_sync::SkipReason::PathBound { path } => {
+                eprintln!("sync: left out {path} (path bound to another unit on {side})");
+            }
+            sfs_sync::SkipReason::KeyUnavailable { key_epoch } => {
+                eprintln!("sync: left out {} (no key for key epoch {key_epoch} on {side})", item_name(s));
+            }
+            sfs_sync::SkipReason::BlockRejected => {
+                eprintln!("sync: left out {} (block does not match its signed MAC, on {side})", item_name(s));
+            }
+            sfs_sync::SkipReason::RecordRejected => {
+                eprintln!("sync: left out {} (record refused: no accepted signer, or it does not open or agree with its signed part; on {side})", item_name(s));
+            }
+            sfs_sync::SkipReason::BlockUnavailable { .. } => {
+                eprintln!("sync: left out {} (block not on the transport)", item_name(s));
+            }
+            sfs_sync::SkipReason::BlockUnreadable => {
+                eprintln!("sync: left out {} (block does not open, on {side})", item_name(s));
+            }
+            // Step 0b of the round: the peer refused this replica's set.
+            sfs_sync::SkipReason::WriterSetRejected if s.refused_by_peer => eprintln!(
+                "sync: left out this replica's Writer-Set, refused by the peer (a lower epoch than its own, another owner, or a signature it does not verify)"
+            ),
+            // Ring entries only (`RingClient::pull`).
+            sfs_sync::SkipReason::WriterSetRejected => {
+                eprintln!("sync: left out a Writer-Set that does not open, has another owner or is for another container")
+            }
+            sfs_sync::SkipReason::GrantRejected => eprintln!(
+                "sync: left out a key grant that is not signed by this container's owner, does not open for this replica or carries another container's integrity key"
+            ),
+            sfs_sync::SkipReason::BlocksDirectUnavailable => eprintln!(
+                "sync: left out {} (a change sent direct whose blocks are not at the relay's reading client)",
+                item_name(s)
+            ),
+            sfs_sync::SkipReason::EntryUndecodable => eprintln!("sync: left out a ring entry that does not decode"),
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -281,5 +320,14 @@ fn cmd_pair(args: &[String]) -> ExitCode {
             eprintln!("pair: cannot read {cert_path}: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `unit <hex uuid>` or `unit <hex uuid> fragment <n>` for a report line.
+fn item_name(k: &sfs_sync::Skipped) -> String {
+    let hex: String = k.uuid.iter().map(|b| format!("{b:02x}")).collect();
+    match k.frag {
+        Some(f) => format!("unit {hex} fragment {f}"),
+        None => format!("unit {hex}"),
     }
 }

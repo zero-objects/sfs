@@ -11,7 +11,7 @@ pub type FragIndex = u32;
 
 /// Monotonically increasing version counter attached to a block write.
 ///
-/// Since Phase 5 Task 4a this value is a **causal dot** packed as
+/// The value is a **causal dot** packed as
 /// `B = (sync_id << 16) | host_alias` — see [`pack_dot`], [`dot_host`],
 /// [`dot_sync_id`].
 pub type BlockVersion = u64;
@@ -57,7 +57,7 @@ pub const FRAGSIZE_FLOOR_EXP: u8 = 12;
 /// Return `true` if version vector `vv` has already seen dot `d`.
 ///
 /// A dot `d` is "seen" by `vv` iff `vv.get(dot_host(d)) >= dot_sync_id(d)`.
-/// This is the causal "has seen" predicate used in T4b conflict classification.
+/// This is the causal "has seen" predicate that tells a conflict from an update.
 ///
 /// A zero dot (`d == 0`) — the hole / unassigned sentinel — is considered seen
 /// by every VV.

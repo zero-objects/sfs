@@ -43,8 +43,6 @@ pub struct Identity {
     /// Ed25519 signing public key (derived and cached for cheap access).
     signing_pub: [u8; 32],
     /// Ed25519 signing key handle (opaque — no secret bytes exposed).
-    // Used by store.rs (Task 3) via signing_key(). Allow until Task 3 lands.
-    #[allow(dead_code)]
     signing_key: SigningKeyHandle,
     /// X25519 static secret for ECDH-based key-unwrapping.
     x25519_secret: StaticSecret,
@@ -87,25 +85,22 @@ impl Identity {
 
     /// Return a reference to the signing key handle.
     ///
-    /// Used by `store.rs` (Task 3) to sign records.
-    // Allow until Task 3 lands.
-    #[allow(dead_code)]
+    /// The engine takes the handle itself ([`Self::into_signing_key`]).
+    #[cfg(test)]
     pub(crate) fn signing_key(&self) -> &SigningKeyHandle {
         &self.signing_key
     }
 
     /// Return a reference to the X25519 static secret.
     ///
-    /// Used by `key_grant.rs` (Task 2) to call `secret.diffie_hellman(&peer_pub)`.
-    // Allow until Task 2 lands.
-    #[allow(dead_code)]
+    /// Used by `key_grant.rs` to call `secret.diffie_hellman(&peer_pub)`.
     pub(crate) fn x25519_secret(&self) -> &StaticSecret {
         &self.x25519_secret
     }
 
     /// Consume this `Identity` and return the owned signing key handle.
     ///
-    /// Used by `store.rs` `open_with_grant_and_signing` to install the grantee's
+    /// Used by `Engine::open_with_grant_and_signing` to install the grantee's
     /// signing key into an engine that was opened via a key-grant blob.
     pub(crate) fn into_signing_key(self) -> SigningKeyHandle {
         self.signing_key

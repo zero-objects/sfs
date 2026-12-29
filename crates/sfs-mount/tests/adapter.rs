@@ -1,7 +1,5 @@
-// TDD RED → GREEN: tests were written BEFORE FsAdapter existed.
-// Run `cargo test -p zero-sfs-mount --test adapter` to verify.
-//
-// E2E via a real FUSE mount is deferred to Task 8 (T8).
+//! Tests of the adapter without a mount; `e2e_mount_unix.rs` and
+//! `e2e_mount_windows.rs` mount for real.
 
 use std::path::Path;
 
@@ -257,12 +255,11 @@ fn open_file_returns_fh() {
     let dir_reply = adapter.lookup(InodeTable::ROOT_INO, "dir").expect("dir");
     let file_reply = adapter.lookup(dir_reply.ino, "a").expect("a");
 
-    // T5 contract: fh is a non-zero handle ID (monotonically allocated).
-    // T4 used fh == ino; T5 replaced that with a real handle counter.
+    // fh is a non-zero handle ID (monotonically allocated).
     let fh = adapter
         .open_fh(file_reply.ino, true, false)
         .expect("open file a");
-    assert_ne!(fh, 0, "T5 contract: fh must be non-zero");
+    assert_ne!(fh, 0, "fh must be non-zero");
 }
 
 #[test]
@@ -360,12 +357,6 @@ fn getattr_empty_file_is_file_not_dir() {
     assert_eq!(attr.size, 0, "empty file has size 0");
 }
 
-// Note: the mode-readback test (unit whose meta stream encodes mode 0600 →
-// getattr returns mode 0600) requires T5's setattr write path to store a meta
-// stream.  The getattr decode path is already wired: when a meta stream is
-// present it is read from the backend and decoded by attr_from_unit.  The
-// round-trip test lands with T5-setattr.
-
 // ── collision-free intermediate-dir inodes (MINOR-C fix) ───────────────────────
 
 #[test]
@@ -459,12 +450,13 @@ fn tempdir() -> TempDir {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CTR: AtomicU64 = AtomicU64::new(0);
     let n = CTR.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("sfs_adapter_test_{n}"));
+    // The process id as well: nextest runs every test in its own process.
+    let path = std::env::temp_dir().join(format!("sfs_adapter_test_{}_{n}", std::process::id()));
     std::fs::create_dir_all(&path).expect("create temp dir");
     TempDir(path)
 }
 
-// ── symlink / readlink (Phase 8.5 FS-driver) ──────────────────────────────────
+// ── symlink / readlink ────────────────────────────────────────────────────────
 
 #[test]
 fn symlink_create_and_readlink_roundtrip() {
@@ -521,7 +513,7 @@ fn symlink_survives_reopen() {
     assert_eq!(adapter.readlink(looked.ino).unwrap(), "/some/where");
 }
 
-// ── Error codes (Phase 8.5 FS-driver): EEXIST ─────────────────────────────────
+// ── Error codes: EEXIST ───────────────────────────────────────────────────────
 
 #[test]
 fn create_over_existing_returns_exists() {
@@ -542,7 +534,7 @@ fn create_over_existing_returns_exists() {
     assert!(matches!(e3, FsError::Exists), "symlink over existing must be Exists, got {e3:?}");
 }
 
-// ── Partial chown / utimens (Phase 8.5 FS-driver) ─────────────────────────────
+// ── Partial chown / utimens ───────────────────────────────────────────────────
 
 #[test]
 fn partial_chown_updates_only_supplied_field() {

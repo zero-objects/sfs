@@ -1,4 +1,4 @@
-# sfsd control socket — systemd socket activation (WS12 12.6)
+# sfsd control socket — systemd socket activation
 #
 # The daemon (sfsd.service) receives this listening socket as fd 3 via
 # $LISTEN_FDS, so it need not be running until the first client connects.

@@ -1,4 +1,4 @@
-//! P8.4 S3 — peer-to-peer authentication primitives (D-8).
+//! Peer-to-peer authentication primitives (D-8).
 //!
 //! Peers of one container share the root key (D-12: binary container access),
 //! so peer auth is a **key-possession proof** — no accounts, no passwords, no

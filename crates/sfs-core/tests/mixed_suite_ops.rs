@@ -1,5 +1,5 @@
-//! T-04: operations on MIXED-suite records. A record whose fragments span two
-//! cipher suites (P6S2 — a peer kept stale-suite blocks while pulling a
+//! Operations on MIXED-suite records. A record whose fragments span two
+//! cipher suites (a peer kept stale-suite blocks while pulling a
 //! re-ciphered fragment) must read correctly AND survive every mutating /
 //! maintenance op: truncate, extend, write_meta, defrag. Read correctness is
 //! itself the proof of per-fragment suite handling — decrypting an XTS block as
@@ -43,13 +43,19 @@ fn build_mixed(dir: &std::path::Path) -> (Engine, Vec<u8>) {
     }
     assert_eq!(b.read("/f").unwrap(), content, "B synced uniform-GCM");
 
-    // A re-ciphers to XTS (preserves plaintext + unit_map versions; only
-    // content_suite/locations change). Pull ONLY fragment 0 (now XTS) into B —
+    // A re-ciphers to XTS (preserves plaintext + fragment versions; only
+    // suite/locations change). Pull ONLY fragment 0 (now XTS) into B —
     // B keeps its stale GCM fragment 1 ⇒ MIXED record.
     a.recipher(CIPHER_XTS_AES256).unwrap();
     let (xts_ct0, xts_suite0) = a.export_block(uuid, 0, ver).unwrap();
     assert_eq!(xts_suite0, CIPHER_XTS_AES256, "frag 0 is XTS after recipher");
-    b.import_block(uuid, 0, ver, &xts_ct0, 4096, xts_suite0).unwrap();
+    // `import_block` leaves a block that is there; the overwrite replaces it.
+    let epoch = b.key_epoch();
+    assert!(b.replace_block_at_epoch(uuid, 0, ver, &xts_ct0, xts_suite0, epoch).unwrap(), "B takes A's suite");
+    let head = b.read_record_at(b.head_record_addr("/f").unwrap()).unwrap();
+    let suites: Vec<_> = head.streams[0].as_ref().unwrap().frags.iter().map(|f| f.suite).collect();
+    assert_eq!(suites[0], CIPHER_XTS_AES256, "fragment 0 is XTS on B");
+    assert!(suites[1..].iter().all(|&s| s != CIPHER_XTS_AES256), "the others keep their suite: {suites:?}");
 
     // Read must still return the original content: frag 0 opened as XTS, the
     // rest as GCM. A wrong per-fragment suite would fail closed here.

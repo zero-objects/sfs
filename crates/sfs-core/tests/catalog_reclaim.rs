@@ -1,4 +1,4 @@
-//! P8.6 — catalog CoW node reclamation inside transactions.
+//! Catalog CoW node reclamation inside transactions.
 //!
 //! The copy-on-write catalog re-copies the whole root→leaf spine on every `put`.
 //! Inside a transaction the allocator opens a *reclaim scope*: superseded spine
@@ -12,8 +12,8 @@
 //!   2. **Crash safety** — if we crash before the transaction commits, the
 //!      previously-committed baseline is byte-intact (reclamation never frees a
 //!      block reachable from a committed root).
-//!   3. **Bounded growth** — the same units written under one transaction produce
-//!      a dramatically smaller container than one-transaction-per-unit.
+//!   3. **Bounded growth** — the same units written one by one take about as much
+//!      as in one transaction: replaced nodes are free with the commit.
 
 use sfs_core::version::store::Engine;
 use tempfile::TempDir;
@@ -129,7 +129,7 @@ fn reclaim_bounds_container_growth_vs_per_transaction() {
     }
     let size_batched = std::fs::metadata(&path_a).unwrap().len();
 
-    // (b) One transaction per unit (no cross-unit reclamation).
+    // (b) One transaction per unit.
     let dir_b = TempDir::new().unwrap();
     let path_b = dir_b.path().join("perop.sfs");
     {
@@ -142,14 +142,11 @@ fn reclaim_bounds_container_growth_vs_per_transaction() {
     }
     let size_perop = std::fs::metadata(&path_b).unwrap().len();
 
+    // Outside a transaction the replaced nodes are free with each commit, so
+    // both containers hold about the same; before, one commit per unit took
+    // several times as much.
     assert!(
-        size_batched < size_perop,
-        "batched container {size_batched} must be smaller than per-op {size_perop}",
-    );
-    // Prefix-heavy paths make the per-op leak large; batched must be well under
-    // half the per-op size.
-    assert!(
-        size_batched.saturating_mul(2) < size_perop,
-        "reclaim should cut container size by >2×: batched={size_batched} per-op={size_perop}",
+        size_perop <= size_batched + size_batched / 4,
+        "batched={size_batched} per-op={size_perop}",
     );
 }

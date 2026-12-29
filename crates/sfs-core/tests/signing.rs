@@ -1,28 +1,46 @@
-//! Task 2 tests: `UnitRecord::signing_payload()` and the optional `signature` wire field.
+//! Tests: `UnitRecord::signing_payload()` and the optional signature in `UnitRecord::signed`.
 //!
 //! Runs as integration tests so they can import public types without
 //! `#[cfg(test)]` gates.
 
 use sfs_core::container::segment::BlockLoc;
-use sfs_core::unit::{CommitBitmap, StreamMeta, UnitRecord};
+use sfs_core::crypto::{CIPHER_AES256_GCM, CIPHER_NONE};
+use sfs_core::unit::{AltSuites, CommitBitmap, FragEntry, Signed, StreamMeta, UnitRecord, Written};
 use sfs_core::version::vector::VersionVector;
+
+/// Header suites of a GCM container for records before v14 (`decode` needs
+/// them; the records here are v14).
+const ALT: AltSuites = AltSuites { content: CIPHER_AES256_GCM, meta: CIPHER_AES256_GCM };
+
+/// Sets the signature of `rec`, keeping the rest of the signed part.
+fn set_signature(rec: &mut UnitRecord, sig: Option<[u8; 64]>) {
+    match &mut rec.signed {
+        Signed::V14 { signature, .. } | Signed::Alt { signature, .. } => *signature = sig,
+    }
+}
 
 // ── helper ────────────────────────────────────────────────────────────────────
 
 fn make_stream(n_frags: u32) -> StreamMeta {
-    let unit_map: Vec<u64> = (1..=n_frags).map(|i| i as u64).collect();
-    let locations: Vec<BlockLoc> = (0..n_frags)
-        .map(|i| BlockLoc {
-            addr: 0x2000 + i as u64 * 0x1000,
-            len: 4096,
+    // Versions 1..=n, each with a MAC (a v14 record names one for every
+    // fragment with a version), no tags.
+    let frags: Vec<FragEntry> = (0..n_frags)
+        .map(|i| FragEntry {
+            version: i as u64 + 1,
+            mac: [0x60 + i as u8; 32],
+            loc: BlockLoc {
+                addr: 0x2000 + i as u64 * 0x1000,
+                len: 4096,
+            },
+            suite: CIPHER_NONE,
+            tag: Vec::new(),
         })
         .collect();
     let mut vv = VersionVector::new();
-    vv.bump(1);
-    vv.bump(2);
+    vv.bump(1).unwrap();
+    vv.bump(2).unwrap();
     StreamMeta {
-        unit_map,
-        locations,
+        frags,
         vv,
         fragsize_exp: 12,
         last_frag_length: if n_frags == 0 { 0 } else { 1024 },
@@ -44,11 +62,12 @@ fn make_record() -> UnitRecord {
         streams: [Some(make_stream(2)), None],
         parent: Some(0xDEAD_BEEF),
         concurrent_strains: vec![0x1111, 0x2222],
-        content_suite: None,
-        frag_suites: Vec::new(),
-        signature: None,
         db: None,
         superseded: Vec::new(),
+        written: Written::default(),
+        entries_changed: None,
+        binding: None,
+        signed: Signed::V14 { write_epoch: 0, signature: None },
     }
 }
 
@@ -60,29 +79,29 @@ fn signing_payload_excludes_at_rest_fields() {
     let p1 = a.signing_payload();
 
     // change ONLY at-rest / replica-local fields → payload must be identical.
-    // concurrent_strains (P7S2 strains-fix) and parent (P7S2 T6-fix) are
+    // concurrent_strains and parent are
     // replica-LOCAL and EXCLUDED — changing them must NOT change the payload.
-    a.frag_suites = vec![2, 1];
     if let Some(sm) = a.streams[0].as_mut() {
-        sm.locations[0].addr ^= 0xFFFF;
+        sm.frags[0].suite = 2;
+        sm.frags[1].suite = 1;
+        sm.frags[0].loc.addr ^= 0xFFFF;
     }
-    a.content_suite = Some(2);
     a.parent = Some(0xC0FFEE);
     a.concurrent_strains = vec![0x9999, 0x8888, 0x7777];
     assert_eq!(
         a.signing_payload(),
         p1,
-        "at-rest / replica-local fields (frag_suites, locations, content_suite, \
+        "at-rest / replica-local fields (fragment suites, fragment locations, \
          parent, concurrent_strains) must NOT affect signing payload"
     );
 
     // Each SIGNED field, individually changed, MUST change the payload.
-    // unit_map:
+    // fragment version:
     let mut b = a.clone();
     if let Some(sm) = b.streams[0].as_mut() {
-        sm.unit_map[0] += 1;
+        sm.frags[0].version += 1;
     }
-    assert_ne!(b.signing_payload(), p1, "unit_map is signed — payload must differ");
+    assert_ne!(b.signing_payload(), p1, "fragment versions are signed — payload must differ");
 
     // uuid:
     let mut b = a.clone();
@@ -92,7 +111,7 @@ fn signing_payload_excludes_at_rest_fields() {
     // vv:
     let mut b = a.clone();
     if let Some(sm) = b.streams[0].as_mut() {
-        sm.vv.bump(0xABCD);
+        sm.vv.bump(0xABCD).unwrap();
     }
     assert_ne!(b.signing_payload(), p1, "vv is signed — payload must differ");
 
@@ -117,21 +136,21 @@ fn signing_payload_excludes_at_rest_fields() {
 fn signature_field_wire_roundtrip() {
     // Some([0x5a; 64]) round-trips.
     let mut a = make_record();
-    a.signature = Some([0x5a; 64]);
+    set_signature(&mut a, Some([0x5a; 64]));
     let encoded = a.encode();
-    let d = UnitRecord::decode(&encoded).expect("decode failed");
+    let d = UnitRecord::decode(&encoded, ALT).expect("decode failed");
     assert_eq!(d, a, "record with signature must round-trip");
-    assert_eq!(d.signature, Some([0x5a; 64]));
+    assert_eq!(d.signature(), Some([0x5a; 64]));
 
     // None round-trips.
     let mut b = make_record();
-    b.signature = None;
+    set_signature(&mut b, None);
     let encoded_b = b.encode();
-    let d2 = UnitRecord::decode(&encoded_b).expect("decode failed (None sig)");
-    assert_eq!(d2.signature, None);
+    let d2 = UnitRecord::decode(&encoded_b, ALT).expect("decode failed (None sig)");
+    assert_eq!(d2.signature(), None);
 }
 
-// ── Task 4 tests ──────────────────────────────────────────────────────────────
+// ── Signed containers ─────────────────────────────────────────────────────────
 
 use sfs_core::container::header::SignMode;
 use sfs_core::version::store::Engine;
@@ -164,7 +183,7 @@ fn tampered_signed_record_rejected_on_reopen() {
 
     // v10 records are ALWAYS GCM-sealed metadata (Security-Fix #5), so we can no
     // longer flip a plaintext byte.  Instead: decode the head record, corrupt a
-    // signed field (unit_map), keep the STALE signature, and re-seal validly with
+    // signed field (a fragment version), keep the STALE signature, and re-seal validly with
     // the container key.  The GCM tag then passes on read and the Ed25519
     // signature is what rejects the record — exactly the property under test.
     let mut e = Engine::create_signed_with_key(&path, root, seed).unwrap();
@@ -176,17 +195,24 @@ fn tampered_signed_record_rejected_on_reopen() {
     rec.streams[StreamKind::Content as usize]
         .as_mut()
         .unwrap()
-        .unit_map[0] ^= 1; // flip a SIGNED field; signature is now stale
+        .frags[0]
+        .version ^= 1; // flip a SIGNED field; signature is now stale
     e.debug_reseal_record_at(head_addr, &rec).unwrap();
     drop(e);
 
     // Reopen with the signing seed — read must fail (signature mismatch).
     let e3 = Engine::open_signed_with_key(&path, root, seed).unwrap();
-    let result = e3.read("/a");
-    assert!(result.is_err(), "tampered record must be rejected on read, got: {result:?}");
+    // The signature check, not the block that no longer opens for the changed
+    // version: the record itself is refused.
+    for result in [e3.read_record_at(head_addr).map(|_| ()), e3.read("/a").map(|_| ())] {
+        match result {
+            Err(sfs_core::Error::Integrity(m)) => assert!(m.contains("signature verification failed"), "{m}"),
+            other => panic!("tampered record must be rejected by its signature, got: {other:?}"),
+        }
+    }
 }
 
-/// Payload-binding (DoD): flipping a SIGNED field (`unit_map`) on disk — with a
+/// Payload-binding (DoD): flipping a SIGNED field (a fragment version) on disk — with a
 /// VALID recomputed CRC but the STALE signature — must be rejected on read. This
 /// proves the signature binds the logical content, not just that the signature
 /// bytes are intact (the sibling test above flips the signature itself).
@@ -207,20 +233,20 @@ fn tampered_signature_rejected_on_reopen() {
     let head_addr = e.head_record_addr("/a").unwrap();
 
     let mut rec = e.read_record_at(head_addr).unwrap();
-    // Corrupt the signature bytes; payload (unit_map, etc.) stays as authored.
-    let mut sig = rec.signature.expect("signed record must carry a signature");
+    // Corrupt the signature bytes; payload (fragment versions, etc.) stays as authored.
+    let mut sig = rec.signature().expect("signed record must carry a signature");
     sig[0] ^= 0xFF;
-    rec.signature = Some(sig);
+    set_signature(&mut rec, Some(sig));
     // Touch nothing else — the Content stream stays intact.
     let _ = rec.streams[StreamKind::Content as usize].as_ref().unwrap();
     e.debug_reseal_record_at(head_addr, &rec).unwrap();
     drop(e);
 
     let e3 = Engine::open_signed_with_key(&path, root, seed).unwrap();
-    assert!(
-        e3.read("/a").is_err(),
-        "a flipped signature must be rejected — the signature bytes are verified"
-    );
+    match e3.read("/a") {
+        Err(sfs_core::Error::Integrity(m)) => assert!(m.contains("signature verification failed"), "{m}"),
+        other => panic!("a flipped signature must be rejected by the signature check, got: {other:?}"),
+    }
 }
 
 #[test]
@@ -237,9 +263,9 @@ fn recipher_preserves_signature_deterministically() {
     // Capture the head record's signature before recipher.
     let head_addr_before = e.head_record_addr("/c").unwrap();
     let rec_before = e.read_record_at(head_addr_before).unwrap();
-    let sig_before = rec_before.signature.expect("signed container must have signature");
+    let sig_before = rec_before.signature().expect("signed container must have signature");
 
-    // Re-cipher to XTS (changes content_suite/frag_suites/locations — excluded from signing payload).
+    // Re-cipher to XTS (changes fragment suites/tags/locations — excluded from signing payload).
     e.recipher(CIPHER_XTS_AES256).unwrap();
 
     // Read back — must succeed (signature still valid).
@@ -248,7 +274,7 @@ fn recipher_preserves_signature_deterministically() {
     // Capture the head record's signature after recipher.
     let head_addr_after = e.head_record_addr("/c").unwrap();
     let rec_after = e.read_record_at(head_addr_after).unwrap();
-    let sig_after = rec_after.signature.expect("signed container after recipher must have signature");
+    let sig_after = rec_after.signature().expect("signed container after recipher must have signature");
 
     // Ed25519 is deterministic + payload excludes at-rest fields → identical signature.
     assert_eq!(sig_before, sig_after,
@@ -267,12 +293,12 @@ fn unsigned_container_unchanged() {
     // Records in unsigned container have no signature.
     let head_addr = e.head_record_addr("/d").unwrap();
     let rec = e.read_record_at(head_addr).unwrap();
-    assert_eq!(rec.signature, None, "unsigned container records must have no signature");
+    assert_eq!(rec.signature(), None, "unsigned container records must have no signature");
 }
 
-// ── Task 5 tests ──────────────────────────────────────────────────────────────
+// ── Signatures across replicas ────────────────────────────────────────────────
 
-/// S3: a record signed on replica A verifies on replica B after sync (projection
+/// A record signed on replica A verifies on replica B after sync (projection
 /// bytes are identical), even when A has been re-ciphered to XTS.
 #[test]
 fn cross_replica_signature_verifies() {
@@ -288,7 +314,7 @@ fn cross_replica_signature_verifies() {
     eng_a.create_unit("/a").unwrap();
     eng_a.write("/a", 0, b"cross replica content").unwrap();
 
-    // Recipher A to XTS (changes content_suite/frag_suites/locations — excluded
+    // Recipher A to XTS (changes fragment suites/tags/locations — excluded
     // from the signing payload).  This tests S2 + S3 simultaneously.
     eng_a.recipher(CIPHER_XTS_AES256).unwrap();
     assert_eq!(eng_a.read("/a").unwrap(), b"cross replica content");
@@ -328,17 +354,19 @@ fn cross_replica_signature_verifies() {
     // The head record on B carries a valid signature.
     let head_addr_b = eng_b.head_record_addr("/a").unwrap();
     let rec_b = eng_b.read_record_at(head_addr_b).unwrap();
-    let sig_b = rec_b.signature.expect("imported signed record must carry signature");
+    let sig_b = rec_b.signature().expect("imported signed record must carry signature");
     let pubkey_b = eng_b.header().writer_pubkey;
     // Verify the signature is valid under B's writer_pubkey (same as A's since same seed).
     assert!(
-        sfs_core::crypto::verify(&pubkey_b, &rec_b.signing_payload(), &sig_b),
+        sfs_core::crypto::verify(&pubkey_b, &rec_b.signed_message(&eng_b.container_id().unwrap().unwrap()), &sig_b),
         "head record signature must verify under writer_pubkey after cross-replica import"
     );
 }
 
-/// S4: a tampered projection (valid encryption framing, stale/mismatched
-/// signature) must be rejected by import_record with Err(Integrity).
+/// A tampered projection (valid encryption framing, stale/mismatched
+/// signature) must be rejected by import_record with Err(RecordRejected): the
+/// record is left out and reported, as in WriterSet mode (format
+/// consolidation v14, rule 5; before, Err(Integrity) ended the sync round).
 #[test]
 fn forged_projection_rejected_on_import() {
     let (_dir_a, path_a) = tmp();
@@ -346,10 +374,10 @@ fn forged_projection_rejected_on_import() {
     let root = [0xCCu8; 32];
     let seed = [0xDDu8; 32];
 
-    // v10: the projection transport is GCM-sealed (Security-Fix #5).  Unwrap it,
-    // tamper an UNSIGNED copy of a signed field (unit_map) in the plaintext, then
-    // re-wrap with the correct key so the transport tag is VALID — the rejection
-    // must therefore come from the signature / signed-field cross-check.
+    // The projection transport is GCM-sealed (Security-Fix #5).  Unwrap it,
+    // tamper a signed field (the first fragment version) in the signed part,
+    // then re-wrap with the correct key so the transport tag is VALID — the
+    // rejection must therefore come from the signature check.
     let mut eng_a = Engine::create_signed_with_key(&path_a, root, seed).unwrap();
     eng_a.create_unit("/secret").unwrap();
     eng_a.write("/secret", 0, b"secret data").unwrap();
@@ -357,56 +385,48 @@ fn forged_projection_rejected_on_import() {
     let blob = eng_a.export_record(b"/secret").unwrap();
     let (uuid, mut proj) = eng_a.debug_unwrap_projection(&blob).unwrap();
 
-    // Plaintext projection layout (no uuid prefix):
-    //   key_len[4] | key[key_len] | fragsize_exp[1] | last_frag_length[4] |
-    //   n_frags[4] | unit_map[n*8] | vv_len[4] | vv[vv_len] |
-    //   sig[64] | payload_len[4] | signing_payload[payload_len]
-    let key_len = u32::from_le_bytes(proj[0..4].try_into().unwrap()) as usize;
-    let n_frags_off = 4 + key_len + 1 + 4;
-    let n_frags = u32::from_le_bytes(proj[n_frags_off..n_frags_off + 4].try_into().unwrap()) as usize;
-    let unit_map_off = n_frags_off + 4;
-    if n_frags > 0 && proj.len() > unit_map_off + 7 {
-        // Flip a bit in the first unit_map entry — a SIGNED field — leaving the
-        // carried signature (which covers the untouched payload) intact.
-        proj[unit_map_off] ^= 0x01;
-    } else {
-        let last = proj.len() - 1;
-        proj[last] ^= 0xFF;
-    }
+    // Plaintext of the projection v14 (no uuid prefix), see `ProjLayout`.
+    let layout = proj_layout(&proj);
+    assert!(layout.n_frags > 0, "the unit has a fragment");
+    // Flip a bit in the first fragment version — a SIGNED field — leaving the
+    // carried signature (which covers the untouched payload) as it is.
+    proj[layout.first_version_off] ^= 0x01;
 
     // Engine B: same signed mode, same root → same writer_pubkey + transport key.
     let mut eng_b = Engine::create_signed_with_key(&path_b, root, seed).unwrap();
     let forged = eng_b.debug_wrap_projection(&uuid, &proj);
     let result = eng_b.import_record(&forged);
     assert!(result.is_err(), "tampered projection must be rejected; got Ok");
+    let err = result.unwrap_err();
     assert!(
-        matches!(result.unwrap_err(), sfs_core::Error::Integrity(_)),
-        "tampered projection must return Err(Integrity)"
+        matches!(err, sfs_core::Error::RecordRejected { uuid: u } if u == uuid),
+        "tampered projection must return Err(RecordRejected) for its unit, got {err:?}"
     );
+    assert!(eng_b.uuid_for_path("/secret").is_err(), "nothing imported");
 }
 
-// ── P7S1T5 forgery-gap regression tests ───────────────────────────────────────
+// ── Forged projections ────────────────────────────────────────────────────────
 //
-// The forged_projection_rejected_on_import test above only flips `unit_map` — the
-// one signed field that was historically cross-checked.  These tests flip each of
-// the OTHER signed fields (vv_bytes, last_frag_length, fragsize_exp) in a GENUINE
-// projection's plaintext while keeping sig+signing_payload+uuid+unit_map intact.
-// The carried Ed25519 signature still verifies (it covers the untouched payload),
-// so BEFORE the fix import_record built the imported unit from the unsigned
-// projection copies and ACCEPTED the tampered geometry/vv (returned Ok) — the
-// forgery gap.  AFTER the fix every signed field is sourced from the verified
-// payload and any projection copy that disagrees is rejected fail-closed, so each
-// tampered import returns Err(Integrity).
+// Before v14 the projection carried unsigned copies of the signed fields
+// (versions, version vector, last_frag_length, fragsize_exp) beside the
+// signed payload, and the import once built the unit from those copies (the
+// forgery gap).  The projection v14 carries none: every field is read from
+// the signed part.  These tests flip each of those fields in the signed part of a
+// GENUINE projection's plaintext; the carried signature no longer verifies
+// and each tampered import returns Err(RecordRejected) (format consolidation
+// v14, rule 5; before, Err(Integrity)).
 
-/// Build a signed container, write content, and return the genuine **plaintext**
-/// record projection (unwrapped from the v10 GCM transport, Security-Fix #5) plus
-/// the layout offsets needed to reach each signed field.
+/// Offsets in the plaintext of a projection v14 (NO uuid prefix — the uuid
+/// rides in the envelope):
 ///
-/// Plaintext projection layout (NO uuid prefix — the uuid rides in the transport
-/// wrapper):
-///   key_len:u32 | key | fragsize_exp:u8 | last_frag_length:u32 |
-///   n_frags:u32 | unit_map:u64×n | vv_len:u32 | vv_bytes |
-///   sig:64 | payload_len:4 | signing_payload
+/// ```text
+///   key_len:u32 | key | form:u8 | payload_len:u32 | payload
+///   | sig_flag:u8 | [sig:64] | meta_flag:u8 | [meta_len:u32 | meta]
+/// payload (signed part v14):
+///   "sfsu-v14-sig" | uuid:16 | stream_flags:u8
+///   | Content: fragsize_exp:u8 | last_frag_length:u32 | vv_len:u32 | vv
+///     | n_frags:u32 | (version:u64 | mac:32)×n | …
+/// ```
 struct ProjLayout {
     uuid: [u8; 16],
     proj: Vec<u8>,
@@ -414,8 +434,40 @@ struct ProjLayout {
     last_frag_length_off: usize,
     vv_bytes_off: usize,
     vv_len: usize,
+    n_frags: usize,
+    first_version_off: usize,
 }
 
+/// The offsets of the Content stream's signed fields in `proj` (see
+/// [`ProjLayout`]); `uuid` is left zero.
+fn proj_layout(proj: &[u8]) -> ProjLayout {
+    let key_len = u32::from_le_bytes(proj[0..4].try_into().unwrap()) as usize;
+    let form_off = 4 + key_len;
+    assert_eq!(proj[form_off], 1, "the signed part has the v14 form");
+    let payload_off = form_off + 1 + 4;
+    assert_eq!(&proj[payload_off..payload_off + 12], b"sfsu-v14-sig");
+    let fragsize_exp_off = payload_off + 12 + 16 + 1;
+    let last_frag_length_off = fragsize_exp_off + 1;
+    let vv_len_off = last_frag_length_off + 4;
+    let vv_len = u32::from_le_bytes(proj[vv_len_off..vv_len_off + 4].try_into().unwrap()) as usize;
+    let vv_bytes_off = vv_len_off + 4;
+    let n_frags_off = vv_bytes_off + vv_len;
+    let n_frags = u32::from_le_bytes(proj[n_frags_off..n_frags_off + 4].try_into().unwrap()) as usize;
+    ProjLayout {
+        uuid: [0; 16],
+        proj: proj.to_vec(),
+        fragsize_exp_off,
+        last_frag_length_off,
+        vv_bytes_off,
+        vv_len,
+        n_frags,
+        first_version_off: n_frags_off + 4,
+    }
+}
+
+/// Build a signed container, write content, and return the genuine **plaintext**
+/// record projection (unwrapped from the GCM transport, Security-Fix #5) plus
+/// the layout offsets needed to reach each signed field.
 fn genuine_projection() -> (tempfile::TempDir, [u8; 32], [u8; 32], ProjLayout) {
     let (dir, path) = tmp();
     let root = [0xCEu8; 32];
@@ -424,33 +476,10 @@ fn genuine_projection() -> (tempfile::TempDir, [u8; 32], [u8; 32], ProjLayout) {
     eng.create_unit("/secret").unwrap();
     eng.write("/secret", 0, b"secret data for forgery gap regression tests").unwrap();
     let blob = eng.export_record(b"/secret").unwrap();
-    // v10: the projection transport is GCM-sealed — unwrap to reach the plaintext.
+    // The projection transport is GCM-sealed — unwrap to reach the plaintext.
     let (uuid, proj) = eng.debug_unwrap_projection(&blob).unwrap();
-
-    // Parse offsets on the plaintext projection (no uuid prefix).
-    let key_len = u32::from_le_bytes(proj[0..4].try_into().unwrap()) as usize;
-    let fragsize_exp_off = 4 + key_len;
-    let last_frag_length_off = fragsize_exp_off + 1;
-    let n_frags_off = last_frag_length_off + 4;
-    let n_frags = u32::from_le_bytes(proj[n_frags_off..n_frags_off + 4].try_into().unwrap()) as usize;
-    let unit_map_off = n_frags_off + 4;
-    let vv_len_off = unit_map_off + n_frags * 8;
-    let vv_len = u32::from_le_bytes(proj[vv_len_off..vv_len_off + 4].try_into().unwrap()) as usize;
-    let vv_bytes_off = vv_len_off + 4;
-
-    (
-        dir,
-        root,
-        seed,
-        ProjLayout {
-            uuid,
-            proj,
-            fragsize_exp_off,
-            last_frag_length_off,
-            vv_bytes_off,
-            vv_len,
-        },
-    )
+    let layout = ProjLayout { uuid, ..proj_layout(&proj) };
+    (dir, root, seed, layout)
 }
 
 /// Re-wrap a (possibly tampered) plaintext projection under a fresh same-key
@@ -481,8 +510,8 @@ fn genuine_projection_imports_ok() {
         .expect("genuine projection must import");
 }
 
-/// Flipping `last_frag_length` in the projection (sig+payload+uuid+unit_map intact)
-/// must be REJECTED — the signed value no longer matches the projection copy.
+/// Flipping `last_frag_length` in the signed part must be REJECTED — the
+/// signature no longer verifies.
 #[test]
 fn forged_last_frag_length_rejected_on_import() {
     let (_dir, root, seed, layout) = genuine_projection();
@@ -493,13 +522,14 @@ fn forged_last_frag_length_rejected_on_import() {
 
     let result = import_tampered_into_fresh_b(root, seed, &layout.uuid, &proj);
     assert!(result.is_err(), "tampered last_frag_length must be rejected; got Ok");
+    let err = result.unwrap_err();
     assert!(
-        matches!(result.unwrap_err(), sfs_core::Error::Integrity(_)),
-        "tampered last_frag_length must return Err(Integrity)"
+        matches!(err, sfs_core::Error::RecordRejected { uuid } if uuid == layout.uuid),
+        "tampered last_frag_length must return Err(RecordRejected), got {err:?}"
     );
 }
 
-/// Flipping `fragsize_exp` in the projection must be REJECTED.
+/// Flipping `fragsize_exp` in the signed part must be REJECTED.
 #[test]
 fn forged_fragsize_exp_rejected_on_import() {
     let (_dir, root, seed, layout) = genuine_projection();
@@ -509,17 +539,18 @@ fn forged_fragsize_exp_rejected_on_import() {
 
     let result = import_tampered_into_fresh_b(root, seed, &layout.uuid, &proj);
     assert!(result.is_err(), "tampered fragsize_exp must be rejected; got Ok");
+    let err = result.unwrap_err();
     assert!(
-        matches!(result.unwrap_err(), sfs_core::Error::Integrity(_)),
-        "tampered fragsize_exp must return Err(Integrity)"
+        matches!(err, sfs_core::Error::RecordRejected { uuid } if uuid == layout.uuid),
+        "tampered fragsize_exp must return Err(RecordRejected), got {err:?}"
     );
 }
 
-/// Flipping a meaningful `vv_bytes` value in the projection must be REJECTED.
+/// Flipping a meaningful `vv_bytes` value in the signed part must be REJECTED.
 ///
 /// We flip the most-significant byte of the first VV entry's `sync_id` rather than
-/// a length/structure byte, so the projection's vv still DECODES to a valid (but
-/// different) version vector — isolating the *acceptance* gap rather than a parse
+/// a length/structure byte, so the vv still DECODES to a valid (but different)
+/// version vector — isolating the *acceptance* check rather than a parse
 /// error.  VV wire layout: `count:u16 | (alias:u16, sync_id:u64)×count`, so the
 /// first sync_id's MSB sits at `vv_bytes_off + 2 + 2 + 7`.
 #[test]
@@ -533,8 +564,9 @@ fn forged_vv_bytes_rejected_on_import() {
 
     let result = import_tampered_into_fresh_b(root, seed, &layout.uuid, &proj);
     assert!(result.is_err(), "tampered vv_bytes must be rejected; got Ok");
+    let err = result.unwrap_err();
     assert!(
-        matches!(result.unwrap_err(), sfs_core::Error::Integrity(_)),
-        "tampered vv_bytes must return Err(Integrity)"
+        matches!(err, sfs_core::Error::RecordRejected { uuid } if uuid == layout.uuid),
+        "tampered vv_bytes must return Err(RecordRejected), got {err:?}"
     );
 }

@@ -1,6 +1,5 @@
 //! Integration tests for `Engine::rotate_root_key` — the FULL crash-safe
-//! re-encryption of a container under a NEW master key (Phase 7 Subsystem 4,
-//! Task 2 — the single most data-integrity-critical operation in sfs).
+//! re-encryption of a container under a NEW master key.
 //!
 //! # What rotate_root_key does
 //!
@@ -487,9 +486,9 @@ fn rotate_owner_only() {
     }
 }
 
-// ── Task 3: Writer-Set member removal at the re-key boundary ──────────────────
+// ── Writer-Set member removal at the re-key boundary ──────────────────────────
 //
-// `remove_writer` relaxes Sub-2's add-only invariant in a controlled way: a
+// `remove_writer` relaxes the add-only rule in a controlled way: a
 // non-superset Writer-Set (a member dropped) is valid ONLY at a fresh re-key
 // boundary (`header.key_epoch` strictly greater than the current Writer-Set's
 // key_epoch).  These tests exercise the owner-only + re-key-boundary rules and
@@ -539,7 +538,7 @@ fn remove_writer_drops_member_at_rekey_boundary() {
     assert!(!ws_re.contains(&b_pub));
 }
 
-/// W1: after B is removed at the re-key boundary, B can no longer produce an
+/// After B is removed at the re-key boundary, B can no longer produce an
 /// accepted write (B is not in the new Writer-Set).
 #[test]
 fn removed_member_write_rejected() {
@@ -596,7 +595,7 @@ fn remove_writer_non_owner_rejected() {
     assert!(b.current_writer_set().unwrap().contains(&c_pub));
 }
 
-/// No mid-epoch removal (R3): `remove_writer` WITHOUT a preceding re-key (the
+/// No mid-epoch removal: `remove_writer` WITHOUT a preceding re-key (the
 /// current Writer-Set's key_epoch already equals header.key_epoch) is rejected.
 #[test]
 fn remove_writer_without_rekey_rejected() {
@@ -745,7 +744,7 @@ fn removed_member_past_record_still_readable() {
     assert!(!ws.contains(&b_pub), "B dropped from current writers");
     assert!(ws.is_authorized_reader(&b_pub), "B retained in the removed tombstone (reader)");
 
-    // ── R4: owner STILL reads B's past record + attribution preserved ──────────
+    // ── Owner STILL reads B's past record + attribution preserved ──────────
     assert_eq!(
         owner.read("/shared").expect("owner reads B's past record after removal"),
         CONTENT,
@@ -757,7 +756,7 @@ fn removed_member_past_record_still_readable() {
         "attribution to the removed member B is preserved via the tombstone"
     );
 
-    // ── R4: a REMAINING reader C also still reads it (no party loses access) ────
+    // ── A REMAINING reader C also still reads it (no party loses access) ────
     drop(owner);
     let c = Engine::open_writerset_with_key(&path, NEW_KEY, c_seed).expect("C reopen");
     assert_eq!(
@@ -768,7 +767,7 @@ fn removed_member_past_record_still_readable() {
     assert_eq!(c.record_signer("/shared").expect("C record_signer"), Some(b_pub));
 
     // ── NO WRITE HOLE (1): B's direct local NEW write is rejected (write gate) ──
-    drop(c); // release the container lock (P8.7a) before B reopens
+    drop(c); // release the container lock before B reopens
     let mut b = Engine::open_writerset_with_key(&path, NEW_KEY, b_seed).expect("B reopen");
     assert!(
         b.create_unit("/b-illegal").is_err(),
@@ -785,20 +784,23 @@ fn removed_member_past_record_still_readable() {
         bcont.write("/intruder", 0, b"B-forged-new-content-16+bytes!!!").expect("B writes");
         bcont.export_record(b"/intruder").expect("export B's record")
     };
-    drop(b); // release the container lock (P8.7a) before the owner reopens
+    drop(b); // release the container lock before the owner reopens
     let mut owner2 = Engine::open_writerset_with_key(&path, NEW_KEY, owner_seed).expect("owner2");
     let import_res = owner2.import_record(&intruder_proj);
     assert!(
         import_res.is_err(),
         "a removed member's NEW record must be rejected on import-accept (current-only import gate) — no write hole"
     );
+    // The projection does not open for the owner (sealed under the NEW key
+    // at B's key epoch 0) or its signer is not accepted: refused as the
+    // sender's, `RecordRejected` (SaaS peering, rule 5; before, Integrity).
     assert!(
-        matches!(import_res.unwrap_err(), sfs_core::Error::Integrity(_)),
-        "import-accept rejection must be a fail-closed Integrity error"
+        matches!(import_res.unwrap_err(), sfs_core::Error::RecordRejected { .. }),
+        "import-accept rejection must be RecordRejected"
     );
 }
 
-/// Defense-in-depth (Phase 7 Sub-4): a Writer-Set whose `key_epoch` exceeds the
+/// Defense-in-depth: a Writer-Set whose `key_epoch` exceeds the
 /// container's actual re-key counter (`header.key_epoch`) is rejected on load —
 /// it claims a re-key boundary that never happened.  We install such a set via
 /// `adopt_writer_set` (which intentionally does not advance header.key_epoch),
@@ -822,8 +824,11 @@ fn writerset_key_epoch_exceeding_header_rejected_on_load() {
         epoch: 1,
         key_epoch: 5,
         owner_pubkey: owner_pub,
+        container: owner.container_id().unwrap().unwrap(),
+        before_v14: false,
         writers: vec![owner_pub],
         removed: vec![],
+    removed_at: Vec::new(),
     };
     assert!(
         owner.adopt_writer_set(forged.seal(&owner_sk)).expect("adopt call"),
@@ -862,7 +867,10 @@ fn adopt_nonsuperset_requires_key_epoch_bump() {
         epoch: 2,
         key_epoch: 0,
         owner_pubkey: owner_pub,
+        container: local.container_id().unwrap().unwrap(),
+        before_v14: false,
         writers: vec![owner_pub], removed: vec![],
+    removed_at: Vec::new(),
     };
     let adopted = local.adopt_writer_set(remote_same.seal(&owner_sk)).expect("adopt call");
     assert!(!adopted, "non-superset at same key_epoch must NOT be adopted (W3)");
@@ -874,7 +882,10 @@ fn adopt_nonsuperset_requires_key_epoch_bump() {
         epoch: 2,
         key_epoch: 1,
         owner_pubkey: owner_pub,
+        container: local.container_id().unwrap().unwrap(),
+        before_v14: false,
         writers: vec![owner_pub], removed: vec![],
+    removed_at: Vec::new(),
     };
     let adopted = local.adopt_writer_set(remote_bumped.seal(&owner_sk)).expect("adopt call");
     assert!(adopted, "non-superset WITH a key_epoch bump must be adopted");
@@ -882,4 +893,45 @@ fn adopt_nonsuperset_requires_key_epoch_bump() {
     assert_eq!(ws.epoch, 2);
     assert_eq!(ws.key_epoch, 1);
     assert!(!ws.contains(&b_pub), "B removed by the adopted re-key Writer-Set");
+}
+
+/// A re-key gives back what was sealed under the old key: the container has
+/// room for the copy the re-key makes and grows no further.  Before, each one
+/// added the whole content, until `gc`.
+#[test]
+fn rekeys_do_not_add_up() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("c.sfs");
+    let mut eng = Engine::create_with_key(&path, OLD_KEY).unwrap();
+    let content = |i: usize| -> Vec<u8> { (0..200_000 + i * 1000).map(|b| (b * 7 + i) as u8).collect() };
+    for i in 0..20 {
+        eng.create_unit(&format!("/f{i}")).unwrap();
+        eng.write(&format!("/f{i}"), 0, &content(i)).unwrap();
+    }
+    // Pinned history goes along.
+    let first = eng.commit(&["/f3"], "one", "").unwrap();
+    eng.write("/f3", 0, b"changed").unwrap();
+    let mut lens = Vec::new();
+    for n in 1..=6u8 {
+        eng.rotate_root_key(&[n; 32]).unwrap();
+        assert_eq!(eng.layout_conflicts().unwrap(), Vec::<String>::new(), "re-key {n}");
+        lens.push(std::fs::metadata(&path).unwrap().len());
+    }
+    assert!(lens[5] <= lens[0] + lens[0] / 20, "{lens:?}");
+    drop(eng);
+    let mut eng = Engine::open_with_key(&path, [6; 32]).unwrap();
+    for i in 0..20 {
+        let mut want = content(i);
+        if i == 3 {
+            assert_eq!(eng.read_at_commit(first, "/f3").unwrap(), want);
+            want[..7].copy_from_slice(b"changed");
+        }
+        assert_eq!(eng.read(&format!("/f{i}")).unwrap(), want, "/f{i}");
+    }
+    // The key ring the end of the refresh replaces is free as well.
+    let before = sfs_core::inspect::space_stats(&eng).reusable_bytes;
+    eng.finish_key_refresh().unwrap();
+    let after = sfs_core::inspect::space_stats(&eng).reusable_bytes;
+    assert_eq!(after, before);
+    assert_eq!(eng.layout_conflicts().unwrap(), Vec::<String>::new());
 }

@@ -1,12 +1,9 @@
-//! Task 3 integration tests: Engine Writer-Set storage/load + add_writer.
-//!
-//! CRITICAL: these tests do NOT call `read`/`write`/`read_at` on WriterSet
-//! containers — that path Errs until Task 4 wires up WriterSet record
-//! verification.  We only exercise the WriterSet lifecycle:
-//!   create_writerset_with_key → add_writer → open_writerset_with_key → verify set
+//! Integration tests: Writer-Set storage and load, `add_writer`, attribution
+//! of records, removal of a member at a re-key.
 
 use sfs_core::container::header::SignMode;
 use sfs_core::version::store::Engine;
+use sfs_core::unit::Signed;
 use sfs_core::version::WriterSet;
 
 fn tmp() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -169,12 +166,15 @@ fn persisted_blob_verifiable() {
         epoch: 0,
         key_epoch: 0,
         owner_pubkey,
+        container: ws.container,
+        before_v14: false,
         writers: vec![owner_pubkey], removed: vec![],
+    removed_at: Vec::new(),
     };
     assert!(ws.is_valid_successor_of(&epoch0));
 }
 
-// ── Task 4: record verification against Writer-Set + signer attribution ───────
+// ── record verification against Writer-Set + signer attribution ───────────────
 
 /// Member B writes /x in a WriterSet container → owner reads → Ok,
 /// and record_signer("/x") == B_pub.
@@ -254,7 +254,7 @@ fn non_member_write_rejected() {
     );
 }
 
-// ── Task 5: WriterSet export/import projection roundtrip ─────────────────────
+// ── WriterSet export/import projection roundtrip ─────────────────────────────
 
 /// Owner creates WriterSet container, adds B. B writes /proj_test, exports.
 /// Owner imports and reads back the content. Proves export_record + import_record
@@ -319,7 +319,8 @@ fn non_member_projection_rejected() {
     let last = tampered.len() - 1;
     tampered[last] ^= 0xFF;
 
-    // Owner imports tampered blob → must fail with Integrity.
+    // Owner imports tampered blob → must be refused as the sender's
+    // (RecordRejected, SaaS peering rule 5; before, Integrity).
     let mut owner_engine = Engine::open_writerset_with_key(&path, root_key, owner_seed).unwrap();
     let result = owner_engine.import_record(&tampered);
     assert!(
@@ -327,8 +328,8 @@ fn non_member_projection_rejected() {
         "tampered WriterSet projection must be rejected; got Ok"
     );
     assert!(
-        matches!(result.unwrap_err(), sfs_core::Error::Integrity(_)),
-        "tampered projection must return Err(Integrity)"
+        matches!(result.unwrap_err(), sfs_core::Error::RecordRejected { .. }),
+        "tampered projection must return Err(RecordRejected)"
     );
 
     // Sanity: the valid blob DOES import successfully.
@@ -343,7 +344,7 @@ fn non_member_projection_rejected() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// P7S2 T6-FIX — W4 attribution-forgery regression tests
+// W4 attribution-forgery regression tests
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // These tests pin the structural fix for the W4 attribution-forgery defect:
@@ -470,8 +471,7 @@ fn cross_replica_attribution_via_preserve() {
 
 /// Re-cipher PRESERVES attribution AND the head signature byte-for-byte:
 /// B writes /x, owner re-ciphers the container; `record_signer("/x")` stays B and
-/// the head record's signature is identical before and after the re-cipher
-/// (Sub-1 S2 byte-identical-after-recipher).
+/// the head record's signature is identical before and after the re-cipher.
 #[test]
 fn recipher_preserves_attribution() {
     use sfs_core::crypto::CIPHER_XTS_AES256;
@@ -500,7 +500,7 @@ fn recipher_preserves_attribution() {
     let sig_before = owner
         .read_record_at(owner.head_record_addr("/x").unwrap())
         .unwrap()
-        .signature
+        .signature()
         .expect("B's record must carry a signature");
 
     owner.recipher(CIPHER_XTS_AES256).unwrap();
@@ -515,16 +515,16 @@ fn recipher_preserves_attribution() {
     let sig_after = owner
         .read_record_at(owner.head_record_addr("/x").unwrap())
         .unwrap()
-        .signature
+        .signature()
         .expect("record after recipher must still carry the signature");
     assert_eq!(
         sig_before, sig_after,
-        "recipher must carry the original signature byte-for-byte (W4 + Sub-1 S2)"
+        "recipher must carry the original signature byte-for-byte"
     );
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// P7S2 STRAINS-FIX — cross-replica concurrent same-file convergence
+// Cross-replica concurrent same-file convergence
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // Regression for the Important found by the W4 re-review: `concurrent_strains`
@@ -577,8 +577,8 @@ fn transfer_frag(
 /// head, primary or strain — `record_signer` only covers the primary head).
 fn signer_of_record_at(eng: &Engine, addr: u64) -> [u8; 32] {
     let rec = eng.read_record_at(addr).unwrap();
-    let payload = rec.signing_payload();
-    let sig = rec.signature.expect("record must carry a signature");
+    let payload = rec.signed_message(&eng.container_id().unwrap().unwrap());
+    let sig = rec.signature().expect("record must carry a signature");
     for cand in [
         pubkey_from_seed(&CONV_A_SEED),
         pubkey_from_seed(&CONV_B_SEED),
@@ -619,6 +619,10 @@ fn cross_replica_concurrent_convergence_preserves_strain_attribution() {
     let uuid = a.uuid_for_path("/shared").unwrap();
     let base_ver = a.unit_summary("/shared").unwrap().version;
     let proj_base = a.export_record(b"/shared").unwrap();
+    // The base block, taken while A's head still names it: after A's own edit
+    // below, `export_block` no longer serves the base version (its slot may
+    // hold the edit).
+    let (base_ct, base_suite) = a.export_block(uuid, 0, base_ver).unwrap();
 
     // 3. B's replica imports the base, then B writes a CONCURRENT edit to frag 0
     //    (vv {1:1, 2:1} — dominates base).
@@ -640,7 +644,8 @@ fn cross_replica_concurrent_convergence_preserves_strain_attribution() {
     let mut c = Engine::open_writerset_with_key(&path_c, CONV_ROOT, CONV_C_SEED).unwrap();
     c.set_local_alias(3);
     c.import_record(&proj_base).unwrap();
-    transfer_frag(&a, &mut c, uuid, 0, base_ver, b"base".len() as u32);
+    c.import_block(uuid, 0, base_ver, &base_ct, b"base".len() as u32, base_suite)
+        .unwrap();
 
     c.import_record(&proj_a).unwrap();
     transfer_frag(&a, &mut c, uuid, 0, a_ver, b"edit-from-A".len() as u32);
@@ -724,7 +729,7 @@ fn cross_replica_concurrent_convergence_preserves_strain_attribution() {
 
 // ── T-02: removed-member tombstone / union-read after re-key ──────────────────
 
-/// Full removal flow (WS10 Sub-4 re-key): owner creates, adds B, B writes;
+/// Full removal flow: owner creates, adds B, B writes;
 /// owner rotates the root key (epoch bump) then removes B; owner writes again.
 /// After removal the removed member's PAST record must still read back and stay
 /// attributed to B (R4 union-read across the epoch boundary), while a NEW write
@@ -779,4 +784,317 @@ fn removed_member_past_record_reads_and_stays_attributed() {
     // rotate_root_key bumps the HEADER key_epoch (0 → 1); add_writer/remove_writer
     // move the separate WriterSet epoch. One re-key ⇒ header key_epoch ≥ 1.
     assert!(owner.key_epoch() >= 1, "re-key must have bumped the header key_epoch");
+}
+
+fn v14(write_epoch: u64) -> Signed {
+    Signed::V14 { write_epoch, signature: None }
+}
+
+fn alt_form() -> Signed {
+    Signed::Alt { payload: Vec::new(), signature: None }
+}
+
+// ── v14: removal epochs and the acceptance rule ──────────────────────────────
+
+/// Removal epochs survive seal/open (tag `sfsu-wse2`, one epoch per removed
+/// key); `accepts` decides by the form of the signed part: a v14 record of a
+/// removed member counts only under a key epoch before its removal, an old
+/// record counts for every member of `writers ∪ removed`.
+#[test]
+fn removal_epochs_roundtrip_and_rule() {
+    let (owner_pk, owner) = sfs_core::crypto::sign::keypair_from_seed(&[0x42u8; 32]);
+    let (b, c, d) = (pubkey_from_seed(&[1; 32]), pubkey_from_seed(&[2; 32]), pubkey_from_seed(&[3; 32]));
+    let ws = WriterSet {
+        epoch: 4,
+        key_epoch: 2,
+        owner_pubkey: owner_pk,
+        container: [0xC0; 16],
+        before_v14: true,
+        writers: vec![owner_pk, c],
+        removed: vec![b, d],
+        removed_at: vec![1, 2],
+    };
+    let blob = ws.seal(&owner);
+    assert_eq!(&blob[..9], b"sfsu-wse2");
+    assert_eq!(blob.len(), 9 + 8 + 8 + 32 + 16 + 1 + 4 + 2 * 32 + 4 + 2 * 32 + 2 * 8 + 64);
+    assert_eq!(WriterSet::open(&blob).unwrap(), ws);
+
+    // v14, current writer: always.
+    assert!(ws.accepts(&c, &v14(0)));
+    assert!(ws.accepts(&c, &v14(9)));
+    // v14, B removed at 1: epoch 0 counts, 1 and later do not.
+    assert!(ws.accepts(&b, &v14(0)));
+    assert!(!ws.accepts(&b, &v14(1)));
+    assert!(!ws.accepts(&b, &v14(2)));
+    // v14, D removed at 2: epoch 1 counts.
+    assert!(ws.accepts(&d, &v14(1)));
+    assert!(!ws.accepts(&d, &v14(2)));
+    // v14, never a member: nothing counts.
+    assert!(!ws.accepts(&pubkey_from_seed(&[5; 32]), &v14(0)));
+
+    // Old form: `writers ∪ removed`, whatever the removal epoch; a key that
+    // was never a member does not count.
+    assert!(ws.accepts(&c, &alt_form()));
+    assert!(ws.accepts(&b, &alt_form()), "a later removed member still counts for an old record");
+    assert!(ws.accepts(&d, &alt_form()));
+    assert!(!ws.accepts(&pubkey_from_seed(&[5; 32]), &alt_form()), "a non-member never counts");
+    // A container made in v14 has none: such a record comes from another one.
+    let made_in_v14 = WriterSet { before_v14: false, ..ws.clone() };
+    assert!(!made_in_v14.accepts(&c, &alt_form()) && !made_in_v14.accepts(&b, &alt_form()));
+    assert!(made_in_v14.accepts(&c, &v14(0)));
+    // The byte is 0 or 1, and the set names a container.
+    for (at, byte) in [(9 + 8 + 8 + 32 + 16, 2u8), (9 + 8 + 8 + 32, 0)] {
+        let mut b = blob[..blob.len() - 64].to_vec();
+        b[at] = byte;
+        if byte == 0 {
+            b[at..at + 16].fill(0);
+        }
+        let sig = sfs_core::crypto::sign(&owner, &b);
+        b.extend_from_slice(&sig);
+        assert!(matches!(WriterSet::open(&b), Err(sfs_core::Error::Integrity(_))), "byte {byte} at {at}");
+    }
+
+    // A tampered removal epoch breaks the owner signature.
+    let mut bad = blob.clone();
+    let at = blob.len() - 64 - 16;
+    bad[at] ^= 1;
+    assert!(WriterSet::open(&bad).is_err());
+    // A length between the counts is refused (one removal epoch missing).
+    let mut odd = blob[..blob.len() - 64 - 8].to_vec();
+    odd.extend_from_slice(&blob[blob.len() - 64..]);
+    assert!(WriterSet::open(&odd).is_err());
+    // Without removal epochs (the old form's shorter layout under the new tag)
+    // the blob is refused as well.
+    let mut short = blob[..blob.len() - 64 - 16].to_vec();
+    let sig = sfs_core::crypto::sign(&owner, &short);
+    short.extend_from_slice(&sig);
+    assert!(
+        matches!(WriterSet::open(&short), Err(sfs_core::Error::Integrity(_))),
+        "sfsu-wse2 requires one removal epoch per removed key"
+    );
+}
+
+/// `seal` asserts `removed_at.len() == removed.len()`.
+#[test]
+#[should_panic(expected = "removed_at is parallel to removed")]
+fn seal_refuses_removed_at_not_parallel_to_removed() {
+    let (owner_pk, owner) = sfs_core::crypto::sign::keypair_from_seed(&[0x42u8; 32]);
+    let ws = WriterSet {
+        epoch: 1,
+        key_epoch: 1,
+        owner_pubkey: owner_pk,
+        container: [0xC0; 16],
+        before_v14: true,
+        writers: vec![owner_pk],
+        removed: vec![pubkey_from_seed(&[1; 32])],
+        removed_at: Vec::new(),
+    };
+    let _ = ws.seal(&owner);
+}
+
+/// A successor never moves a known removal epoch later and never names one
+/// past its key epoch.
+#[test]
+fn successor_keeps_removal_epochs() {
+    let (owner_pk, _) = sfs_core::crypto::sign::keypair_from_seed(&[0x42u8; 32]);
+    let b = pubkey_from_seed(&[1; 32]);
+    let prev = WriterSet {
+        epoch: 4,
+        key_epoch: 1,
+        owner_pubkey: owner_pk,
+        container: [0xC0; 16],
+        before_v14: true,
+        writers: vec![owner_pk],
+        removed: vec![b],
+        removed_at: vec![1],
+    };
+    let next = |removed_at: Vec<u64>| WriterSet { epoch: 5, key_epoch: 2, removed_at, ..prev.clone() };
+    assert!(next(vec![1]).is_valid_successor_of(&prev));
+    assert!(!next(vec![2]).is_valid_successor_of(&prev), "moved later");
+    assert!(!next(vec![3]).is_valid_successor_of(&prev), "past the key epoch");
+    assert!(!next(vec![1, 2]).is_valid_successor_of(&prev), "not parallel to removed");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// adopt_writer_set: rollback and foreign owner are not adopted
+//
+// Moved unchanged from `sfs-saas/tests/writerset_e2e.rs` when the SaaS server
+// dropped its data routes; none of these tests used the server.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const ROOT_KEY: [u8; 32] = [0x55u8; 32];
+const OWNER_SEED: [u8; 32] = [0x66u8; 32];
+const B_SEED: [u8; 32] = [0x77u8; 32];
+
+/// Verify that adopt_writer_set with an older (rolled-back) blob is rejected (Ok(false)).
+#[test]
+fn rolled_back_writer_set_not_adopted() {
+    let (_dir, path) = {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("test.sfs");
+        (d, p)
+    };
+    let b_pubkey = pubkey_from_seed(&B_SEED);
+
+    // Create container with epoch 0, then advance to epoch 1.
+    let mut engine = Engine::create_writerset_with_key(&path, ROOT_KEY, OWNER_SEED).unwrap();
+
+    // Get the epoch-0 blob BEFORE advancing.
+    let epoch0_blob = engine.sealed_writer_set_blob().expect("epoch-0 blob must exist");
+
+    // Advance to epoch 1.
+    engine.add_writer(b_pubkey).unwrap();
+    assert_eq!(engine.current_writer_set().unwrap().epoch, 1);
+
+    // Attempt to adopt the epoch-0 blob → must return Ok(false) (rollback rejected).
+    let result = engine.adopt_writer_set(epoch0_blob).expect("adopt_writer_set must not Err");
+    assert!(!result, "rolling back to epoch 0 must return Ok(false)");
+    // Still at epoch 1.
+    assert_eq!(engine.current_writer_set().unwrap().epoch, 1);
+}
+
+/// A rollback must be
+/// rejected even when the engine was opened via `open_with_key` (which leaves
+/// `writer_set = None`) — the path the shipped sfs-sync CLI actually uses. Before
+/// the fix, the `None` branch adopted any owner-signed blob unconditionally,
+/// rolling the CRC-covered header epoch back. After the fix, adopt loads+verifies
+/// the on-disk set against the header anchor and rejects the older blob.
+#[test]
+fn rolled_back_writer_set_not_adopted_via_open_with_key() {
+    let (_dir, path) = {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("test.sfs");
+        (d, p)
+    };
+    let b_pubkey = pubkey_from_seed(&B_SEED);
+
+    // Create (epoch 0), capture the epoch-0 blob, advance to epoch 1, close.
+    let epoch0_blob = {
+        let mut engine = Engine::create_writerset_with_key(&path, ROOT_KEY, OWNER_SEED).unwrap();
+        let blob = engine.sealed_writer_set_blob().expect("epoch-0 blob must exist");
+        engine.add_writer(b_pubkey).unwrap();
+        assert_eq!(engine.current_writer_set().unwrap().epoch, 1);
+        blob
+    };
+
+    // Reopen via the GENERIC opener (writer_set = None in memory), as the sfs-sync
+    // CLI does. The on-disk header high-water mark is epoch 1.
+    let mut engine = Engine::open_with_key(&path, ROOT_KEY).unwrap();
+    assert_eq!(engine.header().writer_set_epoch, 1, "header high-water mark is epoch 1");
+
+    // A malicious server hands back the genuine, owner-signed epoch-0 blob.
+    let result = engine
+        .adopt_writer_set(epoch0_blob)
+        .expect("adopt_writer_set must not Err");
+    assert!(
+        !result,
+        "rollback to epoch 0 must be rejected even when writer_set was not loaded (None path)"
+    );
+    // The on-disk epoch high-water mark must NOT have been rolled back.
+    assert_eq!(
+        engine.header().writer_set_epoch,
+        1,
+        "header epoch must stay at 1 — no rollback persisted"
+    );
+}
+
+/// Verify that a Writer-Set blob with a different owner_pubkey is not adopted.
+#[test]
+fn foreign_owner_writer_set_not_adopted() {
+    let (_dir, path1) = {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("eng1.sfs");
+        (d, p)
+    };
+    let (_dir2, path2) = {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("eng2.sfs");
+        (d, p)
+    };
+
+    // Engine 1: OWNER_SEED.
+    let engine1 = Engine::create_writerset_with_key(&path1, ROOT_KEY, OWNER_SEED).unwrap();
+    let foreign_blob = engine1.sealed_writer_set_blob().expect("engine1 blob must exist");
+
+    // Engine 2: B_SEED (different owner).
+    let engine2 = Engine::create_writerset_with_key(&path2, ROOT_KEY, B_SEED).unwrap();
+
+    // Engine 2's owner differs from engine 1's blob → adopt must return Ok(false).
+    // We need a mutable engine2 to call adopt_writer_set.
+    drop(engine2);
+    let mut engine2 = Engine::open_writerset_with_key(&path2, ROOT_KEY, B_SEED).unwrap();
+    let result = engine2.adopt_writer_set(foreign_blob).expect("adopt_writer_set must not Err on foreign owner");
+    assert!(!result, "foreign owner blob must return Ok(false), not be adopted");
+}
+
+// ── The set belongs to one container ──────────────────────────────────────────
+
+/// An owner with two containers signs a Writer-Set for each.  The set of one
+/// does not count in the other: a reader of A that writes in B could post B's
+/// set to A and be a writer there.
+#[test]
+fn the_set_of_another_container_is_refused() {
+    let owner = [0x22u8; 32];
+    let reader = pubkey_from_seed(&[0x33; 32]);
+    let (_a, a_path) = tmp();
+    let (_b, b_path) = tmp();
+    let mut a = Engine::create_writerset_with_key(&a_path, [0x11; 32], owner).unwrap();
+    let mut b = Engine::create_writerset_with_key(&b_path, [0x44; 32], owner).unwrap();
+    b.add_writer(reader).unwrap();
+    let foreign = b.sealed_writer_set_blob().unwrap();
+
+    assert!(!a.adopt_writer_set(foreign).unwrap(), "A took the set of B");
+    assert!(!a.current_writer_set().unwrap().contains(&reader), "the reader writes in A");
+}
+
+/// The same with a re-key: B's set leads the key epoch, and the reader holds a
+/// root key for it.
+#[test]
+fn a_rekey_with_the_set_of_another_container_is_refused() {
+    let owner = [0x22u8; 32];
+    let (_a, a_path) = tmp();
+    let (_b, b_path) = tmp();
+    let mut a = Engine::create_writerset_with_key(&a_path, [0x11; 32], owner).unwrap();
+    let mut b = Engine::create_writerset_with_key(&b_path, [0x44; 32], owner).unwrap();
+    b.revoke(&[0x45; 32], &[], &[]).unwrap();
+    let foreign = b.sealed_writer_set_blob().unwrap();
+    match a.adopt_rekey(&[0x45; 32], 1, &foreign) {
+        Err(sfs_core::Error::Integrity(m)) => assert!(m.contains("not a valid successor"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(a.key_epoch(), 0);
+}
+
+/// A record signed for one container does not count in another one of the same
+/// writer: the projection opens (the reader holds both keys and seals it
+/// anew), the signature does not verify.
+#[test]
+fn a_record_of_another_container_is_refused() {
+    let owner = [0x22u8; 32];
+    for signed in [true, false] {
+        let make = |path: &std::path::Path, root| {
+            if signed {
+                Engine::create_signed_with_key(path, root, owner).unwrap()
+            } else {
+                Engine::create_writerset_with_key(path, root, owner).unwrap()
+            }
+        };
+        let (_a, a_path) = tmp();
+        let (_b, b_path) = tmp();
+        let (mut a, mut b) = (make(&a_path, [0x11; 32]), make(&b_path, [0x44; 32]));
+        b.create_unit("/pay").unwrap();
+        b.write("/pay", 0, b"to the reader").unwrap();
+        let (uuid, plain) = b.debug_unwrap_projection(&b.export_record(b"/pay").unwrap()).unwrap();
+        let forged = a.debug_wrap_projection(&uuid, &plain);
+        match a.import_record(&forged) {
+            Err(sfs_core::Error::RecordRejected { uuid: u }) => assert_eq!(u, uuid),
+            other => panic!("signed {signed}: {other:?}"),
+        }
+        assert!(a.uuid_for_path("/pay").is_err(), "signed {signed}: nothing imported");
+        // B's own replica takes it.
+        let (_c, c_path) = tmp();
+        let mut c = make(&c_path, [0x44; 32]);
+        c.import_record(&b.export_record(b"/pay").unwrap()).unwrap();
+        assert_eq!(c.uuid_for_path("/pay").unwrap(), uuid);
+    }
 }

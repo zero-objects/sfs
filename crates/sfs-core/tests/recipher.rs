@@ -1,6 +1,5 @@
 //! Integration tests for `Engine::recipher` — crash-safe **content** re-cipher
-//! with the DECOUPLED content/metadata cipher (Phase 6, Stage 2, Task 4,
-//! decision C).
+//! with the DECOUPLED content/metadata cipher (decision C).
 //!
 //! # What re-cipher does (decision C)
 //!
@@ -18,7 +17,7 @@
 //! after it leaves the fully-NEW state.  Never torn.
 
 use sfs_core::container::header::BlockAddr;
-use sfs_core::crypto::{CIPHER_AES256_GCM, CIPHER_NONE, CIPHER_XTS_AES256};
+use sfs_core::crypto::{CIPHER_AES256_GCM, CIPHER_AES256_GCM_NT, CIPHER_NONE, CIPHER_XTS_AES256};
 use sfs_core::unit::StreamKind;
 use sfs_core::version::store::Engine;
 use tempfile::tempdir;
@@ -27,14 +26,14 @@ use tempfile::tempdir;
 const KEY: [u8; 32] = [0x37u8; 32];
 
 /// Read the raw on-disk ciphertext bytes of `path`'s content fragment `frag`
-/// (the bytes exactly as stored in its block, len = locations[frag].len).
+/// (the bytes exactly as stored in its block, len = frags[frag].loc.len).
 fn raw_content_block(eng: &Engine, path: &str, frag: usize) -> Vec<u8> {
     let head = eng.head_record_addr(path).expect("head addr");
     let rec = eng.read_record_at(head).expect("decode record");
     let sm = rec.streams[StreamKind::Content as usize]
         .as_ref()
         .expect("content stream");
-    let loc = sm.locations[frag];
+    let loc = sm.frags[frag].loc;
     let mut buf = vec![0u8; loc.len as usize];
     eng.backend().read_at(loc.addr, &mut buf).expect("read raw");
     buf
@@ -58,6 +57,57 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         return false;
     }
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A re-cipher that fails at any write or flush changes nothing: the suite, the
+/// blocks and the content stay, and the call that succeeds names every block to
+/// send again.  Before, the units done before the failure stayed re-sealed and
+/// were missing from that list.
+#[test]
+fn a_recipher_failing_at_any_write_changes_nothing() {
+    recipher_failing_everywhere(Engine::fail_write_after);
+}
+
+#[test]
+fn a_recipher_failing_at_any_flush_changes_nothing() {
+    recipher_failing_everywhere(Engine::fail_flush_after);
+}
+
+fn recipher_failing_everywhere(fault: fn(&mut Engine, Option<u64>)) {
+    let mut e = Engine::create_in_memory_with_key(KEY).unwrap();
+    let files: Vec<(String, Vec<u8>)> = (0..4u8).map(|i| (format!("/f{i}"), vec![i + 1; 9_000 + i as usize])).collect();
+    for (p, data) in &files {
+        e.create_unit(p).unwrap();
+        e.write(p, 0, data).unwrap();
+    }
+    let suite = e.header().content_cipher;
+    let blocks: usize = e.sync_manifest().unwrap().iter().map(|u| u.frag_versions.len()).sum();
+    let mut n = 0u64;
+    let refresh = loop {
+        let raw: Vec<Vec<u8>> = files.iter().map(|(p, _)| raw_content_block(&e, p, 0)).collect();
+        fault(&mut e, Some(n));
+        let r = e.recipher(CIPHER_XTS_AES256);
+        fault(&mut e, None);
+        if let Ok(refresh) = r {
+            break refresh;
+        }
+        assert_eq!(e.header().content_cipher, suite, "+{n}");
+        for ((p, data), raw) in files.iter().zip(&raw) {
+            assert_eq!(e.read(p).unwrap(), *data, "+{n}: {p}");
+            assert!(raw_content_block(&e, p, 0) == *raw, "+{n}: another block of {p}");
+        }
+        let again = Engine::open_in_memory_with_key(e.snapshot().unwrap(), KEY).unwrap();
+        for (p, data) in &files {
+            assert_eq!(again.read(p).unwrap(), *data, "+{n}, reopened: {p}");
+        }
+        n += 1;
+        assert!(n < 1_000, "the re-cipher does not succeed");
+    };
+    assert!(n > 1, "only {n} failed");
+    assert_eq!(refresh.len(), blocks);
+    for (p, data) in &files {
+        assert_eq!(e.read(p).unwrap(), *data);
+    }
 }
 
 // ── recipher_content_roundtrip: GCM → XTS, metadata stays GCM ─────────────────
@@ -84,7 +134,7 @@ fn recipher_content_roundtrip() {
 
         // Sanity: starts as a fully-GCM container.
         assert_eq!(eng.header().cipher, CIPHER_AES256_GCM);
-        assert_eq!(eng.header().content_cipher, CIPHER_AES256_GCM);
+        assert_eq!(eng.header().content_cipher, CIPHER_AES256_GCM_NT);
 
         // Capture the on-disk CONTENT bytes (GCM-sealed) and the METADATA record
         // bytes (GCM-sealed) before re-cipher.
@@ -160,7 +210,7 @@ fn recipher_roundtrip_gcm_xts_gcm() {
 
     // XTS → GCM
     eng.recipher(CIPHER_AES256_GCM).expect("back to GCM");
-    assert_eq!(eng.header().content_cipher, CIPHER_AES256_GCM);
+    assert_eq!(eng.header().content_cipher, CIPHER_AES256_GCM_NT);
     assert_eq!(eng.header().cipher, CIPHER_AES256_GCM, "metadata stayed GCM");
     assert_eq!(eng.read("/one").unwrap(), data1);
     assert_eq!(eng.read("/two").unwrap(), data2);
@@ -225,7 +275,7 @@ fn recipher_to_none_and_back() {
 
     // ── NONE → GCM: marker gone again ─────────────────────────────────────────
     eng.recipher(CIPHER_AES256_GCM).expect("back to GCM");
-    assert_eq!(eng.header().content_cipher, CIPHER_AES256_GCM);
+    assert_eq!(eng.header().content_cipher, CIPHER_AES256_GCM_NT);
     assert_eq!(eng.read("/secret.txt").unwrap(), content);
 
     let gcm_again = raw_content_block(&eng, "/secret.txt", 0);
@@ -259,7 +309,7 @@ fn recipher_crash_safe() {
     let id_root_before = eng.header().roots.id_root;
     let key_root_before = eng.header().roots.key_root;
     let content_cipher_before = eng.header().content_cipher;
-    assert_eq!(content_cipher_before, CIPHER_AES256_GCM);
+    assert_eq!(content_cipher_before, CIPHER_AES256_GCM_NT);
 
     // Simulate a crash mid-recipher: stage everything + flush, suppress commit.
     eng.recipher_simulate_crash_before_commit(CIPHER_XTS_AES256)
@@ -277,7 +327,7 @@ fn recipher_crash_safe() {
     assert_eq!(eng.header().roots.key_root, key_root_before, "key_root unchanged");
     assert_eq!(
         eng.header().content_cipher,
-        CIPHER_AES256_GCM,
+        CIPHER_AES256_GCM_NT,
         "content_cipher must still be the OLD value after a crashed recipher"
     );
     assert_eq!(eng.header().cipher, CIPHER_AES256_GCM, "metadata intact (GCM)");
@@ -310,7 +360,7 @@ fn recipher_crash_then_real_recipher_succeeds() {
 
     // Reopen (orphans must be reclaimable) and do a real recipher.
     let mut eng = Engine::open_with_key(&path, KEY).unwrap();
-    assert_eq!(eng.header().content_cipher, CIPHER_AES256_GCM);
+    assert_eq!(eng.header().content_cipher, CIPHER_AES256_GCM_NT);
     assert_eq!(eng.read("/u").unwrap(), data);
     eng.recipher(CIPHER_XTS_AES256).expect("real recipher");
     assert_eq!(eng.header().content_cipher, CIPHER_XTS_AES256);
@@ -367,12 +417,12 @@ fn fresh_container_content_cipher_equals_cipher() {
     let eng = Engine::create_with_key(&path, KEY).expect("create");
     assert_eq!(
         eng.header().content_cipher,
-        eng.header().cipher,
-        "fresh container: content_cipher defaults to the metadata cipher"
+        sfs_core::crypto::write_suite(eng.header().cipher),
+        "fresh container: GCM content is stored as suite 4, the metadata cipher stays suite 1"
     );
 }
 
-// ── per-version content-suite: checkout of a pre-recipher version (OPUS C#1) ───
+// ── per-version content-suite: checkout of a pre-recipher version ─────────────
 //
 // The headline data-correctness bug.  Write V0, commit it (so its blocks survive
 // in the parent chain), write V1 (new content → new head), then recipher GCM→XTS.
@@ -459,7 +509,7 @@ fn recipher_then_checkout_old_version_to_none() {
     );
 }
 
-// ── XTS sub-16-byte padding (P6S2T5 FIX 2) ────────────────────────────────────
+// ── XTS sub-16-byte padding ───────────────────────────────────────────────────
 //
 // A GCM container with a TINY (<16-byte) file, recipher GCM→XTS, must read back
 // the EXACT logical bytes.  Fails before the write-path / recipher padding exists

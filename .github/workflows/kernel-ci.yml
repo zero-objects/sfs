@@ -1,8 +1,9 @@
 name: kernel-driver-ci
 
-# WS6 6.5 — CI for the kernel driver + its verification harness. Complements
-# the workspace CI in ci.yml (which does not touch kernel code). Fast enough for
-# PR gating; the long fuzz soak runs only on the nightly schedule / manual.
+# The kernel driver, as far as that works without a virtual machine: its format code
+# against the Rust engine, and whether the module compiles. The tests with a loaded
+# module are in kernel/tools/practice (docs/kernel-driver/06-architecture.md). The
+# tests of the workspace are in ci.yml.
 on:
   push:
     branches: ["**"]
@@ -10,19 +11,25 @@ on:
     branches: ["**"]
   workflow_dispatch:
   schedule:
-    - cron: "0 4 * * *"   # nightly fuzz soak
+    - cron: "0 4 * * *"   # nightly: long fuzz run, newest kernel
 
 jobs:
-  # ── Workspace tests + the userspace C harness (verify + roundtrip + fuzz) ──
+  # The format code of the driver with OpenSSL: reads what Rust writes and the
+  # other way round. Once as it is, once with ASan and UBSan.
   harness:
-    name: harness (Linux)
+    name: harness (${{ matrix.name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: plain, san: "" }
+          - { name: sanitizers, san: "1" }
+    env:
+      SAN: ${{ matrix.san }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.93.0
-
+      - uses: dtolnay/rust-toolchain@1.93.0
       - name: Cache cargo + target
         uses: actions/cache@v4
         with:
@@ -32,88 +39,80 @@ jobs:
             target
           key: kernelci-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: kernelci-
-
-      - name: Install libssl-dev (OpenSSL backend for the C harness)
+      - name: Install libssl-dev
         run: sudo apt-get update -qq && sudo apt-get install -y libssl-dev
+      - name: Build without a warning
+        run: make -C kernel/tools -j"$(nproc)" clean all CFLAGS="-O2 -g -Wall -Wextra -Werror"
+      - name: verify, roundtrip, fuzz
+        run: make -C kernel/tools verify roundtrip fuzz
 
-      - name: Build workspace
-        run: cargo build --workspace
-
-      # Baseline-allowed pre-existing failures (tracked, NOT masking new ones):
-      #   sfs-saas AtRest persistence — at_rest_aead_encrypts_disk /
-      #   at_rest_none_vs_aead_distinct / crash_recovery_consistent /
-      #   restart_survives_data assume a persistence backend not wired in CI.
-      # Every OTHER test in the whole workspace still gates (a new failure —
-      # including a new sfs-saas failure — is NOT skipped). If the environment-
-      # specific header-upgrade fixture tests reappear on this runner, add their
-      # names here with the same --skip mechanism (do NOT exclude whole crates).
-      - name: cargo test --workspace (baseline failures skipped)
-        run: |
-          cargo test --workspace -- \
-            --skip at_rest_aead_encrypts_disk \
-            --skip at_rest_none_vs_aead_distinct \
-            --skip crash_recovery_consistent \
-            --skip restart_survives_data
-
-      # A separate allow-fail job records the CURRENT state of the baseline
-      # failures so a change in their status is visible without gating.
-      - name: sfs-saas AtRest baseline (allow-fail, informational)
-        continue-on-error: true
-        run: cargo test -p zero-sfs-saas --test persistence
-
-      - name: C harness — clean verify roundtrip fuzz
-        run: make -C kernel/tools clean verify roundtrip fuzz
-
-  # ── GATED: compile against the TARGET kernel series (6.12, the measurement
-  #    VM). Debian trixie ships 6.12, so its stock linux-headers give a faithful
-  #    target build. This is the real compile gate; a break here IS an rc issue.
+  # The kernel the driver is made for: 6.12 of Debian trixie.
   module-compile-target:
-    name: sfs.ko compile (target 6.12)
+    name: sfs.ko (6.12)
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
       - uses: actions/checkout@v4
-      - name: Install 6.12 headers + toolchain
+      - name: Install headers and compiler
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends \
-            linux-headers-amd64 build-essential git
-      - name: Build sfs.ko against 6.12
+          apt-get install -y --no-install-recommends linux-headers-amd64 build-essential
+      - name: Build
+        shell: bash
         run: |
-          set -e
-          KDIR="$(ls -d /usr/src/linux-headers-*-amd64 2>/dev/null | grep -vi common | sort -V | tail -1)"
-          echo "Building against $(basename "$KDIR")"
-          test -n "$KDIR" && test -d "$KDIR"
-          make -C "$KDIR" M="$PWD/kernel" modules
-          ls -l "$PWD/kernel/sfs.ko"
+          set -eo pipefail
+          KDIR="$(ls -d /usr/src/linux-headers-*-amd64 | sort -V | tail -1)"
+          echo "against $(basename "$KDIR")"
+          make -C "$KDIR" M="$PWD/kernel" W=1 modules 2>&1 | tee build.log
+          if grep -E 'sfs_[a-z0-9_]+\.[ch]:.*warning:' build.log; then exit 1; fi
+          ls -l kernel/sfs.ko
 
-  # ── GATED: compile against the current GH-runner kernel (newer than the 6.12
-  #    target — 6.17+ at time of writing). The driver's sfs_compat.h shims keep
-  #    it building across the range, so this gates too. If a future runner-kernel
-  #    bump introduces a new VFS API break, this turns red on purpose: that is
-  #    the signal to add the next compat shim, not something to mask.
+  # The kernel of the runner, which is newer. When a new one breaks an interface,
+  # this fails: sfs_compat.h then needs one more case.
   module-compile-latest:
-    name: sfs.ko compile (latest runner kernel)
+    name: sfs.ko (runner kernel)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install kernel headers + toolchain
+      - name: Install headers and compiler
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y "linux-headers-$(uname -r)" \
             || sudo apt-get install -y linux-headers-generic
           sudo apt-get install -y build-essential
-      - name: Build sfs.ko (out-of-tree)
+      - name: Build
+        shell: bash
         run: |
-          set -e
+          set -eo pipefail
           KDIR="/lib/modules/$(uname -r)/build"
-          [ -d "$KDIR" ] || KDIR="$(find /lib/modules -maxdepth 2 -name build -type d | sort | tail -1)"
-          echo "Building against $KDIR"
-          test -n "$KDIR" && test -d "$KDIR"
-          make -C "$KDIR" M="$GITHUB_WORKSPACE/kernel" modules
-          ls -l "$GITHUB_WORKSPACE/kernel/sfs.ko"
+          [ -d "$KDIR" ] || KDIR="$(find /lib/modules -maxdepth 2 -name build | sort -V | tail -1)"
+          echo "against $KDIR"
+          make -C "$KDIR" M="$PWD/kernel" W=1 modules 2>&1 | tee build.log
+          if grep -E 'sfs_[a-z0-9_]+\.[ch]:.*warning:' build.log; then exit 1; fi
+          ls -l kernel/sfs.ko
 
-  # ── Nightly / manual: the long fuzz soak (20k ops × 3 ciphers × 8 seeds) ───
+  # The newest kernel Debian has: tells early what the next one changes.
+  module-compile-newest:
+    name: sfs.ko (Debian sid)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container: debian:sid
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install headers and compiler
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends linux-headers-amd64 build-essential
+      - name: Build
+        shell: bash
+        run: |
+          set -eo pipefail
+          KDIR="$(ls -d /usr/src/linux-headers-*-amd64 | sort -V | tail -1)"
+          echo "against $(basename "$KDIR")"
+          make -C "$KDIR" M="$PWD/kernel" W=1 modules 2>&1 | tee build.log
+          if grep -E 'sfs_[a-z0-9_]+\.[ch]:.*warning:' build.log; then exit 1; fi
+          ls -l kernel/sfs.ko
+
   fuzz-soak:
     name: fuzz soak (nightly)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -123,5 +122,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.93.0
       - name: Install libssl-dev
         run: sudo apt-get update -qq && sudo apt-get install -y libssl-dev
-      - name: Long fuzz soak
+      - name: 20000 operations, 8 seeds, every kind of container
         run: make -C kernel/tools clean fuzz-soak

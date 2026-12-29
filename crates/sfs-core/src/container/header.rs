@@ -46,44 +46,47 @@
 //! write **must** precede the flush; reversing the order would leave a window
 //! where the old slot is gone and the new slot is not yet written.
 //!
-//! ## Wire format (little-endian, 59 bytes body + 4 bytes CRC = 63 bytes for v1)
+//! ## Wire format (little-endian; v14 slot: 231-byte body, 4-byte CRC, 32-byte MAC = 267 bytes)
 //!
-//! ```text
-//! Offset  Size  Field
-//!      0     8  magic          ([u8; 8])
-//!      8     2  format_version (u16 LE)
-//!     10     2  cipher         (u16 LE, CipherSuiteId — METADATA cipher)
-//!     12     1  max_fragsize_exp (u8)
-//!     13     1  eviction_code  (u8)
-//!     14     4  base_block     (u32 LE)
-//!     18     8  key_root       (u64 LE, BlockAddr; 0 = unset)
-//!     26     8  id_root        (u64 LE, BlockAddr; 0 = unset)
-//!     34     1  writer_set_present (u8; 0 = None, 1 = Some)
-//!     35    16  writer_set_data    ([u8; 16])
-//!     51     8  commit_seq     (u64 LE)
-//!   ---- v1 body ends (59 bytes) ---
-//!     59     8  wal_applied_seq    (u64 LE)        — v2+
-//!     67     8  wal_region_offset  (u64 LE)        — v2+
-//!   ---- v2/v3 body ends (75 bytes) ---
-//!     75     1  pad_blocks         (u8)            — v4+
-//!   ---- v4 body ends (76 bytes) ---
-//!     76     2  content_cipher     (u16 LE, CipherSuiteId — CONTENT cipher) — v5+
-//!   ---- v5 body ends (78 bytes) ---
-//!     78     1  sign_mode          (u8; 0=Unsigned, 1=Signed, 2=WriterSet)  — v6+
-//!     79    32  writer_pubkey      ([u8; 32], Ed25519 public key; zero when Unsigned) — v6+
-//!   ---- v6 body ends (111 bytes) ---
-//!    111    32  owner_pubkey       ([u8; 32], Ed25519 owner public key)     — v7+
-//!    143     8  writer_set_epoch   (u64 LE, monotonic epoch of Writer-Set)  — v7+
-//!   ---- v7 body ends (151 bytes) ---
-//!    151     8  key_epoch          (u64 LE, monotonic epoch of root_key)    — v8+
-//!   ---- v8 body ends (159 bytes) ---
-//!    159     8  tail_low           (u64 LE, EvictionTail low watermark)     — v11+
-//!   ---- v11 body ends (167 bytes) ---
-//!    167    16  salt               ([u8; 16], Argon2id password-KDF salt)   — v12+
-//!   ---- v12 body ends (183 bytes) ---
-//!    183     4  crc            (u32 LE, CRC32-IEEE over the body bytes)
-//!    187    32  header_mac     (HMAC-SHA256 over body[0..183] under K_hdr)  — v10+
-//! ```
+//! Lengths are those of `serialize_body` and `to_wire`.  A slot of a keyless
+//! write has no MAC (235 bytes).  "Signed" means covered by the header MAC
+//! (HMAC-SHA256 under `K_hdr`, see below); the MAC covers the whole body.
+//! "Since" names the format version that added the field.
+//!
+//! | Field | Length | Signed | Since |
+//! |---|---|---|---|
+//! | magic | 8 | yes | v1 |
+//! | format_version (u16) | 2 | yes | v1 |
+//! | cipher (u16, `CipherSuiteId`, METADATA cipher) | 2 | yes | v1 |
+//! | max_fragsize_exp (u8) | 1 | yes | v1 |
+//! | eviction_code (u8) | 1 | yes | v1 |
+//! | base_block (u32) | 4 | yes | v1 |
+//! | key_root (u64, `BlockAddr`; 0 = unset) | 8 | yes | v1 |
+//! | id_root (u64, `BlockAddr`; 0 = unset) | 8 | yes | v1 |
+//! | writer_set_present (u8; 0 = None, 1 = Some) | 1 | yes | v1 |
+//! | writer_set_data (addr and length of the Writer-Set blob) | 16 | yes | v1 |
+//! | commit_seq (u64) | 8 | yes | v1 |
+//! | wal_applied_seq (u64) | 8 | yes | v2 |
+//! | wal_region_offset (u64) | 8 | yes | v2 |
+//! | pad_blocks (u8) | 1 | yes | v4 |
+//! | content_cipher (u16, CONTENT cipher) | 2 | yes | v5 |
+//! | sign_mode (u8; 0 = Unsigned, 1 = Signed, 2 = WriterSet) | 1 | yes | v6 |
+//! | writer_pubkey (Ed25519; zero when Unsigned) | 32 | yes | v6 |
+//! | owner_pubkey (Ed25519) | 32 | yes | v7 |
+//! | writer_set_epoch (u64) | 8 | yes | v7 |
+//! | key_epoch (u64, epoch of the root key) | 8 | yes | v8 |
+//! | tail_low (u64, EvictionTail low watermark) | 8 | yes | v11 |
+//! | salt (Argon2id password-KDF salt) | 16 | yes | v12 |
+//! | frontier (u64, forward frontier; never 0) | 8 | yes | v13 |
+//! | changes_root (u64, change-set root) | 8 | yes | v13 |
+//! | commit_head (newest commit; 0 = none yet) | 16 | yes | v13 |
+//! | key_ring (key-ring blob addr and len) | 16 | yes | v13 |
+//! | crc (u32, CRC32-IEEE over the 231 body bytes) | 4 | no | v1 |
+//! | header_mac (HMAC-SHA256 over body, key `K_hdr`) | 32 | no | v10 |
+//!
+//! Body sizes by version: v1 59, v2 75, v4 76, v5 78, v6 111, v7 151, v8 159,
+//! v11 167, v12 183, v14 231.  Slots of format v12 and v13 are read by
+//! [`crate::alt::header`] (v13: bodies of 215 and 231 bytes).
 //!
 //! # `tail_low` (v11, Phase A in-place write model — D-17 / D-14)
 //!
@@ -109,7 +112,7 @@
 //! **downgrade without the `root_key`**.
 //!
 //! v10 closes this by appending a 32-byte **HMAC-SHA256 over the header body**
-//! `body[0..159]` (the same bytes the CRC covers), keyed by
+//! the whole body (the same bytes the CRC covers; 231 bytes in v14), keyed by
 //! `K_hdr = HKDF-SHA256(ikm=root_key, salt="sfs-header-mac-salt-v1",
 //! info="sfs-header-mac-v1")`.  Because the MAC covers the entire body it also
 //! covers `commit_seq`, so an outsider cannot forge a *new* high-seq header
@@ -119,9 +122,9 @@
 //!
 //! ## Read order: CRC vs MAC vs key availability
 //!
-//! The reader is **v12-only**: a slot whose `format_version` is not
-//! [`FORMAT_VERSION`] is rejected with [`Error::UnsupportedVersion`] — there
-//! is no legacy decode path. For a v12 slot the CRC is checked
+//! The reader reads v14 here and v12/v13 in [`crate::alt::header`]; a slot of
+//! any other `format_version` is rejected with [`Error::UnsupportedVersion`].
+//! The CRC is checked
 //! first (cheap torn-write reject), then the MAC is verified **iff the caller
 //! supplies the `root_key`** (`mac_key = Some`).  A MAC mismatch is an
 //! [`Error::Integrity`] and the slot is rejected.  When no key is available
@@ -131,11 +134,12 @@
 //!
 //! ## Writer
 //!
-//! A keyed write (`mac_key = Some`) emits **format_version 12** with a valid CRC
-//! **and** MAC.  A keyless write (`mac_key = None`, used only by low-level
+//! A keyed write (`mac_key = Some`) emits **format_version 14** with a valid CRC
+//! **and** MAC; no other version is written (the v12 slot of a sealed archive
+//! is written by [`crate::alt::header::encode_v12_slot`]).  A keyless write (`mac_key = None`, used only by low-level
 //! bootstrap/test helpers) emits a CRC-only `body ‖ crc` layout with no MAC.
 //!
-//! # Decoupled content vs metadata cipher (decision C, P6 S2 T4)
+//! # Decoupled content vs metadata cipher (decision C)
 //!
 //! `cipher` governs **metadata** (unit records + catalog trie nodes); it is the
 //! stable metadata cipher and is **never** re-ciphered.  `content_cipher` governs
@@ -184,18 +188,18 @@ pub const MAGIC: [u8; 8] = *b"sfs\x00v1\x00\x00";
 ///
 /// - v1 (59-byte body + 4 CRC = 63 bytes): original format.
 /// - v2 (75-byte body + 4 CRC = 79 bytes): adds `wal_applied_seq` and
-///   `wal_region_offset` for the WAL async write path (Phase 4, Task 12).
+///   `wal_region_offset` for the WAL async write path.
 /// - v3: same wire format as v2; marks containers that encrypt unit records
 ///   at rest using the metadata-domain subkey K_m (D5-0.2).
 /// - v4 (76-byte body + 4 CRC = 80 bytes): adds `pad_blocks` (1 byte) for
-///   per-container uniform block-size padding (D-11, Phase 5 Task 10).
+///   per-container uniform block-size padding (D-11).
 /// - v5 (78-byte body + 4 CRC = 82 bytes): adds `content_cipher` (2 bytes) which
 ///   decouples the CONTENT-fragment cipher from the METADATA cipher (`cipher`),
-///   enabling crash-safe content re-cipher (P6 S2 T4, decision C).  On decode of
+///   enabling crash-safe content re-cipher (decision C).  On decode of
 ///   a v1..v4 container `content_cipher` defaults to `cipher`.
 /// - v6 (111-byte body + 4 CRC = 115 bytes): adds `sign_mode` (1 byte, u8:
 ///   0=Unsigned / 1=Signed) and `writer_pubkey` (32 bytes, Ed25519 public key;
-///   all-zero when Unsigned) for opt-in Ed25519 unit-record signing (P7 S1 T3).
+///   all-zero when Unsigned) for opt-in Ed25519 unit-record signing.
 ///   On decode of a v1..v5 container `sign_mode` defaults to `Unsigned` and
 ///   `writer_pubkey` defaults to `[0u8; 32]`.
 /// - v7 (151-byte body + 4 CRC = 155 bytes): adds `owner_pubkey` (32 bytes,
@@ -207,9 +211,9 @@ pub const MAGIC: [u8; 8] = *b"sfs\x00v1\x00\x00";
 ///   (migration: the single writer becomes the owner); `writer_set_epoch` defaults
 ///   to `0`.  On decode of a v6 `Unsigned` container both fields default to zero.
 /// - v8 (159-byte body + 4 CRC = 163 bytes): adds `key_epoch` (8 bytes, u64 LE),
-///   the monotonic epoch counter bumped on every `rotate_root_key` operation (P7 S4).
+///   the monotonic epoch counter bumped on every `rotate_root_key` operation.
 ///   On decode of a v1..v7 container `key_epoch` defaults to `0`.
-/// - v9 (same wire layout as v8 — no new fields): semantic bump only (P8.7b) —
+/// - v9 (same wire layout as v8 — no new fields): semantic bump only —
 ///   sealed Meta-stream blocks.  Superseded by v10 (which always seals meta,
 ///   because the metadata cipher is pinned to GCM per Security-Fix #5).
 /// - v10 (159-byte body + 4 CRC + 32 MAC = 195 bytes): same body layout as v8/v9,
@@ -233,7 +237,40 @@ pub const MAGIC: [u8; 8] = *b"sfs\x00v1\x00\x00";
 ///   and the MAC then fails.  The reader is **v12-only**: any `format_version != 12`
 ///   slot is rejected.  Clean-cut from v11 (no install base) — old containers are
 ///   not read.
-pub const FORMAT_VERSION: u16 = 12;
+/// - v13 (231-byte body + 4 CRC + 32 MAC = 267 bytes): adds `frontier` (8 bytes,
+///   u64 LE) at body offset 183, `changes_root` (8 bytes, u64 LE) at body
+///   offset 191 and `commit_head` (16 bytes) at body offset 199, all inside the
+///   MAC-covered body.  `frontier` is the
+///   allocator's forward frontier at publish time, so open no longer walks the
+///   catalogs and every head record to reconstruct it; `0` means "not recorded"
+///   and makes open fall back to that walk.  `changes_root` is the root of the
+///   change set (units and paths changed since the last commit);
+///   [`CHANGES_UNKNOWN`] means "not tracked" and makes the next commit scan.
+///   `commit_head` is the newest commit (the parent of the next one); all-zero
+///   means none is recorded in the header (a container whose commits predate
+///   rc.3 keeps its HEAD in the unit `.sfs/COMMIT_HEAD`).
+///   `key_ring` (16 bytes, body offset 215) names the sealed key-ring
+///   blob (address and length, as `writer_set`): the root keys of earlier
+///   key epochs, so items a re-key left under an older key stay readable.
+///   All-zero = no ring (no re-key happened, or a reader that joined at the
+///   current epoch).  Body 231 bytes, wire 267.
+/// - v14 (format consolidation, 231-byte body + 4 CRC + 32 MAC = 267 bytes):
+///   the body of v13 with every field required.  `key_ring` names a key ring
+///   of version 3 (with the integrity key) and is never all-zero;
+///   `frontier` is always recorded (never `0`); an all-zero `commit_head`
+///   means only "no commit yet".  `changes_root` keeps [`CHANGES_UNKNOWN`]
+///   as a run-time state ("scan at the next commit").  A v14 slot without
+///   key ring or frontier is rejected.  The engine writes only v14.  Slots of
+///   v12 and v13 (rc.1, rc.2 and interim builds) are read by
+///   [`crate::alt::header`]; the engine lifts such a container to v14 at its
+///   first changing operation (`Engine::upgrade`).
+pub const FORMAT_VERSION: u16 = 14;
+
+/// `changes_root` value meaning "the change set is not tracked": the next
+/// commit cannot rely on it and scans the catalogs instead.  Written for
+/// containers migrated from v12 and after operations that replace a catalog
+/// as a whole (root-key rotation, scan recovery).
+pub const CHANGES_UNKNOWN: u64 = u64::MAX;
 
 // ── Public types ─────────────────────────────────────────────────────────────
 
@@ -244,8 +281,8 @@ pub type BlockAddr = u64;
 
 /// Container-level parameters that are fixed at creation time.
 ///
-/// Persisted verbatim in the header; changing these fields requires a
-/// migration (not supported in Phase 1).
+/// Persisted verbatim in the header; changing these fields would
+/// require a migration, which does not exist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerParams {
     /// Log₂ of the maximum fragment size in bytes.
@@ -256,8 +293,7 @@ pub struct ContainerParams {
 
     /// Opaque eviction-policy code (D-3).
     ///
-    /// Task 13 will map this code to a rich `EvictionStrategy`. Kept as a
-    /// raw `u8` here to avoid a forward dependency on Task 13's type.
+    /// [`crate::retention::EvictionStrategy`] is its decoded form.
     pub eviction_code: u8,
 
     /// Base block size used by this container's [`Backend`].
@@ -269,7 +305,7 @@ pub struct ContainerParams {
 
 /// Addresses of the two catalog root nodes (D-18).
 ///
-/// `0` means "unset / catalog is empty"; Task 6 will write the real values.
+/// `0` means "unset / catalog is empty".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRoots {
     /// Root block of the Key-Catalog trie (`hash128(path) → uuid`).
@@ -282,7 +318,7 @@ pub struct CatalogRoots {
 /// The in-memory representation of an sfs container header.
 ///
 /// On disk each header occupies one full `BASE_BLOCK`-sized slot; the struct
-/// is serialized into the first [`WIRE_SIZE`] bytes, followed by a CRC32
+/// is serialized into the first `WIRE_SIZE_V14_NOMAC` bytes, followed by a CRC32
 /// covering those bytes. The rest of the slot is zeroed padding.
 ///
 /// The CRC field is **not** a public struct field; it is an implementation
@@ -303,11 +339,20 @@ pub struct ContainerHeader {
     /// Metadata stays authenticated (GCM) regardless of the content cipher.
     pub cipher: CipherSuiteId,
 
-    /// Cipher suite for **content fragments** (decision C, P6 S2 T4).
+    /// Cipher suite for **content fragments** (decision C).
     ///
     /// This is the agile / negotiated suite.  Content fragments are sealed/opened
     /// under `content_cipher`; re-cipher changes only this field (and re-seals the
     /// content blocks), leaving `cipher` (metadata) untouched.
+    ///
+    /// # Format v14: GCM names suite 4
+    ///
+    /// A container created with [`crate::crypto::CIPHER_AES256_GCM`] as its
+    /// content suite stores [`crate::crypto::CIPHER_AES256_GCM_NT`] ("GCM,
+    /// nonce and tag in the record") here ([`crate::crypto::write_suite`]); `cipher`,
+    /// the fixed metadata suite, stays `CIPHER_AES256_GCM`.  A container
+    /// that still names suite 1 here is an old one: its new fragments are
+    /// written as suite 4 all the same, the header is raised by the lift.
     ///
     /// # Backward compatibility
     ///
@@ -335,7 +380,7 @@ pub struct ContainerHeader {
     pub commit_seq: u64,
 
     /// Highest WAL sequence number that has been applied to (checkpointed into)
-    /// the committed Head (v2 / WAL async write path, Phase 4 Task 12).
+    /// the committed Head (v2 / WAL async write path).
     ///
     /// On reopen, WAL replay restores records with `seq > wal_applied_seq`.
     /// `0` on v1 containers and on freshly-created v2 containers.
@@ -380,7 +425,7 @@ pub struct ContainerHeader {
 
     /// Monotonic epoch of the container's root key (v8+).
     ///
-    /// Incremented atomically by every `rotate_root_key` call (P7 S4 T2).
+    /// Incremented atomically by every `rotate_root_key` call.
     /// `0` for containers that have never had their root key rotated.
     ///
     /// Defaults to `0` on decode of v1..v7 containers.
@@ -417,6 +462,37 @@ pub struct ContainerHeader {
     /// and ignored.  Defaults to `[0u8; 16]`.
     pub salt: [u8; 16],
 
+    /// Forward frontier of the allocator when this header was published (v13+).
+    ///
+    /// Every live block of the forward region (catalog nodes, unit records,
+    /// content fragments) lies below it.  Open restores the allocator from it
+    /// instead of walking both catalogs and decoding every head record.  A value
+    /// at or above the true end of the live data is safe (space above is only
+    /// not reused); a value below it would let new allocations overwrite live
+    /// blocks, so every header the engine publishes stamps the current value.
+    /// Never `0` in v14; `0` only in a slot before v14 (v12): open
+    /// reconstructs it.  Authenticated (inside the MAC body).
+    pub frontier: BlockAddr,
+
+    /// Root of the change set (v13+): the trie of units and paths changed since
+    /// the commit [`Self::commit_head`] names.  `0` = empty;
+    /// [`CHANGES_UNKNOWN`] = not tracked.  Authenticated (inside the MAC body).
+    pub changes_root: u64,
+
+    /// The newest commit (v13+): the parent of the next commit.  Commit
+    /// records are units addressed by their commitish in the id catalog, without
+    /// a path.  All-zero = no commit yet.  Before v14 a container whose
+    /// commits predate rc.3 named its HEAD in the unit `.sfs/COMMIT_HEAD`;
+    /// the lift moves it here.  Authenticated (inside the MAC body).
+    pub commit_head: [u8; 16],
+
+    /// Location of the sealed key-ring blob (v13+): `(addr, len)` as
+    /// in [`Self::writer_set`].  The ring holds the root keys of the earlier
+    /// key epochs this replica knew and the integrity key (version 3), sealed
+    /// under the current root key.  Never all-zero in v14; all-zero only
+    /// before v14 (no ring).  Authenticated (inside the MAC body).
+    pub key_ring: [u8; 16],
+
     /// When `true`, every content fragment is padded to the full fragment size
     /// (`1 << fragsize_exp`) before AEAD-sealing, so all on-disk ciphertext
     /// blocks are uniform length (`(1 << fragsize_exp) + tag`).
@@ -447,68 +523,58 @@ pub struct ContainerHeader {
 // ── Wire-format sizes ─────────────────────────────────────────────────────────
 
 /// Body size of a v1 header (everything except the CRC): 59 bytes.
-const BODY_SIZE_V1: usize = 59;
+pub(crate) const BODY_SIZE_V1: usize = 59;
 
 /// Body size of a v2/v3 header: v1 body + `wal_applied_seq` (8) +
 /// `wal_region_offset` (8) = 75 bytes.
-const BODY_SIZE_V2: usize = BODY_SIZE_V1 + 8 + 8;
+pub(crate) const BODY_SIZE_V2: usize = BODY_SIZE_V1 + 8 + 8;
 
 /// Body size of a v4 header: v2/v3 body + `pad_blocks` (1) = 76 bytes.
-const BODY_SIZE_V4: usize = BODY_SIZE_V2 + 1;
+pub(crate) const BODY_SIZE_V4: usize = BODY_SIZE_V2 + 1;
 
 /// Body size of a v5 header: v4 body + `content_cipher` (2) = 78 bytes.
-const BODY_SIZE_V5: usize = BODY_SIZE_V4 + 2;
+pub(crate) const BODY_SIZE_V5: usize = BODY_SIZE_V4 + 2;
 
 /// Body size of a v6 header: v5 body + `sign_mode` (1) + `writer_pubkey` (32) = 111 bytes.
-const BODY_SIZE_V6: usize = BODY_SIZE_V5 + 1 + 32;
+pub(crate) const BODY_SIZE_V6: usize = BODY_SIZE_V5 + 1 + 32;
 
 /// Body size of a v7 header: v6 body + `owner_pubkey` (32) + `writer_set_epoch` (8) = 151 bytes.
-const BODY_SIZE_V7: usize = BODY_SIZE_V6 + 32 + 8;
+pub(crate) const BODY_SIZE_V7: usize = BODY_SIZE_V6 + 32 + 8;
 
 /// Body size of a v8 header: v7 body + `key_epoch` (8) = 159 bytes.  Retained as
 /// the base offset from which the v11 `tail_low` field is located.
-const BODY_SIZE_V8: usize = BODY_SIZE_V7 + 8;
+pub(crate) const BODY_SIZE_V8: usize = BODY_SIZE_V7 + 8;
 
 /// Body size through the v11 `tail_low` field: v8 body + `tail_low` (8) = 167
 /// bytes.  In v12 this is the **byte offset of the `salt` field** (the salt is
 /// appended directly after `tail_low`).
-const BODY_SIZE_V11: usize = BODY_SIZE_V8 + 8;
+pub(crate) const BODY_SIZE_V11: usize = BODY_SIZE_V8 + 8;
 
 /// Length of the Argon2id password-KDF salt embedded in the v12 header (D8c).
 ///
 /// Mirrors [`crate::crypto::SALT_LEN`]; kept as a local constant so the header
 /// wire layout has no cross-module dependency for its offsets.
-const SALT_LEN: usize = 16;
+pub(crate) const SALT_LEN: usize = 16;
 
-/// Body size of a v12 header: v11 body (167) + `salt` (16) = 183 bytes.  This is
-/// the current/default body layout.
-const BODY_SIZE_V12: usize = BODY_SIZE_V11 + SALT_LEN;
+/// Body size through the v12 `salt` field: v11 body (167) + `salt` (16) =
+/// 183 bytes; the v14 fields follow it.
+pub(crate) const BODY_SIZE_V12: usize = BODY_SIZE_V11 + SALT_LEN;
 
-/// Length of the v10/v11/v12 header MAC (HMAC-SHA256) in bytes.
-const HEADER_MAC_SIZE: usize = 32;
+/// Body size of a v14 header: `BODY_SIZE_V12` (183) + `frontier` (8) +
+/// `changes_root` (8) + `commit_head` (16) + `key_ring` (16) = 231 bytes.
+pub(crate) const BODY_SIZE_V14: usize = BODY_SIZE_V12 + 8 + 8 + 16 + 16;
 
-/// Total v12 wire size = v12 body (183) + 4-byte CRC + 32-byte MAC = 219 bytes.
+/// Length of the header MAC (HMAC-SHA256) in bytes.
+pub(crate) const HEADER_MAC_SIZE: usize = 32;
+
+/// Total v14 wire size = body (231) + 4-byte CRC + 32-byte MAC = 267 bytes,
+/// the largest slot of every layout read.
 ///
-/// Wire layout: `body[0..183] ‖ crc[183..187] ‖ mac[187..219]`.
-const WIRE_SIZE_V12: usize = BODY_SIZE_V12 + 4 + HEADER_MAC_SIZE;
+/// Wire layout: `body[0..231] ‖ crc[231..235] ‖ mac[235..267]`.
+pub(crate) const WIRE_SIZE_V14: usize = BODY_SIZE_V14 + 4 + HEADER_MAC_SIZE;
 
-/// Total v12 wire size with NO MAC (keyless bootstrap/test path) = body (183) +
-/// 4-byte CRC = 187 bytes.
-const WIRE_SIZE_V12_NOMAC: usize = BODY_SIZE_V12 + 4;
-
-/// Number of bytes in the serialized header body (current/default = v12).
-///
-/// Retained as an alias for tests and documentation; the (de)serialization code
-/// uses the explicit `BODY_SIZE_V*` constants directly.
-#[allow(dead_code)]
-const BODY_SIZE: usize = BODY_SIZE_V12;
-
-/// Total wire size = body + 4-byte CRC (current/default = v12, no MAC).
-///
-/// Retained as an alias for documentation; (de)serialization uses the explicit
-/// version-specific `WIRE_SIZE_V*` constants directly.
-#[allow(dead_code)]
-const WIRE_SIZE: usize = WIRE_SIZE_V12_NOMAC;
+/// Total v14 wire size with NO MAC = body (231) + 4-byte CRC = 235 bytes.
+const WIRE_SIZE_V14_NOMAC: usize = BODY_SIZE_V14 + 4;
 
 /// Byte offset of slot 0 in the container file.
 const SLOT0_OFFSET: u64 = 0;
@@ -519,11 +585,12 @@ const SLOT1_OFFSET: u64 = BASE_BLOCK as u64;
 // ── Serialization ─────────────────────────────────────────────────────────────
 
 impl ContainerHeader {
-    /// Serialize the header body (without CRC) into `out[..BODY_SIZE_V12]`.
+    /// Serialize the header body (without CRC) into `out[..BODY_SIZE_V14]`.
     ///
-    /// Always emits the current (v12) wire format, regardless of the stored
-    /// `format_version` field.  All integers are little-endian.
-    fn serialize_body(&self, out: &mut [u8; BODY_SIZE_V12]) {
+    /// Emits the fields after the salt (`frontier`, `changes_root`,
+    /// `commit_head`, `key_ring`) at `[183..231]`.  All integers are
+    /// little-endian.
+    fn serialize_body(&self, out: &mut [u8; BODY_SIZE_V14]) {
         let mut pos = 0usize;
 
         // magic (8 bytes)
@@ -641,97 +708,79 @@ impl ContainerHeader {
         pos += SALT_LEN;
 
         debug_assert_eq!(pos, BODY_SIZE_V12);
+
+        // frontier (8 bytes LE) + changes_root (8 bytes LE).
+        out[pos..pos + 8].copy_from_slice(&self.frontier.to_le_bytes());
+        pos += 8;
+        out[pos..pos + 8].copy_from_slice(&self.changes_root.to_le_bytes());
+        pos += 8;
+        // commit_head (16 bytes).
+        out[pos..pos + 16].copy_from_slice(&self.commit_head);
+        pos += 16;
+        // key_ring (16 bytes).
+        out[pos..pos + 16].copy_from_slice(&self.key_ring);
+        pos += 16;
+
+        debug_assert_eq!(pos, BODY_SIZE_V14);
     }
 
-    /// Serialize `self` to its on-disk wire image: body ‖ CRC (‖ MAC for v10).
-    ///
-    /// The wire layout is chosen by `self.format_version`, **not** forced:
-    ///
-    /// - `format_version >= 12` **and** `mac_key = Some(root_key)` → v12 layout
-    ///   `body[0..183] ‖ crc[183..187] ‖ mac[187..219]` (219 bytes), where
-    ///   `mac = HMAC-SHA256(K_hdr, body[0..183])`.
-    /// - otherwise → keyless `body ‖ crc` layout (187 bytes), no MAC.
-    ///
-    /// Keeping the version-bump decision in the caller (the engine) is
-    /// deliberate: the engine bumps a container to v10 **only** when doing so is
-    /// semantically safe (fresh create, or an already-`meta`-sealed v9), so a
-    /// legacy v8 (unsealed-meta) container is never mis-stamped v10 — see
-    /// `Engine::open_with_key` and `Engine::meta_seal_active`.  A `None` key with
-    /// a v10 struct (bootstrap/test helpers only) yields a CRC-only v10 slot.
-    pub(crate) fn to_wire(&self, mac_key: Option<&[u8; 32]>) -> Vec<u8> {
-        let mut body = [0u8; BODY_SIZE_V12];
-        self.serialize_body(&mut body);
+    /// The serialized body of `self` (all [`BODY_SIZE_V14`] bytes).  The
+    /// writer of the v12 slot of an archive ([`crate::alt::header`]) takes
+    /// its prefix.
+    pub(crate) fn body_bytes(&self) -> [u8; BODY_SIZE_V14] {
+        let mut full = [0u8; BODY_SIZE_V14];
+        self.serialize_body(&mut full);
+        full
+    }
 
+    /// Serialize `self` to its on-disk wire image in the v14 layout: body ‖
+    /// CRC (‖ MAC).
+    ///
+    /// - `mac_key = Some(root_key)` → `body[0..231] ‖ crc[231..235] ‖
+    ///   mac[235..267]` (267 bytes), where `mac = HMAC-SHA256(K_hdr, body)`.
+    /// - `mac_key = None` → keyless `body ‖ crc` layout (235 bytes), no MAC
+    ///   (bootstrap/test helpers only).
+    ///
+    /// The version field is written as `self.format_version`;
+    /// [`Self::write_slot`] refuses any other than [`FORMAT_VERSION`].
+    pub(crate) fn to_wire(&self, mac_key: Option<&[u8; 32]>) -> Vec<u8> {
+        let body = self.body_bytes();
         let crc = crc32fast::hash(&body);
-        if self.format_version >= FORMAT_VERSION {
-            if let Some(root_key) = mac_key {
-                let mut buf = vec![0u8; WIRE_SIZE_V12];
-                buf[..BODY_SIZE_V12].copy_from_slice(&body);
-                buf[BODY_SIZE_V12..BODY_SIZE_V12 + 4].copy_from_slice(&crc.to_le_bytes());
-                let mac = crate::crypto::header_mac(root_key, &body);
-                buf[BODY_SIZE_V12 + 4..].copy_from_slice(&mac);
-                return buf;
-            }
+        if let Some(root_key) = mac_key {
+            let mut buf = vec![0u8; WIRE_SIZE_V14];
+            buf[..BODY_SIZE_V14].copy_from_slice(&body);
+            buf[BODY_SIZE_V14..BODY_SIZE_V14 + 4].copy_from_slice(&crc.to_le_bytes());
+            let mac = crate::crypto::header_mac(root_key, &body);
+            buf[BODY_SIZE_V14 + 4..].copy_from_slice(&mac);
+            return buf;
         }
         // Keyless CRC-only layout (bootstrap/test write, no MAC).
-        let mut buf = vec![0u8; WIRE_SIZE_V12_NOMAC];
-        buf[..BODY_SIZE_V12].copy_from_slice(&body);
-        buf[BODY_SIZE_V12..].copy_from_slice(&crc.to_le_bytes());
+        let mut buf = vec![0u8; WIRE_SIZE_V14_NOMAC];
+        buf[..BODY_SIZE_V14].copy_from_slice(&body);
+        buf[BODY_SIZE_V14..].copy_from_slice(&crc.to_le_bytes());
         buf
     }
 
-    /// Attempt to deserialize and validate a **v12** header from `raw`.
+    /// Check the CRC over `raw[..body_size]` and, with `mac_key`, the header
+    /// MAC stored after it.
     ///
-    /// `raw` is a byte slice (the caller always reads the full v12 wire size,
-    /// 219 bytes, from disk).  This is a v12-only reader (Security-Fixes
-    /// #3/#4/#5, D8c): the `format_version` at bytes 8..10 is peeked first and any
-    /// value other than [`FORMAT_VERSION`] is rejected with
-    /// `Error::UnsupportedVersion` — there is no legacy (v1..v11) decode ladder.
-    ///
-    /// Wire layout: `body[0..183] ‖ crc[183..187] ‖ mac[187..219]`.  The CRC over
-    /// `body[0..183]` is checked first (torn-write detection).  The 32-byte
-    /// HMAC-SHA256 header MAC is then verified over `body[0..183]` **iff**
-    /// `mac_key` is `Some` (a mismatch → `Error::Integrity`, rejecting a
-    /// forged/downgraded slot).  With `mac_key == None` only the CRC is checked
-    /// (torn-write level; pre-key-acquisition read).
-    ///
-    /// Returns `Ok(header)` if the version, CRC (and, with a key, the MAC) are
-    /// valid, `Err` otherwise.
-    pub fn from_wire(raw: &[u8], mac_key: Option<&[u8; 32]>) -> Result<Self> {
-        // v12-only reader (Security-Fixes #3/#4/#5, D8c): `format_version` must be
-        // exactly `FORMAT_VERSION`.  There is no legacy decode ladder — a v1..v11
-        // (or unknown) slot is rejected outright.  The length guard (219 bytes)
-        // runs before the version peek so `raw[8..10]` cannot panic.
-        if raw.len() < WIRE_SIZE_V12 {
-            return Err(Error::Integrity(
-                "header buffer too short for v12".into(),
-            ));
-        }
-        let format_version = u16::from_le_bytes(raw[8..10].try_into().unwrap());
-        if format_version != FORMAT_VERSION {
-            return Err(Error::UnsupportedVersion(format_version as u32));
-        }
-        let body_size = BODY_SIZE_V12;
-
-        // Validate CRC over the version-appropriate body.
-        let stored_crc =
-            u32::from_le_bytes(raw[body_size..body_size + 4].try_into().unwrap());
+    /// The CRC is the torn-write check; the MAC binds the entire body under
+    /// `K_hdr`, so a forged or downgraded slot with a freshly recomputed CRC
+    /// is rejected.  Without a key only the CRC is checked (torn-write level;
+    /// see the module docs on read order).  The caller guarantees
+    /// `raw.len() >= body_size + 4 + HEADER_MAC_SIZE`.
+    pub(crate) fn check_slot(raw: &[u8], body_size: usize, mac_key: Option<&[u8; 32]>) -> Result<()> {
+        let stored_crc = u32::from_le_bytes(raw[body_size..body_size + 4].try_into().unwrap());
         let computed_crc = crc32fast::hash(&raw[..body_size]);
         if stored_crc != computed_crc {
             return Err(Error::Integrity(
                 "header CRC mismatch — slot is invalid or torn".into(),
             ));
         }
-
-        // v10: verify the header MAC when the root key is available.  The MAC
-        // binds the entire body (cipher/content_cipher/sign_mode/pubkeys/
-        // commit_seq) under K_hdr, so a forged/downgraded slot with a freshly
-        // recomputed CRC is rejected here.  Without a key we fall back to
-        // CRC-only (torn-write level); see the module docs on read order.
         if let Some(root_key) = mac_key {
-            let mac_off = BODY_SIZE_V12 + 4;
+            let mac_off = body_size + 4;
             let stored_mac = &raw[mac_off..mac_off + HEADER_MAC_SIZE];
-            let computed_mac = crate::crypto::header_mac(root_key, &raw[..BODY_SIZE_V12]);
+            let computed_mac = crate::crypto::header_mac(root_key, &raw[..body_size]);
             // Fixed-length compare of two 32-byte tags (no early-out on the
             // secret-dependent path beyond the whole-slice equality).
             if stored_mac != computed_mac.as_slice() {
@@ -740,127 +789,65 @@ impl ContainerHeader {
                 ));
             }
         }
+        Ok(())
+    }
 
-        let mut pos = 0usize;
+    /// Decode the fields of a full [`BODY_SIZE_V14`]-byte body.
+    ///
+    /// Pure field decoding: magic and `sign_mode` are checked, the version is
+    /// taken as written.  Length, CRC, MAC and the rules of a version are the
+    /// caller's ([`Self::from_wire`], [`crate::alt::header`]).
+    pub(crate) fn parse_body(buf: &[u8]) -> Result<Self> {
+        if buf.len() < BODY_SIZE_V14 {
+            return Err(Error::Integrity("header slot shorter than its body".into()));
+        }
+        let u64_at = |p: usize| u64::from_le_bytes(buf[p..p + 8].try_into().unwrap());
+        let u16_at = |p: usize| u16::from_le_bytes(buf[p..p + 2].try_into().unwrap());
+        let bytes16 = |p: usize| -> [u8; 16] { buf[p..p + 16].try_into().unwrap() };
+        let bytes32 = |p: usize| -> [u8; 32] { buf[p..p + 32].try_into().unwrap() };
 
-        // magic
         let mut magic = [0u8; 8];
-        magic.copy_from_slice(&raw[pos..pos + 8]);
-        pos += 8;
+        magic.copy_from_slice(&buf[0..8]);
         if magic != MAGIC {
             return Err(Error::Integrity("header magic mismatch".into()));
         }
-
-        // format_version (already peeked above; advance the cursor).
-        pos += 2;
-
-        // cipher
-        let cipher = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap());
-        pos += 2;
-
-        // max_fragsize_exp
-        let max_fragsize_exp = raw[pos];
-        pos += 1;
-
-        // eviction_code
-        let eviction_code = raw[pos];
-        pos += 1;
-
-        // base_block
-        let base_block = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-
-        // key_root
-        let key_root = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
-        pos += 8;
-
-        // id_root
-        let id_root = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
-        pos += 8;
-
-        // writer_set
-        let writer_set_present = raw[pos];
-        pos += 1;
-        let mut ws_data = [0u8; 16];
-        ws_data.copy_from_slice(&raw[pos..pos + 16]);
-        pos += 16;
-        let writer_set = if writer_set_present != 0 {
-            Some(ws_data)
-        } else {
-            None
+        let format_version = u16_at(8);
+        let cipher = u16_at(10);
+        let max_fragsize_exp = buf[12];
+        let eviction_code = buf[13];
+        let base_block = u32::from_le_bytes(buf[14..18].try_into().unwrap());
+        let key_root = u64_at(18);
+        let id_root = u64_at(26);
+        let writer_set = (buf[34] != 0).then(|| bytes16(35));
+        let commit_seq = u64_at(51);
+        debug_assert_eq!(59, BODY_SIZE_V1);
+        let wal_applied_seq = u64_at(BODY_SIZE_V1);
+        let wal_region_offset = u64_at(BODY_SIZE_V1 + 8);
+        let pad_blocks = buf[BODY_SIZE_V2] != 0;
+        let content_cipher = u16_at(BODY_SIZE_V4);
+        let sign_mode = match buf[BODY_SIZE_V5] {
+            0 => SignMode::Unsigned,
+            1 => SignMode::Signed,
+            2 => SignMode::WriterSet,
+            mode_byte => {
+                return Err(Error::Integrity(format!(
+                    "unknown sign_mode byte {mode_byte} in v{format_version} header"
+                )))
+            }
         };
-
-        // commit_seq
-        let commit_seq = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
-        pos += 8;
-
-        debug_assert_eq!(pos, BODY_SIZE_V1);
-
-        // WAL fields (bytes BODY_SIZE_V1..BODY_SIZE_V2).
-        let (wal_applied_seq, wal_region_offset) = {
-            let p = BODY_SIZE_V1;
-            let wal_applied_seq = u64::from_le_bytes(raw[p..p + 8].try_into().unwrap());
-            let wal_region_offset =
-                u64::from_le_bytes(raw[p + 8..p + 16].try_into().unwrap());
-            (wal_applied_seq, wal_region_offset)
-        };
-
-        // pad_blocks (byte BODY_SIZE_V2).
-        let pad_blocks = raw[BODY_SIZE_V2] != 0;
-
-        // content_cipher (2 bytes at BODY_SIZE_V4).
-        let content_cipher =
-            u16::from_le_bytes(raw[BODY_SIZE_V4..BODY_SIZE_V4 + 2].try_into().unwrap());
-
-        // sign_mode (byte BODY_SIZE_V5) + writer_pubkey (bytes BODY_SIZE_V5+1..+33).
-        let (sign_mode, writer_pubkey) = {
-            let mode_byte = raw[BODY_SIZE_V5];
-            let sign_mode = match mode_byte {
-                0 => SignMode::Unsigned,
-                1 => SignMode::Signed,
-                2 => SignMode::WriterSet,
-                _ => {
-                    return Err(Error::Integrity(format!(
-                        "unknown sign_mode byte {mode_byte} in v10 header"
-                    )))
-                }
-            };
-            let mut pubkey = [0u8; 32];
-            pubkey.copy_from_slice(&raw[BODY_SIZE_V5 + 1..BODY_SIZE_V5 + 1 + 32]);
-            (sign_mode, pubkey)
-        };
-
-        // owner_pubkey (bytes BODY_SIZE_V6..+32) + writer_set_epoch (next 8 bytes).
-        let (owner_pubkey, writer_set_epoch) = {
-            let mut opk = [0u8; 32];
-            opk.copy_from_slice(&raw[BODY_SIZE_V6..BODY_SIZE_V6 + 32]);
-            let epoch =
-                u64::from_le_bytes(raw[BODY_SIZE_V6 + 32..BODY_SIZE_V6 + 40].try_into().unwrap());
-            (opk, epoch)
-        };
-
-        // key_epoch (bytes BODY_SIZE_V7..BODY_SIZE_V8).
-        let key_epoch =
-            u64::from_le_bytes(raw[BODY_SIZE_V7..BODY_SIZE_V7 + 8].try_into().unwrap());
-
-        // tail_low (bytes BODY_SIZE_V8..BODY_SIZE_V11) — v11 field.
-        let tail_low =
-            u64::from_le_bytes(raw[BODY_SIZE_V8..BODY_SIZE_V8 + 8].try_into().unwrap());
-
-        // salt (bytes BODY_SIZE_V11..BODY_SIZE_V12) — v12 field (D8c).
-        let mut salt = [0u8; SALT_LEN];
-        salt.copy_from_slice(&raw[BODY_SIZE_V11..BODY_SIZE_V11 + SALT_LEN]);
-
+        let writer_pubkey = bytes32(BODY_SIZE_V5 + 1);
+        let owner_pubkey = bytes32(BODY_SIZE_V6);
+        let writer_set_epoch = u64_at(BODY_SIZE_V6 + 32);
+        let key_epoch = u64_at(BODY_SIZE_V7);
+        let tail_low = u64_at(BODY_SIZE_V8);
+        let salt = bytes16(BODY_SIZE_V11);
+        let p = BODY_SIZE_V12;
         Ok(ContainerHeader {
             magic,
             format_version,
             cipher,
             content_cipher,
-            params: ContainerParams {
-                max_fragsize_exp,
-                eviction_code,
-                base_block,
-            },
+            params: ContainerParams { max_fragsize_exp, eviction_code, base_block },
             roots: CatalogRoots { key_root, id_root },
             writer_set,
             commit_seq,
@@ -874,7 +861,55 @@ impl ContainerHeader {
             key_epoch,
             tail_low,
             salt,
+            frontier: u64_at(p),
+            changes_root: u64_at(p + 8),
+            commit_head: bytes16(p + 16),
+            key_ring: bytes16(p + 32),
         })
+    }
+
+    /// Attempt to deserialize and validate a header slot from `raw`.
+    ///
+    /// `raw` is the slot as read from disk (the caller reads
+    /// `WIRE_SIZE_V14` bytes, the largest slot of every layout).  The
+    /// `format_version` at bytes 8..10 is peeked first:
+    ///
+    /// - [`FORMAT_VERSION`] (v14): CRC over `body[0..231]`, then, **iff**
+    ///   `mac_key` is `Some`, the HMAC-SHA256 header MAC (a mismatch →
+    ///   `Error::Integrity`, rejecting a forged/downgraded slot).  With
+    ///   `mac_key == None` only the CRC is checked (torn-write level;
+    ///   pre-key-acquisition read).  Every field is required: a slot that
+    ///   names no key ring or records no frontier is `Error::Integrity`.
+    /// - v12 and v13: read by [`crate::alt::header::from_wire`] (containers
+    ///   before v14, lifted at their first changing operation).
+    /// - anything else: `Error::UnsupportedVersion`.
+    pub fn from_wire(raw: &[u8], mac_key: Option<&[u8; 32]>) -> Result<Self> {
+        if raw.len() < 10 {
+            return Err(Error::Integrity("header buffer too short".into()));
+        }
+        let format_version = u16::from_le_bytes(raw[8..10].try_into().unwrap());
+        if crate::alt::header::is_alt_version(format_version) {
+            return crate::alt::header::from_wire(raw, mac_key);
+        }
+        if format_version != FORMAT_VERSION {
+            return Err(Error::UnsupportedVersion(format_version as u32));
+        }
+        if raw.len() < WIRE_SIZE_V14 {
+            return Err(Error::Integrity("header buffer too short for v14".into()));
+        }
+        Self::check_slot(raw, BODY_SIZE_V14, mac_key)?;
+        let h = Self::parse_body(&raw[..BODY_SIZE_V14])?;
+        // Every v14 field is required (format consolidation, rule 1): no
+        // value means "written before the field existed".
+        let ring_addr = u64::from_le_bytes(h.key_ring[..8].try_into().unwrap());
+        let ring_len = u64::from_le_bytes(h.key_ring[8..].try_into().unwrap());
+        if ring_addr == 0 || ring_len == 0 {
+            return Err(Error::Integrity("v14 header names no key ring".into()));
+        }
+        if h.frontier == 0 {
+            return Err(Error::Integrity("v14 header records no frontier".into()));
+        }
+        Ok(h)
     }
 
     /// Extract the Argon2id `salt` (v12+, D8c) from a raw header slot **without**
@@ -883,18 +918,19 @@ impl ContainerHeader {
     /// The password-open path is a chicken-and-egg: deriving the `root_key` needs
     /// the salt, but MAC-verifying the header needs the `root_key`.  The salt is
     /// plaintext in the body, so the opener peeks it here first, derives the key,
-    /// and only then does [`ContainerHeader::from_wire`] (or [`load`]) authenticate
+    /// and only then does [`ContainerHeader::from_wire`] (or `load`) authenticate
     /// the whole body — including this salt — under that key.  A tampered salt
     /// therefore yields a wrong key and the subsequent MAC check fails closed.
+    /// The salt lies at the same offset in v12, v13 and v14.
     ///
-    /// Returns `None` if `raw` is too short to contain a v12 body, or if the
-    /// version field is not [`FORMAT_VERSION`] (no legacy salt location exists).
+    /// Returns `None` if `raw` is too short to contain the salt, or if the
+    /// version field names no layout that is read.
     pub fn peek_salt(raw: &[u8]) -> Option<[u8; 16]> {
         if raw.len() < BODY_SIZE_V12 {
             return None;
         }
         let format_version = u16::from_le_bytes(raw[8..10].try_into().ok()?);
-        if format_version != FORMAT_VERSION {
+        if format_version != FORMAT_VERSION && !crate::alt::header::is_alt_version(format_version) {
             return None;
         }
         let mut salt = [0u8; SALT_LEN];
@@ -922,26 +958,34 @@ impl ContainerHeader {
         slot_offset: u64,
         mac_key: Option<&[u8; 32]>,
     ) -> Result<ContainerHeader> {
-        // Always read the largest known wire size (v12 = 219 bytes).  The slot is
+        // Always read the largest known wire size (v14 = 267 bytes).  The slot is
         // a full BASE_BLOCK (4096 bytes) of which only the first N are meaningful;
-        // the trailing bytes are zero padding, so reading 219 bytes is safe and
-        // `from_wire` peeks the version to select the correct body size for the CRC
-        // (and the MAC offset).
-        let mut raw = [0u8; WIRE_SIZE_V12];
+        // the trailing bytes are zero padding, so reading 267 bytes is safe and
+        // `from_wire` peeks the version to select the layout (v12 and v13 in
+        // `crate::alt::header`).
+        let mut raw = [0u8; WIRE_SIZE_V14];
         b.read_at(slot_offset, &mut raw)?;
         ContainerHeader::from_wire(&raw, mac_key)
     }
 
     /// Write `self` to the slot at `slot_offset` (does NOT flush).
     ///
-    /// `mac_key = Some` emits a v10 slot with a header MAC; `None` emits the
-    /// legacy CRC-only layout (see [`Self::to_wire`]).
+    /// `mac_key = Some` emits a v14 slot with a header MAC; `None` emits the
+    /// CRC-only layout (see [`Self::to_wire`]).  Only v14 is written: a
+    /// header of another version is refused before anything is written (the
+    /// engine lifts a container before its first header commit).
     fn write_slot(
         &self,
         b: &mut Backend,
         slot_offset: u64,
         mac_key: Option<&[u8; 32]>,
     ) -> Result<()> {
+        if self.format_version != FORMAT_VERSION {
+            return Err(Error::Integrity(format!(
+                "header v{} is not written: the engine writes only v{FORMAT_VERSION}",
+                self.format_version
+            )));
+        }
         let wire = self.to_wire(mac_key);
         b.write_at(slot_offset, &wire)
     }
@@ -1007,6 +1051,35 @@ impl ContainerHeader {
         // to the other slot).  For v<10 slots the key is ignored (CRC already
         // passed above).
         ContainerHeader::read_slot(b, winner_offset, mac_key)
+    }
+
+    /// Whether the header that does not load with the key is lost, so that a
+    /// recovery may write a new one.  An error when it is there: under another
+    /// key, or in a format this version does not know.
+    pub(crate) fn check_lost(b: &Backend) -> Result<()> {
+        if ContainerHeader::load(b, None).is_ok() {
+            return Err(Error::Integrity(
+                "the header is intact and does not open with this key: the key is not that of the container".into(),
+            ));
+        }
+        for slot in [SLOT0_OFFSET, SLOT1_OFFSET] {
+            let mut start = [0u8; 10];
+            b.read_at(slot, &mut start)?;
+            if start[..8] == MAGIC {
+                if let Err(e @ Error::UnsupportedVersion(_)) = ContainerHeader::read_slot(b, slot, None) {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Both header slots zeroed, in a copy that is not written back.
+    pub(crate) fn clear_slots(b: &mut Backend) -> Result<()> {
+        for slot in [SLOT0_OFFSET, SLOT1_OFFSET] {
+            b.write_at(slot, &[0u8; WIRE_SIZE_V14])?;
+        }
+        Ok(())
     }
 
     /// Atomically commit `next` as the new active header.
@@ -1093,6 +1166,8 @@ impl ContainerHeader {
         }
 
         // Step 2: write next into the inactive slot (no flush yet).
+        let mut before = [0u8; WIRE_SIZE_V14];
+        b.read_at(inactive_offset, &mut before)?;
         next.write_slot(b, inactive_offset, mac_key)?;
 
         // Step 3: fsync — makes the write durable.
@@ -1101,7 +1176,18 @@ impl ContainerHeader {
         // On the next `load` it will be the active slot. If a crash occurs
         // before this flush, the inactive slot has an invalid CRC and the old
         // active slot remains the winner.
-        b.flush()
+        let Err(e) = b.flush() else { return Ok(()) };
+        // The slot is written, but not known to be durable, and the caller
+        // goes on with the state before the commit.  Left in place, the slot
+        // would be the active one for the next `load` and for the next commit:
+        // an operation reported as failed would be in effect, after a failed
+        // re-key under a key the caller does not use.  Put the slot back.
+        match b.write_at(inactive_offset, &before).and_then(|()| b.flush()) {
+            Ok(()) => Err(e),
+            Err(t) => Err(Error::Integrity(format!(
+                "{e}; taking the header slot back failed as well: {t}; the commit may be in effect, reopen the container"
+            ))),
+        }
     }
 }
 
@@ -1130,7 +1216,7 @@ pub fn peek_container_salt(path: &std::path::Path) -> Result<Option<[u8; 16]>> {
 
     let mut f = std::fs::File::open(path)?;
     let mut read_slot_raw = |offset: u64| -> Option<ContainerHeader> {
-        let mut raw = [0u8; WIRE_SIZE_V12];
+        let mut raw = [0u8; WIRE_SIZE_V14];
         f.seek(SeekFrom::Start(offset)).ok()?;
         // Short reads (file smaller than a slot) leave zero padding — the CRC
         // check below rejects a truncated slot, same as a torn write.
@@ -1186,8 +1272,8 @@ pub fn peek_container_salt_bytes(bytes: &[u8]) -> Result<Option<[u8; 16]>> {
         // A slot that runs past the end of the image is a truncated / non-sfs
         // buffer — zero-pad it so the CRC check below rejects it, mirroring the
         // short-read handling in `peek_container_salt`.
-        let mut raw = [0u8; WIRE_SIZE_V12];
-        let end = offset.saturating_add(WIRE_SIZE_V12).min(bytes.len());
+        let mut raw = [0u8; WIRE_SIZE_V14];
+        let end = offset.saturating_add(WIRE_SIZE_V14).min(bytes.len());
         if offset < end {
             raw[..end - offset].copy_from_slice(&bytes[offset..end]);
         }
@@ -1257,8 +1343,15 @@ mod tests {
             key_epoch: 0,
             tail_low: 0,
             salt: [0u8; 16],
+            frontier: 0x4000,
+            changes_root: 0,
+            commit_head: [0u8; 16],
+            key_ring: SAMPLE_KEY_RING,
         }
     }
+
+    /// A key-ring location (`addr ‖ len`): v14 requires one.
+    const SAMPLE_KEY_RING: [u8; 16] = [0, 0x30, 0, 0, 0, 0, 0, 0, 0x60, 0, 0, 0, 0, 0, 0, 0];
 
     // ── serialize/deserialize roundtrip ──────────────────────────────────────
 
@@ -1318,6 +1411,10 @@ mod tests {
             key_epoch: 0xCAFE_BABE_0000_0042,
             tail_low: 0x0000_0055_6677_8899,
             salt: [0x9Au8; 16],
+            frontier: 0x0000_0012_3456_7000,
+            changes_root: 0x0000_0000_00AB_C000,
+            commit_head: [0x5c; 16],
+            key_ring: [0x3c; 16],
         };
         let wire = h.to_wire(Some(&TEST_KEY));
         let h2 = ContainerHeader::from_wire(&wire, Some(&TEST_KEY)).expect("from_wire failed");
@@ -1401,10 +1498,10 @@ mod tests {
         wire[BODY_SIZE_V5] = 3u8; // unknown
         // Re-compute CRC and MAC over the tampered body so both gates pass and
         // the decoder reaches (and rejects at) the sign_mode parse.
-        let crc = crc32fast::hash(&wire[..BODY_SIZE_V12]);
-        wire[BODY_SIZE_V12..BODY_SIZE_V12 + 4].copy_from_slice(&crc.to_le_bytes());
-        let mac = crate::crypto::header_mac(&TEST_KEY, &wire[..BODY_SIZE_V12]);
-        wire[BODY_SIZE_V12 + 4..BODY_SIZE_V12 + 4 + HEADER_MAC_SIZE].copy_from_slice(&mac);
+        let crc = crc32fast::hash(&wire[..BODY_SIZE_V14]);
+        wire[BODY_SIZE_V14..BODY_SIZE_V14 + 4].copy_from_slice(&crc.to_le_bytes());
+        let mac = crate::crypto::header_mac(&TEST_KEY, &wire[..BODY_SIZE_V14]);
+        wire[BODY_SIZE_V14 + 4..BODY_SIZE_V14 + 4 + HEADER_MAC_SIZE].copy_from_slice(&mac);
         let result = ContainerHeader::from_wire(&wire, Some(&TEST_KEY));
         assert!(
             matches!(result, Err(Error::Integrity(_))),
@@ -1477,7 +1574,7 @@ mod tests {
         let h = sample_header(0);
         let mut wire = h.to_wire(Some(&TEST_KEY));
         // Corrupt only the CRC field.
-        wire[BODY_SIZE] ^= 0x01;
+        wire[BODY_SIZE_V14] ^= 0x01;
         let result = ContainerHeader::from_wire(&wire, Some(&TEST_KEY));
         assert!(
             matches!(result, Err(Error::Integrity(_))),
@@ -1487,25 +1584,167 @@ mod tests {
 
     // ── v10 header-MAC (Security-Fix #3) ─────────────────────────────────────
 
-    /// (a) A keyed write emits a 219-byte v12 slot (body ‖ CRC ‖ 32-byte MAC),
+    /// (a) A keyed write emits a 267-byte v14 slot (body ‖ CRC ‖ 32-byte MAC),
     /// and reading it back with the same key validates CRC + MAC and round-trips.
     #[test]
-    fn v12_write_open_mac_verified() {
+    fn v14_write_open_mac_verified() {
         let h = sample_header(1);
         let wire = h.to_wire(Some(&TEST_KEY));
-        assert_eq!(wire.len(), WIRE_SIZE_V12, "keyed write must emit the v12 layout");
-        // Body claims format_version 12.
+        assert_eq!(wire.len(), WIRE_SIZE_V14, "keyed write must emit the v14 layout");
+        // Body claims format_version 14.
         assert_eq!(
             u16::from_le_bytes(wire[8..10].try_into().unwrap()),
-            12,
-            "keyed write must force format_version 12"
+            14,
+            "keyed write must carry format_version 14"
         );
-        // The stored MAC equals HMAC(K_hdr, body[0..183]).
-        let expect = crate::crypto::header_mac(&TEST_KEY, &wire[..BODY_SIZE_V12]);
-        assert_eq!(&wire[BODY_SIZE_V12 + 4..], &expect[..], "stored MAC must match");
-        let h2 = ContainerHeader::from_wire(&wire, Some(&TEST_KEY)).expect("v12 open");
+        // The stored MAC equals HMAC(K_hdr, body[0..231]).
+        let expect = crate::crypto::header_mac(&TEST_KEY, &wire[..BODY_SIZE_V14]);
+        assert_eq!(&wire[BODY_SIZE_V14 + 4..], &expect[..], "stored MAC must match");
+        let h2 = ContainerHeader::from_wire(&wire, Some(&TEST_KEY)).expect("v14 open");
         assert_eq!(h, h2);
-        assert_eq!(h2.format_version, 12);
+        assert_eq!(h2.format_version, 14);
+    }
+
+    /// Every v14 field is required (rule 1): a v14 slot that names no key
+    /// ring or records no frontier is rejected, with a valid CRC and MAC.
+    #[test]
+    fn v14_slot_without_key_ring_or_frontier_rejected() {
+        for (ring, frontier) in [([0u8; 16], 0x4000), (SAMPLE_KEY_RING, 0)] {
+            let mut h = sample_header(3);
+            h.key_ring = ring;
+            h.frontier = frontier;
+            let wire = h.to_wire(Some(&TEST_KEY));
+            assert!(
+                matches!(ContainerHeader::from_wire(&wire, Some(&TEST_KEY)), Err(Error::Integrity(_))),
+                "ring {ring:?}, frontier {frontier}"
+            );
+            assert!(ContainerHeader::from_wire(&wire, None).is_err());
+        }
+    }
+
+    /// Only v14 is written: a header struct of another version is refused
+    /// before anything reaches the backend.
+    #[test]
+    fn write_slot_refuses_versions_before_v14() {
+        use crate::container::backend::Backend;
+        let tmp = tempfile::NamedTempFile::new().expect("tempfile").into_temp_path();
+        let mut b = Backend::create(&tmp, BASE_BLOCK as u64 * 4).expect("create");
+        let mut h = sample_header(0);
+        h.format_version = crate::alt::header::FORMAT_VERSION_V13;
+        assert!(matches!(h.write_slot0(&mut b, Some(&TEST_KEY)), Err(Error::Integrity(_))));
+        let mut raw = [0u8; WIRE_SIZE_V14];
+        b.read_at(0, &mut raw).expect("read");
+        assert_eq!(raw, [0u8; WIRE_SIZE_V14], "nothing was written");
+    }
+
+    // ── frontier, changes_root (v13), required in v14 ────────────────
+
+    /// `frontier` and `changes_root` round-trip through the v14 wire format.
+    #[test]
+    fn v13_frontier_and_changes_root_roundtrip() {
+        let mut h = sample_header(4);
+        h.frontier = 0x0123_4567_8000;
+        h.changes_root = 0x0000_0000_0042_6000;
+        let wire = h.to_wire(Some(&TEST_KEY));
+        assert_eq!(wire.len(), WIRE_SIZE_V14);
+        let h2 = ContainerHeader::from_wire(&wire, Some(&TEST_KEY)).expect("v14 open");
+        assert_eq!(h2.frontier, 0x0123_4567_8000);
+        assert_eq!(h2.changes_root, 0x0000_0000_0042_6000);
+        assert_eq!(h, h2);
+        // The unknown marker round-trips too.
+        h.changes_root = CHANGES_UNKNOWN;
+        let h3 = ContainerHeader::from_wire(&h.to_wire(Some(&TEST_KEY)), Some(&TEST_KEY)).unwrap();
+        assert_eq!(h3.changes_root, CHANGES_UNKNOWN);
+    }
+
+    /// `commit_head` round-trips at body offset 199 and the MAC covers
+    /// it: pointing HEAD at another commit and fixing the CRC is rejected.
+    #[test]
+    fn v13_commit_head_roundtrip_and_mac() {
+        let mut h = sample_header(9);
+        h.commit_head = [0xC7; 16];
+        let wire = h.to_wire(Some(&TEST_KEY));
+        assert_eq!(wire.len(), WIRE_SIZE_V14);
+        assert_eq!(&wire[BODY_SIZE_V12 + 16..BODY_SIZE_V12 + 32], &[0xC7; 16]);
+        let h2 = ContainerHeader::from_wire(&wire, Some(&TEST_KEY)).expect("v14 open");
+        assert_eq!(h2.commit_head, [0xC7; 16]);
+        assert_eq!(h, h2);
+
+        let mut forged = wire.clone();
+        forged[BODY_SIZE_V12 + 20] ^= 0x01;
+        let crc = crc32fast::hash(&forged[..BODY_SIZE_V14]);
+        forged[BODY_SIZE_V14..BODY_SIZE_V14 + 4].copy_from_slice(&crc.to_le_bytes());
+        assert!(ContainerHeader::from_wire(&forged, None).is_ok(), "CRC-only accepts");
+        assert!(
+            matches!(ContainerHeader::from_wire(&forged, Some(&TEST_KEY)), Err(Error::Integrity(_))),
+            "MAC must reject a forged commit_head"
+        );
+    }
+
+    /// The MAC covers `frontier`: lowering it (which would let the allocator
+    /// overwrite live blocks) and fixing the CRC is rejected.
+    #[test]
+    fn v13_mac_covers_frontier() {
+        let mut h = sample_header(2);
+        h.frontier = 1 << 30;
+        let mut wire = h.to_wire(Some(&TEST_KEY));
+        wire[BODY_SIZE_V12 + 3] ^= 0x01;
+        let crc = crc32fast::hash(&wire[..BODY_SIZE_V14]);
+        wire[BODY_SIZE_V14..BODY_SIZE_V14 + 4].copy_from_slice(&crc.to_le_bytes());
+        assert!(ContainerHeader::from_wire(&wire, None).is_ok(), "CRC-only accepts");
+        assert!(
+            matches!(ContainerHeader::from_wire(&wire, Some(&TEST_KEY)), Err(Error::Integrity(_))),
+            "MAC must reject a forged frontier"
+        );
+    }
+
+    /// A v12 slot (rc.1 / rc.2 containers) is still read
+    /// ([`crate::alt::header`]): no frontier, change set not tracked, salt
+    /// and every other field as written.
+    #[test]
+    fn v12_slot_still_read() {
+        use crate::alt::header::FORMAT_VERSION_V12;
+        let mut h = sample_header(6);
+        h.format_version = FORMAT_VERSION_V12;
+        h.salt = [0x5Au8; 16];
+        h.frontier = 0x7777_0000; // not part of a v12 slot
+        h.changes_root = 0x1234;
+        h.commit_head = [0x99; 16]; // not part of a v12 slot
+        let wire = crate::alt::header::encode_v12_slot(&h, &TEST_KEY);
+        assert_eq!(wire.len(), BODY_SIZE_V12 + 4 + HEADER_MAC_SIZE, "the v12 layout");
+        let mut raw = [0u8; WIRE_SIZE_V14];
+        raw[..wire.len()].copy_from_slice(&wire);
+        let h2 = ContainerHeader::from_wire(&raw, Some(&TEST_KEY)).expect("v12 open");
+        assert_eq!(h2.format_version, FORMAT_VERSION_V12);
+        assert_eq!(h2.frontier, 0);
+        assert_eq!(h2.changes_root, CHANGES_UNKNOWN);
+        assert_eq!(h2.commit_head, [0u8; 16]);
+        assert_eq!(h2.key_ring, [0u8; 16]);
+        assert_eq!(h2.salt, [0x5Au8; 16]);
+        assert_eq!(h2.commit_seq, 6);
+        assert_eq!(ContainerHeader::peek_salt(&raw), Some([0x5Au8; 16]));
+        // The MAC of a v12 slot covers its 183-byte body only.
+        assert!(ContainerHeader::from_wire(&raw, Some(&[0x01u8; 32])).is_err());
+    }
+
+    /// A v13 slot (interim builds between rc.2 and rc.3) is still read
+    /// ([`crate::alt::header`]), also without key ring and frontier.
+    #[test]
+    fn v13_slot_still_read() {
+        let mut h = sample_header(8);
+        h.format_version = crate::alt::header::FORMAT_VERSION_V13;
+        h.frontier = 0;
+        h.key_ring = [0u8; 16];
+        h.commit_head = [0x31; 16];
+        let body = h.body_bytes();
+        let mut raw = [0u8; WIRE_SIZE_V14];
+        raw[..BODY_SIZE_V14].copy_from_slice(&body);
+        raw[BODY_SIZE_V14..BODY_SIZE_V14 + 4].copy_from_slice(&crc32fast::hash(&body).to_le_bytes());
+        let mac = crate::crypto::header_mac(&TEST_KEY, &body);
+        raw[BODY_SIZE_V14 + 4..].copy_from_slice(&mac);
+        let h2 = ContainerHeader::from_wire(&raw, Some(&TEST_KEY)).expect("v13 open");
+        assert_eq!(h2, h);
+        assert_eq!(ContainerHeader::peek_salt(&raw), Some(h.salt));
     }
 
     /// (b) Flip a security-relevant header field (sign_mode) AND recompute the
@@ -1520,8 +1759,8 @@ mod tests {
         // Downgrade sign_mode Signed(1) → Unsigned(0) at byte 78, then fix CRC.
         assert_eq!(wire[BODY_SIZE_V5], 1u8);
         wire[BODY_SIZE_V5] = 0u8;
-        let crc = crc32fast::hash(&wire[..BODY_SIZE_V12]);
-        wire[BODY_SIZE_V12..BODY_SIZE_V12 + 4].copy_from_slice(&crc.to_le_bytes());
+        let crc = crc32fast::hash(&wire[..BODY_SIZE_V14]);
+        wire[BODY_SIZE_V14..BODY_SIZE_V14 + 4].copy_from_slice(&crc.to_le_bytes());
         // CRC now valid, MAC stale → rejected.
         let result = ContainerHeader::from_wire(&wire, Some(&TEST_KEY));
         assert!(
@@ -1536,21 +1775,21 @@ mod tests {
         );
     }
 
-    /// (c) v12-only reader: an older (e.g. v11) slot with a valid CRC is REJECTED
-    /// with `UnsupportedVersion`, with or without a key — there is no legacy
-    /// decode ladder.  Clean-cut v11→v12 (no install base).
+    /// (c) An older (e.g. v11) slot with a valid CRC is REJECTED with
+    /// `UnsupportedVersion`, with or without a key — v12 is the oldest layout
+    /// read ([`crate::alt::header`]).
     #[test]
     fn pre_v12_container_rejected() {
         let h = sample_header(5);
         // Build a would-be v11 slot: v12-shaped body with format_version forced to
         // 11 + a VALID CRC.  The version gate fires before any body/CRC parse.
-        let mut full = [0u8; BODY_SIZE_V12];
+        let mut full = [0u8; BODY_SIZE_V14];
         h.serialize_body(&mut full);
         full[8..10].copy_from_slice(&11u16.to_le_bytes());
-        let mut raw = [0u8; WIRE_SIZE_V12];
-        raw[..BODY_SIZE_V12].copy_from_slice(&full);
+        let mut raw = [0u8; WIRE_SIZE_V14];
+        raw[..BODY_SIZE_V14].copy_from_slice(&full);
         let crc = crc32fast::hash(&full);
-        raw[BODY_SIZE_V12..BODY_SIZE_V12 + 4].copy_from_slice(&crc.to_le_bytes());
+        raw[BODY_SIZE_V14..BODY_SIZE_V14 + 4].copy_from_slice(&crc.to_le_bytes());
         // Rejected with a key…
         assert!(
             matches!(
@@ -1591,8 +1830,8 @@ mod tests {
     #[test]
     fn load_does_not_roll_back_past_mac_failing_winner() {
         use crate::container::backend::Backend;
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        let mut b = Backend::create(tmp.path(), BASE_BLOCK as u64 * 4).expect("create");
+        let tmp = tempfile::NamedTempFile::new().expect("tempfile").into_temp_path();
+        let mut b = Backend::create(&tmp, BASE_BLOCK as u64 * 4).expect("create");
 
         let key_old = [0x11u8; 32];
         let key_new = [0x22u8; 32];
@@ -1625,8 +1864,8 @@ mod tests {
         let mut wire = h.to_wire(Some(&TEST_KEY));
         // commit_seq sits at offset 51..59 in the body.
         wire[51] = wire[51].wrapping_add(1);
-        let crc = crc32fast::hash(&wire[..BODY_SIZE_V12]);
-        wire[BODY_SIZE_V12..BODY_SIZE_V12 + 4].copy_from_slice(&crc.to_le_bytes());
+        let crc = crc32fast::hash(&wire[..BODY_SIZE_V14]);
+        wire[BODY_SIZE_V14..BODY_SIZE_V14 + 4].copy_from_slice(&crc.to_le_bytes());
         assert!(
             matches!(
                 ContainerHeader::from_wire(&wire, Some(&TEST_KEY)),
@@ -1644,7 +1883,7 @@ mod tests {
         let mut h = sample_header(1);
         h.salt = *b"0123456789abcdef";
         let wire = h.to_wire(Some(&TEST_KEY));
-        assert_eq!(wire.len(), WIRE_SIZE_V12);
+        assert_eq!(wire.len(), WIRE_SIZE_V14);
         let h2 = ContainerHeader::from_wire(&wire, Some(&TEST_KEY)).expect("v12 open");
         assert_eq!(h2.salt, *b"0123456789abcdef");
         assert_eq!(h, h2);
@@ -1680,8 +1919,8 @@ mod tests {
         let mut wire = h.to_wire(Some(&TEST_KEY));
         // Flip a salt byte (salt starts at BODY_SIZE_V11 = byte 167), fix the CRC.
         wire[BODY_SIZE_V11] ^= 0xFF;
-        let crc = crc32fast::hash(&wire[..BODY_SIZE_V12]);
-        wire[BODY_SIZE_V12..BODY_SIZE_V12 + 4].copy_from_slice(&crc.to_le_bytes());
+        let crc = crc32fast::hash(&wire[..BODY_SIZE_V14]);
+        wire[BODY_SIZE_V14..BODY_SIZE_V14 + 4].copy_from_slice(&crc.to_le_bytes());
         assert!(
             matches!(
                 ContainerHeader::from_wire(&wire, Some(&TEST_KEY)),

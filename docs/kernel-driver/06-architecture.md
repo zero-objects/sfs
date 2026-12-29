@@ -1,92 +1,87 @@
-# [HISTORISCH] sfs.ko — Architektur-Entscheidung des read-only-MVP
+# Kernel driver 6: structure, build, tests
 
-> **Historische Entscheidungsvorlage.** Sie erklärt, warum der erste
-> Kernelpfad read-only begann, beschreibt aber weder den heutigen v12-Writer
-> noch dessen Sicherheits- und Crash-Gates. Aktuelle Autorität sind der Code
-> unter `kernel/`, die Golden-Vektoren, `SECURITY-MODEL.md` und
-> `RELEASE-CHECKLIST.md`.
+`sfs.ko` mounts a container of format v14 on a block device, for reading and
+writing. It takes no other version: `sfs upgrade` converts v12 and v13.
 
-Synthese aus den Analysen 01–05. Ziel: den read-only-Lesepfad in den Kernel
-holen, um den echten FUSE-Overhead zu messen und langfristig FUSE für Reads
-abzulösen.
+| Part | |
+|---|---|
+| [1](01-header-layout.md) | header, regions, commit, recovery |
+| [2](02-catalog-trie.md) | catalogs |
+| [3](03-record-meta.md) | records, fragments, names, metadata |
+| [4](04-crypto.md) | cryptography |
+| [5](05-vfs-blueprint.md) | mount options, page cache, commit, space |
 
-## Die drei grünen Ampeln (aus der Analyse)
+These texts explain; they do not define. The format is defined by
+`crates/sfs-core`, and the fixtures of `sfs-mkgolden` hold the C code to it.
 
-1. **Kernel-Crypto-API ist nutzbar.** XTS-CTS von sfs (xts-mode 0.5.1) ist
-   byte-identisch zu IEEE-1619, also zu Kernel `xts(aes)` (seit 5.4). GCM ist
-   Standard-`gcm(aes)`. → Wir nutzen `crypto_alloc_skcipher("xts(aes)")` /
-   `crypto_alloc_aead("gcm(aes)")` statt eigener AES-Implementierung.
-   **PFLICHT-Absicherung:** Mount-Zeit-Selbsttest mit Golden-Vektor V3
-   (100-Byte-CTS-Fall). Schlägt er fehl (Offload-Treiber caam/ccp mit
-   abweichender CTS) → Mount mit `-EOPNOTSUPP` ablehnen.
+## 1. Two layers
 
-2. **HKDF muss von Hand.** `crypto/hkdf.h` existiert erst ab 6.15; Debian-13 ist
-   6.12. → HKDF-SHA256 (~30 Zeilen) über `crypto_alloc_shash("hmac(sha256)")`.
+**Format code** knows nothing of the VFS: `sfs_util`, `crypto`, `header`, `keyring`,
+`trie`, `catcow`, `record`, `sign`, `ed25519`, `attr`, `meta`, `binding`, `ns`,
+`nscommit`, `tail`, `encode`, `falloc`, `space`, `cow`, `wal`, `evict`, `defrag`. It
+gets its block reader, its allocator and its cryptography through function pointers,
+and it is compiled twice: into the module, and with OpenSSL into the programs in
+`kernel/tools`.
 
-3. **Metadaten sind bei XTS/NONE Klartext.** Nur GCM-Container versiegeln Trie-
-   Nodes und Records. → `crypto.c` braucht beide Pfade; die Layout-Wahl hängt
-   **allein an `header.cipher` (Offset 10)**, nicht an `content_cipher`.
+**VFS code** is in the module only: `sfs_super`, `inode`, `namei`, `dir`, `data`,
+`file`, `commit`, `log`, `maint`, `io`, `xattr`, `acl`, `export`, `ioctl`, `kcrypto`.
+`sfs_fs.h` says who does what and in which order locks are taken. Differences between
+kernel versions are in `sfs_compat.h`, and nowhere else.
 
-## MVP-Scope (bewusste Schnitte — Begründung)
+So most of what can damage a container is tested without a kernel.
 
-Der Zweck ist **Lese-Performance auf einem ruhenden Container**. Damit sind
-diese Schnitte korrekt und nicht faul:
-
-| Feature | MVP | Begründung |
-|---|---|---|
-| **WAL-Replay** | **NEIN** — Snapshot-Semantik | Treiber liest einen konsistenten Header-Commit-Stand. Un-checkpointete FUSE-Writes in der WAL werden ignoriert. **Methodik-Pflicht:** Vor Kernel-Mount den FUSE-Writer unmounten/quiescen (Container muss `checkpoint`ed sein). Für Bench trivial erfüllbar. WAL-Replay = Phase 2 (braucht Content-Crypto im Kernel, das wir eh bauen → später billig nachrüstbar). |
-| **Ed25519-Signaturprüfung** | **NEIN** | Signed/WriterSet-Container werden gelesen, aber nicht authentifiziert. Read-Perf-Treiber, Authentizität orthogonal. Mount-Option `verify=off` implizit. Phase 2. |
-| **Live-Writer-Koexistenz** | **NEIN** | Nur ruhende Container. Eviction-Tail-Grow kann Blöcke physisch verschieben → inkonsistent bei parallelem Writer. Mount-Policy: exklusiv/ro. |
-| **Time-Machine / Parent-Chain** | **NEIN** | Nur HEAD-Record. |
-| Reguläre Dateien, Verzeichnisse, Symlinks, Sparse-Holes | **JA** | Voller stat/readdir/read/readlink-Pfad. |
-| NONE / XTS / GCM Container | **JA** | Alle drei Cipher-Suiten. |
-
-Diese Schnitte sind **additiv später aufhebbar** — keine Sackgassen.
-
-## Modul-Struktur (`kernel/`)
-
-Zweischichtig, damit **Format+Crypto in USERSPACE testbar** sind, bevor VFS dazukommt:
+## 2. Build
 
 ```
-kernel/
-  sfs_format.h      — Wire-Konstanten, Structs (shared kernel+userspace)
-  hkdf.c/.h         — HKDF-SHA256 (kernel: hmac(sha256) shash; userspace-test: openssl)
-  crypto.c/.h       — Suite-Layer: derive_keys, xts_decrypt_fragment, gcm_open,
-                      meta_key; Backend über Funktionszeiger (kernel-tfm vs test)
-  header.c          — 2-Slot-Parse, CRC32, commit_seq-Wahl (pure C)
-  trie.c            — Node-Decode (CRC+GCM), lookup(path)->uuid, get_uuid,
-                      scan_prefix (readdir) — pure C, decrypt via callback
-  record.c          — UnitRecord-Decode, StreamMeta, Dateigröße-Geometrie (pure C)
-  attr.c            — ATTR-Codec v1/v2 → stat (pure C)
-  read.c            — Fragment-Read: locations → Block-IO → decrypt → truncate
-  super.c           — fill_super, fs_context, get_tree_bdev, put_super
-  inode.c           — iget5_locked(uuid), i_op/f_op/a_ops, read_folio
-  dir.c             — iterate_shared → scan_prefix → dir_emit
-  Kbuild, dkms.conf
-tools/sfs_verify.c  — Userspace-Harness: linkt format+crypto, liest Golden-
-                      Container direkt, difft gegen Manifest + Krypto-Vektoren
+make -C /lib/modules/$(uname -r)/build M=$PWD/kernel modules
+make -C kernel/tools
 ```
 
-**Kern-Idee:** `header.c/trie.c/record.c/attr.c` kennen keine Kernel-Header —
-sie bekommen einen `struct sfs_crypto_ops` (Funktionszeiger für decrypt). So
-läuft derselbe Code im Userspace-Harness (crypto via OpenSSL) und im Kernel
-(crypto via crypto-API). Das ist die Verifikations-Versicherung: **wir beweisen
-Format-Korrektheit gegen die Golden-Container, bevor eine einzige VFS-Zeile
-geschrieben ist.**
+The target is Linux 6.12 (Debian 13); the module also compiles with every later
+version up to 7.3, and the practice test passes on both. `CONFIG_FS_POSIX_ACL` is optional. `dkms.conf` builds it for every
+installed kernel, and `dkms-sign-hook.sh` signs it for Secure Boot when
+`/etc/sfs/mok.conf` names a key. `packaging/install.sh --dkms` registers it there;
+`PACKAGE_VERSION` in `dkms.conf` has to be the version of the release, or DKMS keeps the
+module of the release before. The module is GPL-2.0, because the kernel exports
+what it needs to GPL modules only; `sfs_ed25519.c` and its tables are Zlib licensed.
 
-## Build-/Verifikations-Reihenfolge
+## 3. Tests without a kernel
 
-1. **Golden-Vektoren + Container** aus der Rust-Referenz (`sfs-mkgolden` ✓,
-   Krypto-Vektoren aus 04-crypto.md-Generator).
-2. **hkdf.c + crypto.c** → gegen die 5 Krypto-Golden-Vektoren (userspace).
-3. **header/trie/record/attr** → `sfs_verify` liest golden-none.sfs, listet
-   Baum, difft gegen Manifest (Pfade/Größen/SHA256). Dann golden-xts, golden-gcm.
-4. **Erst wenn 3 grün ist:** VFS-Wrapper (super/inode/dir/read), DKMS-Build in
-   der VM (6.12-Header), modprobe, `mount -t sfs`, Manifest-Diff live.
-5. **Bench:** Kernel-Mount vs FUSE-Mount auf p6/p7 → der eigentliche Zahl-Beweis.
+| Command | What it does |
+|---|---|
+| `make -C kernel/tools verify` | reads the fixtures of the Rust engine (all suites, signed, Writer-Set, WAL, history, pins, converted ones), runs the single tests, and lets damaged containers in |
+| `make -C kernel/tools roundtrip` | scripted changes; afterwards both sides have to read the same |
+| `make -C kernel/tools fuzz` | random changes against a model, with crashes in between |
+| `SAN=1` with any of them | the same with AddressSanitizer and UndefinedBehaviorSanitizer |
 
-## Offene Produktentscheidungen (nach MVP, für Sandra)
+After every changing test `sfs-fsck` checks the container and the Rust engine reads
+it.
 
-- WAL-Replay für Live-Aktualität (statt Quiesce-Pflicht)?
-- Ed25519-Verifikation im Kernel (Authentizität) — oder bewusst FUSE-only?
-- Security-Altbefund: XTS/NONE-Container lassen Metadaten im Klartext.
+## 4. Tests in a kernel
+
+`kernel/tools/practice/run.sh` needs root, a loaded module, and a virtual machine: a
+fault in the module can take the kernel down. It works on containers in loop devices,
+does the same on a normal file system and compares; `fsck.sfs` and a FUSE mount come
+after that. Its parts:
+
+| Part | |
+|---|---|
+| `none`, `gcm`, `xts`, `signed` | a source tree, git, SQLite, links, attributes, ACLs, times, files that share a block, reading a file while it grows, and FUSE in between |
+| `fsx` | random reads, writes, cuts and mappings, compared with a copy in memory |
+| `crash` | records every write (dm-log-writes), puts the device together as a crash could have left it, at many points, and checks names, content and what was synced |
+| `full`, `grow`, `limits`, `memory` | no room, growing files, large holes, little memory |
+| `maint` | evict, defrag and trim while files change |
+| `pages` | mapped pages of a large file in no order: how much the device reads for them, and their content while another process writes |
+| `nfs` | export and file handles |
+| `old` | refusal of v12, v13 and sealed archives, unchanged; wrong keys |
+
+`packaging/practice.sh` tests the installation in the same way: `install.sh --dkms` over
+an older module, mounting by UUID with the module loading itself, `sfs-maintain`, `sfsd`
+through its socket and after a crash, and `uninstall.sh`.
+
+A line of the kernel log (warning, BUG, lockdep, KASAN) is a failure as well. A run
+under a kernel with `CONFIG_KASAN`, `CONFIG_PROVE_LOCKING` and
+`CONFIG_DEBUG_ATOMIC_SLEEP` belongs to every release.
+
+CI (`.github/workflows/kernel-ci.yml`) does what works without a machine of its own:
+section 3, and the build against 6.12 and against the kernel of the runner.

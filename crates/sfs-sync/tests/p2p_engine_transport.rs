@@ -1,4 +1,4 @@
-//! P8.4 S1 — engine↔engine sync via [`EngineTransport`] (D-8 P2P core).
+//! Engine↔engine sync via [`EngineTransport`] (D-8 P2P core).
 //!
 //! The serving peer answers the Transport protocol from its live engine, so
 //! `SyncEngine::sync(local, EngineTransport(remote), account)` is a FULL
@@ -317,7 +317,7 @@ fn writerset_live_peer_converges_and_rekeys() {
         let mut peer_a = EngineTransport::new(&mut a, ACCOUNT).unwrap();
         let out = SyncEngine::sync_with_identity(&mut c, &mut peer_a, ACCOUNT, &c_identity)
             .expect("same-epoch WS sync over live peer");
-        assert_eq!(out, SyncOutcome::Converged);
+        assert_eq!(out.outcome, SyncOutcome::Converged);
     }
     assert_eq!(c.read("/x").unwrap(), b"pre-rekey-content-x");
 
@@ -340,7 +340,7 @@ fn writerset_live_peer_converges_and_rekeys() {
         let mut peer_a = EngineTransport::new(&mut a, ACCOUNT).unwrap();
         let out = SyncEngine::sync_with_identity(&mut c, &mut peer_a, ACCOUNT, &c_identity)
             .expect("re-key WS sync over live peer");
-        assert_eq!(out, SyncOutcome::RekeyApplied, "C adopts the leading re-key");
+        assert_eq!(out.outcome, SyncOutcome::RekeyApplied, "C adopts the leading re-key");
     }
     assert_eq!(c.read("/x").unwrap(), b"pre-rekey-content-x");
     assert_eq!(c.read("/z").unwrap(), b"post-rekey-content-z");
@@ -350,7 +350,7 @@ fn writerset_live_peer_converges_and_rekeys() {
 }
 
 
-/// P8.4 core finding: a PURE re-key (revoke with an EMPTY removal list) must
+/// A PURE re-key (revoke with an EMPTY removal list) must
 /// propagate the new key_epoch through the sealed Writer-Set — before the fix,
 /// the blob kept the old epoch, readers never took the re-key path, and their
 /// next sync died with AEAD errors on the re-keyed records.
@@ -407,8 +407,39 @@ fn writerset_live_peer_pure_rekey_propagates() {
         let mut peer_a = EngineTransport::new(&mut a, ACCOUNT).unwrap();
         let out = SyncEngine::sync_with_identity(&mut c, &mut peer_a, ACCOUNT, &c_identity)
             .expect("pure-rekey WS sync over live peer");
-        assert_eq!(out, SyncOutcome::RekeyApplied);
+        assert_eq!(out.outcome, SyncOutcome::RekeyApplied);
     }
     assert_eq!(c.read("/x").unwrap(), b"pre-rekey-content-x");
     assert_eq!(c.read("/z").unwrap(), b"post-rekey-content-z");
+}
+
+/// A live peer keeps a grant only when the owner signed it for this container
+/// and it is not older than what the peer has; anyone who reaches the peer
+/// could otherwise put one in the grantee's place.
+#[test]
+fn a_peer_refuses_foreign_and_replayed_grants() {
+    use sfs_core::crypto::Identity;
+    use sfs_sync::{SyncError, Transport};
+    const ACCOUNT: &str = "grants";
+    const OWNER: [u8; 32] = [0x11; 32];
+    let dir = TempDir::new().unwrap();
+    let grantee = Identity::from_seed(&[0x33; 32]).x25519_pubkey();
+    let make = |name: &str, root| Engine::create_writerset_with_key(&dir.path().join(name), root, OWNER).unwrap();
+    let mut a = make("a.sfs", [0xA0; 32]);
+    let mut other = make("b.sfs", [0xB0; 32]);
+    let foreign = other.revoke(&[0xB1; 32], &[grantee], &[]).unwrap().remove(0).1;
+    let old = a.grant_read(&grantee).unwrap();
+    let new = a.revoke(&[0xA1; 32], &[grantee], &[]).unwrap().remove(0).1;
+
+    let mut peer = EngineTransport::new(&mut a, ACCOUNT).unwrap();
+    for (what, blob) in [("foreign", &foreign), ("old", &old), ("noise", &vec![7; 222])] {
+        match peer.put_key_grant(ACCOUNT, &grantee, blob.clone()) {
+            Err(SyncError::GrantRefused(_)) => {}
+            other => panic!("{what}: {other:?}"),
+        }
+        assert_eq!(peer.get_key_grant(ACCOUNT, &grantee).unwrap(), None, "{what}");
+    }
+    peer.put_key_grant(ACCOUNT, &grantee, new.clone()).unwrap();
+    assert!(peer.put_key_grant(ACCOUNT, &grantee, old).is_err());
+    assert_eq!(peer.get_key_grant(ACCOUNT, &grantee).unwrap(), Some(new));
 }

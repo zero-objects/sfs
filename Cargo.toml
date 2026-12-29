@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 edition = "2021"
 # 1.89: std file locking (File::try_lock, P8.7a container lock);
 # 1.87: u64::is_multiple_of (clippy 1.95 manual_is_multiple_of)
@@ -23,6 +23,10 @@ authors = ["Sandra Theresa Keßler"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zero-objects/sfs"
 homepage = "https://github.com/zero-objects/sfs"
+
+# The tests encrypt a lot.  Debug assertions and overflow checks stay on.
+[profile.test]
+opt-level = 1
 
 # KDF/AEAD crates are 30-60x slower unoptimized; without this, Argon2id-heavy
 # E2E tests (zk_proof_e2e) take hours in local debug runs (DH-7).
@@ -43,15 +47,18 @@ opt-level = 3
 
 [workspace.dependencies]
 thiserror       = "1.0"
-aes-gcm         = "0.10"
-aes             = "0.8"
-xts-mode        = "0.5"
-hkdf            = "0.12"
-hmac            = "0.12"
-sha2            = "0.10"
+# 0.11/0.9: the first with AES and GHASH in hardware on aarch64 without
+# `--cfg aes_armv8 --cfg polyval_armv8`.
+aes-gcm         = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+aes             = "0.9"
+xts-mode        = "0.6"
+hkdf            = "0.13"
+hmac            = "0.13"
+# 0.11: the first with SHA-256 in hardware on aarch64 without a feature.
+sha2            = "0.11"
 crc32fast       = "1.4"
 getrandom       = "0.3"
 tempfile        = "3"
-ed25519-dalek   = "2"
+ed25519-dalek   = "3"
 zeroize         = "1"
-x25519-dalek    = { version = "2", features = ["static_secrets"] }
+x25519-dalek    = { version = "3", features = ["static_secrets"] }

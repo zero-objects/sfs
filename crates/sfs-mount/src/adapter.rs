@@ -1,92 +1,96 @@
-// Adapter behaviour is covered by `tests/adapter.rs`, `tests/write_back.rs`,
-// and the platform-specific binding tests.  The executable implementation is
-// the authority; historical phase/validation artefacts are not.
-
 #![forbid(unsafe_code)]
 
-//! OS-agnostic FS-operation adapter — Phase-2 (T4 read-only + T5 write path).
+//! OS-agnostic FS-operation adapter of the mount.
 //!
-//! # Analyse-Gate: ino ↔ path design
+//! # Inode numbers and paths
 //!
 //! FUSE operates on inode numbers (`u64`); the sfs Engine is PATH-based
 //! (`uuid_for_path`, `list_dir`, `read_at`, …).  The adapter bridges the two:
 //!
 //! ```text
 //!    ino  ←→  uuid     (stable identity, survives rename — InodeTable)
-//!    ino  ←→  path     (current path, updated on rename — `paths` map here)
+//!    ino  ←→  path     (current path, updated on rename)
 //! ```
+//!
+//! Both live in one table (`Names`).  An operation resolves its path while it
+//! holds the engine lock, and an operation that changes a path changes the
+//! table under the same lock: a rename cannot come between the two.
 //!
 //! ## Root handling
 //!
-//! `ROOT_INO = 1` always maps to path `"/"`.  The Engine has no registered unit
-//! for `"/"` (it is a virtual root), so `getattr(ROOT_INO)` and
-//! `readdir(ROOT_INO)` are special-cased:
-//! - `getattr` synthesises a Dir attr (mode 0o040755, uid/gid from mount opts).
-//! - `readdir` calls `engine.list_dir("/")` (the engine's root prefix).
+//! `ROOT_INO = 1` always maps to path `"/"`.  The root has no name and so no
+//! unit at that path; its attributes, extended attributes and times are those
+//! of the unit [`ROOT_DIR_KEY`], which the first change creates.  Until then
+//! it is a directory of the mounting user with mode 0755.
 //!
-//! ## Rename (T5)
+//! ## Rename
 //!
 //! `rename(parent, name, newparent, newname)` calls `engine.rename(old, new)`
-//! then updates `paths[ino] = new_path` for the renamed inode.  The
-//! `InodeTable` (uuid↔ino) is NOT touched — the uuid is stable.  The inode
-//! remains the same; only the path in `paths` changes so subsequent
-//! `getattr`/`read` resolve to the new location.
+//! and gives the renamed inode its new path.  The uuid is stable, so the inode
+//! is too.  An entry that has the new name is replaced in the same commit, as
+//! rename(2) does.
 //!
-//! ## Write-back cache (T5)
+//! ## Open files
 //!
-//! FUSE issues many small `write(offset, data)` calls.  The Engine commits
-//! (CoW + header) PER call, which is too expensive.  T5 adds a per-handle
-//! `WbCache` that buffers all writes in RAM and performs ONE `engine.write`
-//! at flush/fsync/release.
+//! FUSE issues many small `write(offset, data)` calls, and one `engine.write`
+//! per call would be too expensive.  An open file has one [`WbCache`] that
+//! buffers the writes in RAM; `flush` (every close), `fsync`, 64 MiB of
+//! buffered data (`DIRTY_MAX`) or 30 s (`DIRTY_EXPIRE`) hand them to the
+//! engine.  All handles of a file share the cache, so each sees at once what
+//! another one wrote, and `getattr` answers with the size and the time of the
+//! buffered writes.  Read-ahead is per handle.
 //!
-//! ### File handle model
+//! The engine stores whole fragments, up to 4 MiB.  An `fsync` of a few
+//! kilobytes in a large file (a database, a log) puts them into the
+//! write-ahead log of the container instead ([`Engine::write_async_extents`]).
+//! What is there goes to the files after `LOG_WINDOW`, or when the log is
+//! full, each fragment once.  After a crash the next open finds it.
 //!
-//! T4 used `fh = ino`.  T5 replaces this with a monotonically increasing
-//! handle counter (`next_fh`).  Each `open_fh` call allocates a fresh handle
-//! ID and inserts a `HandleState { ino, cache: WbCache }` into `handles`.
-//! `write(fh, …)` looks up the handle by `fh`, not `ino`, so multiple open
-//! handles on the same file (e.g. in tests) are independent.
+//! A file that loses its last name while it is open stays readable and
+//! writable until its last handle is closed: the engine keeps the record of a
+//! removed unit under `.sfs/removed/<uuid>`, and the inode gets that path.
 //!
-//! ### Locking order (extended for T5)
+//! ### Locking order
 //!
-//! The handle table contains `Arc<Mutex<HandleState>>` entries.  The table lock
-//! is held only long enough to clone an entry; reads on different handles can
-//! then proceed independently.  Lock order when multiple locks are needed:
-//! 1. `inodes` (ino↔uuid mapping)
-//! 2. `paths`  (ino→path mapping)
-//! 3. `handles` (fh→per-handle lock; table lock is never retained here)
-//! 4. one per-handle `HandleState`
-//! 5. `engine` (actual I/O)
+//! 1. the read state of one handle
+//! 2. the cache of one open file
+//! 3. `engine`
+//! 4. `names`
+//! 5. `open` (table of open files; never held during I/O)
 //!
-//! In practice most operations release each lock before acquiring the next.
-//! Deadlock is impossible as long as this order is respected.
+//! A lock may be skipped, never taken after a later one.
 //!
-//! ## Meta-stream (T5)
+//! ## Meta-stream
 //!
-//! T5 writes an initial meta stream on `create` and updates it on `setattr`.
+//! The adapter writes an initial meta stream on `create` and updates it on `setattr`.
 //! The meta stream bytes are the output of `encode_meta(attr, symlink_target)`.
-//! `getattr` decodes them via `attr_for_path` (unchanged from T4).
+//! `getattr` decodes them via `attr_for_path`.  A write to a file sets `mtime`
+//! and `ctime`; a new entry in a directory does not change the times of the
+//! directory.
 //!
 //! ## readdir `.`/`..` convention
 //!
-//! `readdir` does NOT include `.` or `..` entries.  The FUSE binding (T6) is
+//! `readdir` does NOT include `.` or `..` entries.  The FUSE binding is
 //! responsible for prepending them if the OS expects them.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sfs_core::catalog::trie::Uuid;
 use sfs_core::unit::{StreamKind, UnitRecord};
-use sfs_core::version::store::Engine;
+use sfs_core::version::store::{removed_key, Engine, RoomOptions, NODE, REMOVED_PREFIX, ROOT_DIR_KEY};
 
+use crate::acl::{self, Acl};
 use crate::attr::{
     FileKind, FsAttr, MAX_XATTR_TOTAL, attr_from_unit, attr_from_unit_kind, blocks_for_size,
-    decode_meta_xattrs, encode_meta, encode_meta_xattrs,
+    decode_meta_xattrs, encode_meta_xattrs,
 };
 use crate::inode::InodeTable;
+use crate::sync::{Mutex, RwLock};
 use crate::wbcache::WbCache;
 
 // ── ROOT_INO ─────────────────────────────────────────────────────────────────
@@ -110,8 +114,8 @@ pub enum FsError {
     /// The directory is not empty (POSIX ENOTEMPTY).
     ///
     /// Returned by `rmdir` when the target directory still has children.
-    /// (Non-empty directory *rename* is supported since P8.7c via
-    /// `Engine::rename_prefix` and no longer reports this.)
+    /// (Renaming a non-empty directory works, via
+    /// `Engine::rename_prefix`.)
     NotEmpty,
     /// The target path already exists (POSIX EEXIST) — e.g. `create`/`mkdir`/
     /// `symlink` on an existing name.
@@ -129,6 +133,11 @@ pub enum FsError {
     /// A value exceeds an enforced limit (E2BIG) — e.g. the total xattr size
     /// ceiling ([`crate::attr::MAX_XATTR_TOTAL`]).
     TooBig,
+    /// A file would be longer than
+    /// [`sfs_core::version::store::MAX_UNIT_SIZE`] (EFBIG).
+    FileTooLarge,
+    /// The container is full, and there is nothing left to release (ENOSPC).
+    NoSpace,
     /// An integrity or I/O error in the underlying storage.
     Io(String),
 }
@@ -144,6 +153,8 @@ impl std::fmt::Display for FsError {
             FsError::NoXattr => write!(f, "no such extended attribute"),
             FsError::Unsupported => write!(f, "operation not supported"),
             FsError::TooBig => write!(f, "value too large"),
+            FsError::FileTooLarge => write!(f, "file too large"),
+            FsError::NoSpace => write!(f, "no space left"),
             FsError::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }
@@ -155,13 +166,19 @@ impl From<sfs_core::Error> for FsError {
     fn from(e: sfs_core::Error) -> Self {
         match e {
             sfs_core::Error::NotFound(_) => FsError::NotFound,
+            sfs_core::Error::TooLarge { .. } => FsError::FileTooLarge,
+            sfs_core::Error::Io(e)
+                if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) =>
+            {
+                FsError::NoSpace
+            }
             other => FsError::Io(other.to_string()),
         }
     }
 }
 
-/// Per-field-optional `(seconds, nanoseconds)` pair for `setattr` times
-/// (P8.9b): `None` = leave unchanged; `Some((secs, nsec))` = set.
+/// Per-field-optional `(seconds, nanoseconds)` pair for `setattr` times:
+/// `None` = leave unchanged; `Some((secs, nsec))` = set.
 pub type TimesArg = Option<(Option<(i64, u32)>, Option<(i64, u32)>)>;
 
 // ── Reply types ───────────────────────────────────────────────────────────────
@@ -175,7 +192,7 @@ pub struct LookupReply {
     pub attr: FsAttr,
 }
 
-/// Filesystem statistics returned by [`FsAdapter::statfs`] (P8.7c).
+/// Filesystem statistics returned by [`FsAdapter::statfs`].
 ///
 /// OS-agnostic subset consumed by the FUSE `statfs` reply and the WinFsp
 /// volume-info callback.  Inode counts are intentionally absent: counting
@@ -184,10 +201,10 @@ pub struct LookupReply {
 pub struct FsStatvfs {
     /// Allocation block size in bytes (container BASE_BLOCK).
     pub block_size: u32,
-    /// Total container size in `block_size` units.
+    /// The container and the space it can grow by, in `block_size` units.
     pub blocks: u64,
-    /// Free blocks (live-frontier ↔ eviction-tail gap; the container grows on
-    /// demand beyond this, so this is a floor, not a ceiling).
+    /// Free blocks: in the container and, unless its size is fixed, in the
+    /// file system the container file lies in, where it can grow.
     pub blocks_free: u64,
     /// Free blocks available to unprivileged callers (same as `blocks_free`).
     pub blocks_avail: u64,
@@ -202,18 +219,39 @@ pub struct DirItem {
     pub name: String,
     /// The inode number assigned to this entry.
     pub ino: u64,
-    /// File kind (File or Dir; Symlink deferred to T5+).
+    /// File kind.
     pub kind: FileKind,
 }
 
-// ── HandleState ───────────────────────────────────────────────────────────────
+// ── Open files ────────────────────────────────────────────────────────────────
 
-/// Per-open-handle state: inode + write-back cache (+ optional read-ahead).
-struct HandleState {
-    /// Inode this handle is open on.
+/// What all handles of one open file share.
+struct OpenFile {
+    /// Inode of the file.
     ino: u64,
-    /// Write-back cache for this handle.
-    cache: WbCache,
+    /// Buffered writes and the logical size.
+    cache: RwLock<WbCache>,
+}
+
+/// One open handle.
+#[derive(Clone)]
+struct Handle {
+    file: Arc<OpenFile>,
+    read: Arc<Mutex<ReadState>>,
+}
+
+/// Open handles and the files they belong to.
+#[derive(Default)]
+struct OpenTable {
+    /// File-handle ID → handle.
+    handles: HashMap<u64, Handle>,
+    /// Inode → file and the number of its handles.
+    files: HashMap<u64, (Arc<OpenFile>, usize)>,
+}
+
+/// Read position and read-ahead of one handle.
+#[derive(Default)]
+struct ReadState {
     /// Read-ahead window of committed base bytes (all cipher suites).
     /// Filled on a base miss with a window much larger than the FUSE request so
     /// (a) subsequent sequential reads are served from memory and (b) the one
@@ -226,6 +264,33 @@ struct HandleState {
     /// served read).  A base miss whose offset equals this prefetches a large
     /// window; a miss elsewhere is a random jump and reads only what was asked.
     seq_next: u64,
+}
+
+/// Inode ↔ unit ↔ path.
+struct Names {
+    /// Bidirectional inode ↔ UUID table.
+    inodes: InodeTable,
+    /// Inode → current path.  `ROOT_INO` always maps to `"/"`; a removed file
+    /// that is still open has its key under `.sfs/removed/`.
+    paths: HashMap<u64, String>,
+    /// Whether an inode that is not a directory is a symlink; the kind of a
+    /// unit does not change.
+    symlinks: HashMap<u64, bool>,
+}
+
+impl Names {
+    /// The inode of `uuid`, which has the path `path` now.
+    fn assign(&mut self, uuid: Uuid, path: String) -> u64 {
+        let ino = self.inodes.get_or_assign(uuid);
+        self.paths.insert(ino, path);
+        ino
+    }
+
+    fn forget(&mut self, ino: u64) {
+        self.inodes.forget(ino);
+        self.paths.remove(&ino);
+        self.symlinks.remove(&ino);
+    }
 }
 
 /// One handle's cached window of committed base bytes.
@@ -245,37 +310,15 @@ struct ReadAhead {
 /// Bridges the inode-based FUSE API to the path-based sfs-core Engine.
 /// All methods take `&self` (interior mutability via locks).
 ///
-/// # Fields
-///
-/// - `engine`  — the sfs-core Engine (path-based read/write/list).
-/// - `inodes`  — bidirectional inode ↔ UUID table (stable identity).
-/// - `paths`   — inode → current path (needed for Engine path-based calls).
-/// - `handles` — file-handle ID → independently locked `HandleState`.
-/// - `uid`/`gid` — default owner IDs (used when synthesising FsAttr defaults).
-/// - `next_fh` — monotonically increasing file-handle counter.
-///
-/// # Locking order
-///
-/// To prevent deadlock, always acquire locks in this order when multiple are
-/// needed simultaneously:
-/// 1. `inodes` (for ino↔uuid mapping)
-/// 2. `paths`  (for ino→path mapping)
-/// 3. `handles` (clone the per-handle `Arc`, then release the table lock)
-/// 4. the selected per-handle `HandleState`
-/// 5. `engine` (for actual I/O)
-///
-/// In practice, most operations only need at most two locks and release each
-/// before acquiring the next.
+/// See the module documentation for open files and the locking order.
 pub struct FsAdapter {
     /// The sfs-core storage engine.
     engine: RwLock<Engine>,
-    /// Bidirectional inode ↔ UUID table.
-    inodes: Mutex<InodeTable>,
-    /// Inode → current path.  `ROOT_INO` always maps to `"/"`.
-    paths: Mutex<HashMap<u64, String>>,
-    /// File-handle ID → independently locked open-handle state.  The outer
-    /// mutex protects only table membership, never file I/O.
-    handles: Mutex<HashMap<u64, Arc<Mutex<HandleState>>>>,
+    /// Inode ↔ unit ↔ path.
+    names: Mutex<Names>,
+    /// Open files.  Held only to look up, add or remove an entry, never during
+    /// file I/O, so a slow read of one file does not block the others.
+    open: Mutex<OpenTable>,
     /// Default uid (from mount options).
     uid: u32,
     /// Default gid (from mount options).
@@ -303,19 +346,109 @@ pub struct FsAdapter {
     st_ns_total: AtomicU64,
     st_ns_engine: AtomicU64,
     st_ns_lock: AtomicU64,
-    /// Write-coalescing commit window (P8.10, close-batching / option A).
+    /// Write-coalescing commit window (close-batching / option A).
     /// Mutating ops stage into an open engine batch; it commits when the window
     /// (op count or elapsed time) is reached, on `fsync`, or on drop.
     batch: Mutex<BatchWindow>,
+    /// A failed commit in the background, reported by the next `fsync`.
+    lost: Mutex<Option<String>>,
+    /// The room in the container ([`Self::room_for`]).
+    room: Mutex<Room>,
+    /// When old versions were dropped last.
+    thinned: Mutex<Thinned>,
+    /// What the write-ahead log holds.  Never held while another lock is taken.
+    logged: Mutex<Logged>,
+    /// Fragments whose old content opens, with their size ([`Self::opens`]).
+    opened: Mutex<HashSet<(Uuid, u8, u64)>>,
 }
 
-/// Accounting for the open write batch (P8.10).
+/// What `fsync` put into the write-ahead log since the last [`FsAdapter::settle_log`].
+#[derive(Clone, Default)]
+struct Logged {
+    /// When the first of it came.
+    since: Option<Instant>,
+    /// The time of the last write to each unit, which its metadata do not show
+    /// yet.
+    times: HashMap<Uuid, (i64, u32)>,
+    /// The content that is stored again when it goes to the files, at most, and
+    /// the same for what stays as an old version.
+    bytes: u64,
+    /// The fragments that count in it: each is stored once.
+    fragments: HashSet<(Uuid, u64)>,
+}
+
+/// What a write could not store: the old content beside it does not open.
+struct Unwritten {
+    why: FsError,
+    extents: Vec<(u64, Vec<u8>)>,
+}
+
+/// `data`, which goes to `offset`, cut where fragments of `1 << exp` bytes begin.
+fn pieces(offset: u64, data: &[u8], exp: u8) -> impl Iterator<Item = (u64, &[u8])> {
+    let size = 1usize << exp;
+    let (first, rest) = data.split_at(data.len().min(size - (offset % size as u64) as usize));
+    let behind = offset + first.len() as u64;
+    let rest = rest.chunks(size).enumerate().map(move |(i, piece)| (behind + (i * size) as u64, piece));
+    std::iter::once((offset, first)).chain(rest)
+}
+
+/// What is known about the room in the container.
+#[derive(Default)]
+struct Room {
+    /// Bytes the next changes can take before it is looked at again.
+    credit: u64,
+    /// A file was removed since the last look: its content can be released.
+    removed: bool,
+    /// When there was nothing left to release.
+    nothing_left: Option<Instant>,
+    /// The number of units, and when they were counted.
+    units: Option<(u64, Instant)>,
+}
+
+/// The last look at the old versions ([`FsAdapter::thin_out`]).
+#[derive(Clone, Copy, Default)]
+struct Thinned {
+    at: Option<Instant>,
+    /// Bytes they took when some were dropped last.
+    held: u64,
+    /// Many had come before it.
+    grown: bool,
+}
+
+/// See [`FsAdapter::fits`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fits {
+    Nothing,
+    /// The new content, but not the old one beside it.
+    Content,
+    All,
+}
+
+/// Kept free for the nodes a commit writes and for whoever removes files to
+/// get room, as in the kernel driver: a removed unit stays as a tombstone, with
+/// a key that is longer than its name.  Without it the commit of a full
+/// container failed, and everything since the last one was lost.
+const ROOM_RESERVE: u64 = 1 << 20;
+/// ... and this much per unit.
+const UNIT_RESERVE: u64 = 512;
+/// What a change takes besides content, at most about: records, metadata and
+/// the catalog nodes on the way.
+const CHANGE_COST: u64 = 128 * 1024;
+/// How often a mount looks whether old versions can go.
+const THIN_OUT: Duration = Duration::from_secs(3600);
+/// It does so when they take this much more than after the last time, and an
+/// eighth more.
+const THIN_OUT_FROM: u64 = 64 << 20;
+/// How long a run that found nothing to release counts.
+const ROOM_PAUSE: Duration = Duration::from_secs(5);
+
+/// Accounting for the open write batch.
 #[derive(Default)]
 struct BatchWindow {
     /// Mutating ops staged since the last commit.
     ops: usize,
     /// When the current batch opened (`None` = no batch open).
-    since: Option<std::time::Instant>,
+    since: Option<Instant>,
 }
 
 /// Commit the batch after this many staged ops (bounds the crash-loss window
@@ -323,7 +456,33 @@ struct BatchWindow {
 const COMMIT_MAX_OPS: usize = 512;
 /// …or after this much wall-clock time, whichever comes first (bounds the
 /// crash-loss window by time — the ext4-style periodic-commit interval).
-const COMMIT_WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
+const COMMIT_WINDOW: Duration = Duration::from_millis(1000);
+/// Buffered writes of one file go to the engine when they reach this size.
+/// From here on the engine uses its largest fragment size, so writing a file
+/// in such pieces gives the fragments that writing it at once gives.  Before,
+/// a file was held in RAM completely until it was closed.
+const DIRTY_MAX: u64 = 64 << 20;
+/// …or when they are this old (as ext4, `dirty_expire_centisecs`).
+const DIRTY_EXPIRE: Duration = Duration::from_secs(30);
+/// The write-ahead log goes to the files when it is this old.  What is in it is
+/// durable; the longer it waits, the more writes share a fragment.
+const LOG_WINDOW: Duration = Duration::from_secs(30);
+/// An `fsync` takes the log for at most this much…
+const LOG_MAX: u64 = 1 << 20;
+/// …when storing it at once stores this many times as much, …
+const LOG_GAIN: u64 = 16;
+/// …and at least this much.
+const LOG_MIN_STORED: u64 = 256 << 10;
+/// The most pieces of one `fsync` in the log.
+const LOG_PIECES: usize = 4096;
+/// The region of the log in the container, with what enabling it commits.
+const LOG_ROOM: u64 = 9 << 20;
+const BLOCK: u64 = sfs_core::container::backend::BASE_BLOCK as u64;
+/// The largest fragment of a file.
+const MAX_FRAGMENT: u64 = 4 << 20;
+/// Extents are joined until they are this long together: a chain of them over
+/// many fragments does not take memory without bound.
+const JOIN_MAX: usize = 16 << 20;
 
 impl FsAdapter {
     // ── Constructors ──────────────────────────────────────────────────────────
@@ -367,7 +526,7 @@ impl FsAdapter {
     /// benchmark harness uses this to compare the plaintext, authenticated, and
     /// sector-encryption paths against ext4 / LUKS.
     ///
-    /// XTS is content-only (the P8.7b guard rejects it as a *metadata* cipher),
+    /// XTS is content-only (the engine rejects it as a *metadata* cipher),
     /// so the XTS path creates the container under GCM metadata and then
     /// `recipher`s the freshly-empty content stream to XTS — the sanctioned way
     /// to reach an XTS content container.
@@ -518,11 +677,15 @@ impl FsAdapter {
         Ok(Self::from_engine(engine, uid, gid))
     }
 
-    /// Internal constructor: wrap an already-opened/created Engine.
-    fn from_engine(engine: Engine, uid: u32, gid: u32) -> Self {
-        let mut paths = HashMap::new();
-        // ROOT_INO always maps to "/".
-        paths.insert(InodeTable::ROOT_INO, "/".to_string());
+    /// Wrap an already-opened or created [`Engine`] (public since 1.0.0-rc.3, so a
+    /// process that owns the container can mount it without a second open).
+    pub fn from_engine(engine: Engine, uid: u32, gid: u32) -> Self {
+        let names = Names {
+            inodes: InodeTable::new(),
+            // ROOT_INO always maps to "/".
+            paths: HashMap::from([(InodeTable::ROOT_INO, "/".to_string())]),
+            symlinks: HashMap::new(),
+        };
         // Read-ahead is used for ALL ciphers, but only fires on SEQUENTIAL access
         // (see read_through's seq_next gate): a big prefetch amortises the
         // per-request engine cost on streaming reads (plaintext included — 334→
@@ -531,9 +694,8 @@ impl FsAdapter {
         let use_readahead = true;
         FsAdapter {
             engine: RwLock::new(engine),
-            inodes: Mutex::new(InodeTable::new()),
-            paths: Mutex::new(paths),
-            handles: Mutex::new(HashMap::new()),
+            names: Mutex::new(names),
+            open: Mutex::new(OpenTable::default()),
             uid,
             gid,
             // Start far from InodeTable's counter (which begins at 2) so
@@ -552,10 +714,298 @@ impl FsAdapter {
             st_ns_engine: AtomicU64::new(0),
             st_ns_lock: AtomicU64::new(0),
             batch: Mutex::new(BatchWindow::default()),
+            lost: Mutex::new(None),
+            room: Mutex::new(Room::default()),
+            thinned: Mutex::default(),
+            logged: Mutex::new(Logged::default()),
+            opened: Mutex::default(),
         }
     }
 
-    // ── Write-coalescing (P8.10) ──────────────────────────────────────────────
+    // ── Room in a full container ──────────────────────────────────────────────
+
+    /// `(used, free, held)` in bytes: what new data can take, with the space
+    /// the container file can grow by, and what only old versions can take
+    /// before room is made.
+    fn space(engine: &Engine) -> Result<(u64, u64, u64), FsError> {
+        let s = sfs_core::inspect::space_stats(engine);
+        let held = s.reusable_tail_bytes;
+        let inside = engine.room(BLOCK);
+        let used = s.container_len.saturating_sub(inside + held);
+        let free = match engine.backend().path() {
+            Some(path) if !engine.backend().is_fixed_device() => {
+                let io = |e: std::io::Error| FsError::Io(e.to_string());
+                // The free range of the file can be a hole: it takes space on
+                // the disk only when it is written.
+                #[cfg(unix)]
+                let allocated = std::os::unix::fs::MetadataExt::blocks(&std::fs::metadata(path).map_err(io)?) * 512;
+                #[cfg(not(unix))]
+                let allocated = s.container_len;
+                fs4::available_space(path).map_err(io)? + allocated.saturating_sub(used + held).min(inside)
+            }
+            // A container in RAM grows as well.
+            None if !engine.backend().is_fixed_device() => u64::MAX / 4,
+            _ => inside,
+        };
+        Ok((used, free, held))
+    }
+
+    /// How much of the `free` bytes of [`Self::space`] the container file cannot
+    /// grow by.  Its end moves up with it, the old versions and the log: each
+    /// time it needs room for a copy of them, and grows by that much at least.
+    fn no_growth(engine: &Engine, free: u64) -> u64 {
+        let end = sfs_core::inspect::space_stats(engine).evicted_bytes;
+        if end == 0 || engine.backend().is_fixed_device() {
+            return 0;
+        }
+        let growth = free.saturating_sub(engine.room(BLOCK));
+        // The old place of the log is not free before the next commit.
+        let copies = growth.saturating_sub(if engine.wal_mode_active() { end } else { 0 });
+        growth - copies / end * end
+    }
+
+    /// Commits the batch and frees blocks until about `gain` bytes more are
+    /// there ([`Engine::make_room`]).  What an open file holds stays, also when
+    /// the file is removed.
+    fn make_room(&self, engine: &mut Engine, gain: u64, options: RoomOptions) -> Result<(), FsError> {
+        self.commit(engine)?;
+        // With the region of the log at its end nothing in the container can be
+        // moved.  Without room for what is in it, it stays.
+        match self.settle_log(engine).and_then(|()| engine.disable_wal().map_err(FsError::from)) {
+            Ok(()) | Err(FsError::NoSpace) => {}
+            Err(e) => return Err(e),
+        }
+        let in_use = {
+            let names = self.names.lock();
+            let removed = names.paths.iter().filter(|(_, path)| path.starts_with(REMOVED_PREFIX));
+            removed.filter_map(|(&ino, _)| names.inodes.uuid_of(ino)).collect()
+        };
+        self.write_gen.fetch_add(1, Ordering::Relaxed);
+        let made = engine.make_room(Self::now().0, gain, &RoomOptions { in_use, ..options });
+        made.map(|_| ()).map_err(FsError::from)
+    }
+
+    /// What there is room for: a change with `bytes` of content, and at most
+    /// `old` bytes of what it replaces as an old version.  Makes some if that
+    /// is too much.  Called before the change starts: a batch that does not fit
+    /// is lost as a whole.  `reserve`: leave what those need who remove files.
+    fn fits(&self, engine: &mut Engine, bytes: u64, old: u64, reserve: bool) -> Result<Fits, FsError> {
+        let need = bytes + CHANGE_COST;
+        let ample = need + old;
+        {
+            let mut room = self.room.lock();
+            if room.credit >= ample {
+                room.credit -= ample;
+                return Ok(Fits::All);
+            }
+        }
+        // A commit fails without room for its catalog nodes: gaps too small for
+        // one do not count.
+        let usable = |e: &Engine| {
+            // What is in the log needs its room too.
+            let promised = 2 * self.logged.lock().bytes;
+            let small = e.room(BLOCK) - e.room(NODE);
+            Self::space(e).map(|(used, free, _)| (used, free.saturating_sub(small + promised + Self::no_growth(e, free))))
+        };
+        let (used, mut free) = usable(engine)?;
+        let reserve = match reserve {
+            false => 0,
+            // A unit has a record of 4 KiB at least.
+            true if free > ample + ROOM_RESERVE + used / 8 => ROOM_RESERVE + used / 8,
+            true => ROOM_RESERVE + UNIT_RESERVE * self.unit_count(engine)?,
+        };
+        if free < ample + reserve {
+            // What the batch replaced is free once it is committed.
+            self.commit(engine)?;
+            free = usable(engine)?.1;
+            // The log gives its region back, whatever the last attempt found.
+            let paused = !engine.wal_mode_active() && self.room.lock().nothing_left.is_some_and(|t| t.elapsed() < ROOM_PAUSE);
+            if free < ample + reserve && !paused {
+                // Some more, so that not every change comes here.
+                let (before, gain) = (free, ample + reserve - free + used / 16);
+                self.make_room(engine, gain, RoomOptions { old_versions: true, ..RoomOptions::default() })?;
+                free = usable(engine)?.1;
+                self.room.lock().nothing_left = (free <= before).then(Instant::now);
+            }
+        }
+        let free = free.saturating_sub(reserve);
+        self.room.lock().credit = (free / 2).saturating_sub(ample);
+        Ok(match free {
+            _ if free >= ample => Fits::All,
+            _ if free >= need => Fits::Content,
+            _ => Fits::Nothing,
+        })
+    }
+
+    /// The number of units, at most a few too many: counting reads the catalog.
+    fn unit_count(&self, engine: &Engine) -> Result<u64, FsError> {
+        let mut room = self.room.lock();
+        let n = match room.units {
+            Some((n, counted)) if counted.elapsed() < ROOM_PAUSE => (n + 1, counted),
+            _ => (engine.unit_count().map_err(FsError::from)?, Instant::now()),
+        };
+        room.units = Some(n);
+        Ok(n.0)
+    }
+
+    /// Room for a change that adds something and replaces no content.
+    fn room_for(&self, engine: &mut Engine, bytes: u64) -> Result<(), FsError> {
+        match self.fits(engine, bytes, 0, true)? {
+            Fits::Nothing => Err(FsError::NoSpace),
+            _ => Ok(()),
+        }
+    }
+
+    /// Before a change that may give room: it takes some itself, and is tried
+    /// in any case.
+    fn room_to_remove(&self, engine: &mut Engine) -> Result<(), FsError> {
+        match self.fits(engine, 0, 0, false) {
+            Ok(_) | Err(FsError::NoSpace) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Runs `change`, which stores or replaces `bytes` of content at most, and
+    /// without keeping what it replaces where that does not fit: what
+    /// [`Self::fits`] counts can lie in gaps, and those take new data only.
+    fn replace<R>(&self, engine: &mut Engine, fits: Fits, bytes: u64, change: impl Fn(&mut Engine) -> Result<R, FsError>) -> Result<R, FsError> {
+        if fits == Fits::All {
+            match change(engine) {
+                Err(FsError::NoSpace) => {}
+                done => return done,
+            }
+        }
+        match engine.without_old_versions(&change) {
+            // A commit names it, or the gaps are too small.
+            Err(FsError::NoSpace) => {}
+            done => return done,
+        }
+        self.make_room(engine, 0, RoomOptions { in_one_piece: bytes, ..RoomOptions::default() })?;
+        engine.without_old_versions(change)
+    }
+
+    /// Exponent of the fragment size of the file at `path`, which is `stored`
+    /// long: now (0 for an empty file) and once it is `len` long.  A file that
+    /// was cut keeps its size of fragments.
+    fn fragment_exp(engine: &Engine, path: &str, stored: u64, len: u64) -> Result<(u8, u8), FsError> {
+        let now = if stored > 0 { engine.content_fragsize_exp(path).map_err(FsError::from)? } else { 0 };
+        Ok((now, now.max(sfs_core::block::derive_fragsize_exp(len, 12, MAX_FRAGMENT.ilog2() as u8))))
+    }
+
+    /// The fragments of `1 << exp` bytes that `extents` reach.
+    fn fragments<'a>(extents: &'a [(u64, &[u8])], exp: u8) -> impl Iterator<Item = u64> + 'a {
+        let some = extents.iter().filter(|(_, data)| !data.is_empty());
+        some.flat_map(move |(offset, data)| offset >> exp..=(offset + data.len() as u64 - 1) >> exp)
+    }
+
+    /// The content a write of `extents` stores again, in a file that is `len`
+    /// long after it: whole fragments, and all of them once the file has
+    /// outgrown their size (`exp`: [`Self::fragment_exp`]).
+    fn written_again(extents: &[(u64, Vec<u8>)], (now, exp): (u8, u8), len: u64) -> u64 {
+        if now > 0 && now != exp {
+            return len;
+        }
+        let (mut bytes, mut next) = (0, 0);
+        for (offset, data) in extents.iter().filter(|(_, data)| !data.is_empty()) {
+            let (first, end) = (offset >> exp, ((offset + data.len() as u64 - 1) >> exp) + 1);
+            bytes += (end - first.max(next).min(end)) << exp;
+            next = end;
+        }
+        bytes
+    }
+
+    /// Once files are removed and less than an eighth is free, releases the
+    /// content of removed files until it is a quarter: `df`, and programs that
+    /// look before they write, see the room the removal made.  Old versions
+    /// go only when a change needs the room.
+    fn release_removed(&self) -> Result<(), FsError> {
+        if !self.room.lock().removed {
+            return Ok(());
+        }
+        let mut engine = self.engine.write();
+        self.room.lock().removed = false;
+        let (used, free, held) = Self::space(&engine)?;
+        let (total, free) = (used + free + held, free + held);
+        if free < total / 8 {
+            self.commit_behind(&mut engine)?;
+            self.make_room(&mut engine, total / 4 - free, RoomOptions::default())?;
+        }
+        Ok(())
+    }
+
+    /// Bytes old versions take.
+    fn old_versions(engine: &Engine) -> u64 {
+        let s = sfs_core::inspect::space_stats(engine);
+        s.evicted_bytes.saturating_sub(s.reusable_tail_bytes)
+    }
+
+    /// Drops the old versions the retention strategy keeps no longer at `now`,
+    /// once this mount has changed something and then every hour, when many came
+    /// since the last time: the next ones take their place.  Before, a container
+    /// grew with every write for as long as it was mounted, until the disk was
+    /// full.  The strategy may keep all of the last hour, so one more look
+    /// follows when no more come.
+    fn thin_out(&self, now: i64) -> Result<(), FsError> {
+        let last = *self.thinned.lock();
+        if last.at.is_some_and(|at| at.elapsed() < THIN_OUT) || self.write_gen.load(Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        let mut engine = self.engine.write();
+        let grown = Self::old_versions(&engine) >= last.held + (last.held / 8).max(THIN_OUT_FROM);
+        // Also after an error: not again at once.
+        *self.thinned.lock() = Thinned { at: Some(Instant::now()), grown, ..last };
+        if grown || last.grown {
+            self.commit_behind(&mut engine)?;
+            self.settle_log(&mut engine)?;
+            engine.evict(now).map_err(FsError::from)?;
+            self.thinned.lock().held = Self::old_versions(&engine);
+        }
+        Ok(())
+    }
+
+    /// Test hook: the next look at the old versions, as if it were `hours`
+    /// later.
+    #[doc(hidden)]
+    pub fn debug_thin_out(&self, hours: i64) -> Result<(), FsError> {
+        self.thinned.lock().at = None;
+        self.thin_out(Self::now().0 + hours * 3600)
+    }
+
+    /// Gives back the space nothing needs any more ([`Engine::gc`] with its
+    /// defaults).  Holds the engine for the whole run: call it before the
+    /// adapter is mounted.
+    pub fn gc(&self) -> Result<sfs_core::version::store::GcReport, FsError> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        self.engine.write().gc(now, &Default::default()).map_err(FsError::from)
+    }
+
+    /// Creates the directories that containers from before v14 only have as
+    /// part of a path ([`Engine::ensure_parent_dirs`]).  For a mount that may
+    /// write; a read-only one shows them without creating them.
+    ///
+    /// Stores what a mount that crashed left in the write-ahead log first; the
+    /// files it belongs to were changed now, as far as anybody can tell.
+    pub fn ensure_parent_dirs(&self) -> Result<(), FsError> {
+        let mut engine = self.engine.write();
+        if engine.wal_mode_active() {
+            let times = engine.pending_async_units().into_iter().map(|uuid| (uuid, Self::now())).collect();
+            *self.logged.lock() = Logged { since: Some(Instant::now()), times, ..Logged::default() };
+            match self.settle_log(&mut engine).and_then(|()| engine.disable_wal().map_err(FsError::from)) {
+                // It stays in the log, where every read finds it, until there is
+                // room.
+                Ok(()) | Err(FsError::NoSpace) => {}
+                Err(e) => {
+                    return Err(FsError::Io(format!(
+                        "the write-ahead log of the last mount cannot be stored in the files: {e}; \
+                         a read-only mount shows what is in it, and `sfs salvage` copies what reads"
+                    )))
+                }
+            }
+        }
+        engine.ensure_parent_dirs().map(|_| ()).map_err(FsError::from)
+    }
+
+    // ── Write-coalescing ──────────────────────────────────────────────────────
 
     /// Account one staged mutating op against the commit window and commit the
     /// open batch if the window (op count or elapsed time) is reached.  Call
@@ -564,9 +1014,9 @@ impl FsAdapter {
         // Any engine mutation invalidates every handle's read-ahead buffer.
         self.write_gen.fetch_add(1, Ordering::Relaxed);
         let commit_now = {
-            let mut b = self.batch.lock().unwrap();
+            let mut b = self.batch.lock();
             b.ops += 1;
-            let opened = *b.since.get_or_insert_with(std::time::Instant::now);
+            let opened = *b.since.get_or_insert_with(Instant::now);
             let due = b.ops >= COMMIT_MAX_OPS || opened.elapsed() >= COMMIT_WINDOW;
             if due {
                 b.ops = 0;
@@ -582,37 +1032,229 @@ impl FsAdapter {
 
     /// Force-commit the open batch NOW (durability point: `fsync`, unmount).
     fn commit_now(&self) -> Result<(), FsError> {
-        let mut engine = self.engine.write().unwrap();
+        self.commit(&mut self.engine.write())
+    }
+
+    fn commit(&self, engine: &mut Engine) -> Result<(), FsError> {
         engine.commit_batch().map_err(FsError::from)?;
-        drop(engine);
-        let mut b = self.batch.lock().unwrap();
-        b.ops = 0;
-        b.since = None;
+        *self.batch.lock() = BatchWindow::default();
         Ok(())
+    }
+
+    /// [`Self::commit`] in the background: the next `fsync` reports a failure.
+    fn commit_behind(&self, engine: &mut Engine) -> Result<(), FsError> {
+        self.commit(engine).inspect_err(|e| {
+            eprintln!("sfs: commit failed, changes since the last commit are lost: {e}");
+            *self.lost.lock() = Some(e.to_string());
+        })
+    }
+
+    /// Puts the buffered writes of `file` into the write-ahead log, where
+    /// storing them would store much more.  Durable when it returns `true`; with
+    /// `false` everything is as before.
+    fn log_out(&self, file: &OpenFile) -> Result<bool, FsError> {
+        let small = |cache: &WbCache| cache.is_dirty() && cache.dirty_bytes() <= LOG_MAX;
+        if !small(&file.cache.read()) || self.is_removed(file.ino) {
+            return Ok(false);
+        }
+        let mut cache = file.cache.write();
+        let mut engine = self.engine.write();
+        if !small(&cache) || engine.backend().path().is_none() {
+            return Ok(false);
+        }
+        let path = self.path_of(file.ino)?;
+        let stored = engine.unit_summary(&path).map_err(FsError::from)?.size;
+        let len = cache.len().max(stored);
+        let exp = Self::fragment_exp(&engine, &path, stored, len)?;
+        let extents = cache.take_dirty_ranges().unwrap_or_default();
+        let bytes = Self::written_again(&extents, exp, len);
+        let logged = (|| {
+            let dirty: u64 = extents.iter().map(|(_, data)| data.len() as u64).sum();
+            if extents.len() > LOG_PIECES || bytes < LOG_MIN_STORED.max(LOG_GAIN * dirty) {
+                return Ok(false);
+            }
+            // The file, or its name, may be in the open batch.
+            self.commit(&mut engine)?;
+            let uuid = engine.uuid_for_path(&path).map_err(FsError::from)?;
+            let borrowed: Vec<(u64, &[u8])> = extents.iter().map(|(offset, data)| (*offset, data.as_slice())).collect();
+            // Larger fragments need all of the old content, and that once.
+            if exp.0 > 0 && exp.0 != exp.1 || !self.opens(&engine, &path, uuid, &borrowed, exp.1, stored) {
+                return Ok(false);
+            }
+            let region = if engine.wal_mode_active() { 0 } else { LOG_ROOM };
+            if self.fits(&mut engine, bytes + region, bytes, true)? != Fits::All {
+                return Ok(false);
+            }
+            self.date_content(&mut engine, &path)?;
+            engine.enable_wal().map_err(FsError::from)?;
+            // Before the engine empties a full log itself: with the times.
+            if engine.async_room() < dirty + extents.len() as u64 * Engine::ASYNC_WRITE_COST {
+                self.settle_log(&mut engine)?;
+            }
+            if let Err(e) = engine.write_async_extents(&path, &borrowed) {
+                // What could not be taken back from the log would come back
+                // over later changes with the next open.  An empty log has
+                // nothing of it.
+                self.logged.lock().since.get_or_insert_with(Instant::now);
+                self.settle_log(&mut engine).map_err(|_| FsError::from(e))?;
+                return Ok(false);
+            }
+            let mut logged = self.logged.lock();
+            logged.since.get_or_insert_with(Instant::now);
+            logged.times.extend(cache.written().map(|at| (uuid, at)));
+            let new = Self::fragments(&borrowed, exp.1).filter(|&f| logged.fragments.insert((uuid, f)));
+            logged.bytes += (new.count() as u64) << exp.1;
+            Ok(true)
+        })();
+        match logged {
+            Ok(true) => {
+                cache.set_written(None);
+                self.write_gen.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => extents.iter().for_each(|(offset, data)| cache.write(*offset, data)),
+        }
+        match logged {
+            // Without the log then, which also needs less room.
+            Err(FsError::NoSpace) => Ok(false),
+            logged => logged,
+        }
+    }
+
+    /// Whether the old content opens in the fragments of `1 << exp` bytes that
+    /// `extents` reach, and in the last one, which changes with the length: what
+    /// is in the log could not go to the file otherwise, nor could anything after
+    /// it.  Looks at each fragment once.
+    fn opens(&self, engine: &Engine, path: &str, uuid: Uuid, extents: &[(u64, &[u8])], exp: u8, stored: u64) -> bool {
+        let mut opened = self.opened.lock();
+        let last = stored.checked_sub(1).map(|at| at >> exp);
+        Self::fragments(extents, exp).filter(|f| f << exp < stored).chain(last).all(|f| {
+            let yes = opened.contains(&(uuid, exp, f)) || engine.read_at(path, f << exp, 1).is_ok();
+            if yes {
+                opened.insert((uuid, exp, f));
+            }
+            yes
+        })
+    }
+
+    /// Test hook: what is in the write-ahead log is older by `by`.
+    #[doc(hidden)]
+    pub fn debug_age_log(&self, by: Duration) {
+        let mut logged = self.logged.lock();
+        logged.since = logged.since.map(|since| since.checked_sub(by).expect("the clock reaches back that far"));
+    }
+
+    /// Stores what is in the write-ahead log in the files, with the times of the
+    /// writes.  After an error it is still there.
+    fn settle_log(&self, engine: &mut Engine) -> Result<(), FsError> {
+        let logged = self.logged.lock().clone();
+        if logged.since.is_none() {
+            return Ok(());
+        }
+        for uuid in logged.times.keys() {
+            // Another change of the metadata may have stored the time; a file
+            // without a name has nobody who asks for it.
+            if let Some(path) = engine.path_of_unit(uuid).map_err(FsError::from)? {
+                engine.begin_batch();
+                self.change_attr(engine, &path, false, |_, _| ())?;
+            }
+        }
+        self.commit(engine)?;
+        engine.checkpoint().map_err(FsError::from)?;
+        self.write_gen.fetch_add(1, Ordering::Relaxed);
+        *self.logged.lock() = Logged::default();
+        Ok(())
+    }
+
+    /// Hands buffered writes that are older than `DIRTY_EXPIRE` to the
+    /// engine and commits a batch older than its window.  [`WriteBack`] calls
+    /// this every second.  Before, only the next change committed the batch,
+    /// so the last changes before a pause stayed unsaved however long it was.
+    pub fn write_back(&self) {
+        let files: Vec<_> = self.open.lock().files.values().map(|(f, _)| Arc::clone(f)).collect();
+        let old = |t: Option<Instant>, max| t.is_some_and(|t| t.elapsed() >= max);
+        for file in files {
+            if old(file.cache.read().dirty_since(), DIRTY_EXPIRE) {
+                if let Err(e) = self.write_out(&file) {
+                    // The data stay buffered; the next flush reports the error.
+                    eprintln!("sfs: writing back inode {}: {e}", file.ino);
+                }
+            }
+        }
+        let since = self.batch.lock().since;
+        if old(since, COMMIT_WINDOW) {
+            // Reported there.
+            let _ = self.commit_behind(&mut self.engine.write());
+        }
+        let since = self.logged.lock().since;
+        if old(since, LOG_WINDOW) {
+            if let Err(e) = self.settle_log(&mut self.engine.write()) {
+                // It stays in the log, and is tried again in a second.
+                eprintln!("sfs: the write-ahead log does not go to the files: {e}");
+            }
+        }
+        if let Err(e) = self.release_removed() {
+            eprintln!("sfs: the content of removed files cannot be released: {e}");
+        }
+        if let Err(e) = self.thin_out(Self::now().0) {
+            eprintln!("sfs: old versions cannot be thinned out: {e}");
+        }
+    }
+
+    /// How long [`Self::write_back`] can wait: until the open batch is due.
+    fn until_commit(&self) -> Duration {
+        let age = self.batch.lock().since.map(|t| t.elapsed());
+        // One that is overdue could not be committed: not again at once.
+        age.and_then(|age| COMMIT_WINDOW.checked_sub(age)).unwrap_or(COMMIT_WINDOW)
     }
 
     // ── Path helpers ──────────────────────────────────────────────────────────
 
-    /// Look up the current path for `ino`.  Returns `FsError::NotFound` if not
-    /// in the `paths` map (i.e. the inode was never looked up or was forgotten).
+    /// The current path of `ino`, `NotFound` for an unknown inode.  Valid while
+    /// the caller holds the engine lock.
     fn path_of(&self, ino: u64) -> Result<String, FsError> {
-        let paths = self.paths.lock().unwrap();
-        paths
-            .get(&ino)
-            .cloned()
-            .ok_or(FsError::NotFound)
+        self.names.lock().paths.get(&ino).cloned().ok_or(FsError::NotFound)
     }
 
-    /// Clone a handle entry while holding the global table lock only briefly.
-    /// File I/O and cache work happen under the returned per-handle lock, so an
-    /// unrelated slow read cannot serialize every open file in the mount.
-    fn handle(&self, fh: u64) -> Result<Arc<Mutex<HandleState>>, FsError> {
-        self.handles
-            .lock()
-            .unwrap()
-            .get(&fh)
-            .cloned()
-            .ok_or(FsError::NotFound)
+    fn handle(&self, fh: u64) -> Result<Handle, FsError> {
+        self.open.lock().handles.get(&fh).cloned().ok_or(FsError::NotFound)
+    }
+
+    fn open_file(&self, ino: u64) -> Option<Arc<OpenFile>> {
+        self.open.lock().files.get(&ino).map(|(f, _)| Arc::clone(f))
+    }
+
+    /// Whether the last name of `ino` is removed.
+    fn is_removed(&self, ino: u64) -> bool {
+        self.path_of(ino).is_ok_and(|p| p.starts_with(REMOVED_PREFIX))
+    }
+
+    /// `uuid` lost a name: its inode gets another path, the tombstone key
+    /// while the file is open, or goes.  The caller holds the engine for
+    /// writing.  Before, the inode went with the path that was used last: an
+    /// open file could no longer be read, nor one with another name.
+    fn name_removed(&self, engine: &Engine, uuid: &Uuid) -> Result<(), FsError> {
+        let left = engine.path_of_unit(uuid).map_err(FsError::from)?;
+        let mut names = self.names.lock();
+        let Some(ino) = names.inodes.ino_of(uuid) else {
+            return Ok(());
+        };
+        match left {
+            Some(path) => {
+                names.paths.insert(ino, path);
+            }
+            None if self.open.lock().files.contains_key(&ino) => {
+                names.paths.insert(ino, removed_key(uuid));
+            }
+            None => names.forget(ino),
+        }
+        let mut room = self.room.lock();
+        (room.removed, room.nothing_left) = (true, None);
+        Ok(())
+    }
+
+    /// Whether there are entries below `path`.
+    fn has_entries(engine: &Engine, path: &str) -> Result<bool, FsError> {
+        Ok(!engine.list_dir(&Self::to_dir_prefix(path)).map_err(FsError::from)?.is_empty())
     }
 
     /// Build the child path from a parent path and a child name.
@@ -654,16 +1296,70 @@ impl FsAdapter {
         engine.read_record_at(addr).map_err(|e| FsError::Io(e.to_string()))
     }
 
-    /// Build an `FsAttr` for `path` (must be a registered Engine unit, not root).
+    /// The key of the unit that holds the metadata of `path`.
+    fn unit_key(path: &str) -> &str {
+        if path == "/" { ROOT_DIR_KEY } else { path }
+    }
+
+    /// Starts a batch that adds or removes names in the directories `parents`.
+    /// The unit of the root is created with the first change below it.
+    fn begin_names(engine: &mut Engine, parents: &[&str]) -> Result<(), FsError> {
+        engine.begin_batch();
+        if parents.contains(&"/") {
+            engine.ensure_root_dir().map_err(FsError::from)?;
+        }
+        Ok(())
+    }
+
+    /// Before this mount changes `path` for the first time: its last change so far
+    /// says how old the content is, which retention wants to know.
+    fn date_content(&self, engine: &mut Engine, path: &str) -> Result<(), FsError> {
+        let key = Self::unit_key(path);
+        if engine.content_dated(key).map_err(FsError::from)? {
+            return Ok(());
+        }
+        let changed = self.attr_for_path(engine, path)?.ctime;
+        engine.date_content(key, Some(changed).filter(|&at| at > 0)).map_err(FsError::from)
+    }
+
+    /// Starts a batch that changes the metadata of `path`; `Unsupported` for
+    /// the root when this replica cannot create its unit (it cannot sign).
+    fn begin_meta(&self, engine: &mut Engine, path: &str) -> Result<(), FsError> {
+        engine.begin_batch();
+        self.date_content(engine, path)?;
+        match path == "/" && !engine.ensure_root_dir().map_err(FsError::from)? {
+            true => Err(FsError::Unsupported),
+            false => Ok(()),
+        }
+    }
+
+    /// `attr`, for a directory with the time of the last change of its entries
+    /// if that is newer than its last change of metadata.
+    fn with_entry_times(engine: &Engine, path: &str, rec: &UnitRecord, mut attr: FsAttr) -> FsAttr {
+        let changed = engine.entries_changed(Self::unit_key(path), rec);
+        if let (FileKind::Dir, Some(at)) = (attr.kind, changed.filter(|&at| at > (attr.ctime, attr.ctime_nsec))) {
+            (attr.mtime, attr.mtime_nsec) = at;
+            (attr.ctime, attr.ctime_nsec) = at;
+        }
+        attr
+    }
+
+    /// Build an `FsAttr` for `path`.  The root of a container without
+    /// [`ROOT_DIR_KEY`] and directories without metadata belong to the default
+    /// user.
     fn attr_for_path(&self, engine: &Engine, path: &str) -> Result<FsAttr, FsError> {
-        let rec = Self::read_unit_record_for_path(engine, path)?;
+        let key = Self::unit_key(path);
+        let rec = match Self::read_unit_record_for_path(engine, key) {
+            Err(FsError::NotFound) if path == "/" => return Ok(attr_from_unit(None, 0, self.uid, self.gid)),
+            rec => rec?,
+        };
 
         // Determine kind from stream presence (not content_size).
         let has_content = rec.streams[StreamKind::Content as usize].is_some();
 
         // Compute content size from Content stream geometry.
         let content_size = if let Some(sm) = &rec.streams[StreamKind::Content as usize] {
-            let n = sm.unit_map.len();
+            let n = sm.frags.len();
             if n == 0 {
                 0u64
             } else {
@@ -673,15 +1369,17 @@ impl FsAdapter {
         } else {
             0u64
         };
+        // …and of what waits in the write-ahead log.
+        let content_size = engine.len_with_async(&rec.uuid, content_size);
 
         // Read the Meta stream bytes, if present.
         let attr = if let Some(meta_sm) = &rec.streams[StreamKind::Meta as usize] {
-            if meta_sm.unit_map.is_empty() || meta_sm.locations.is_empty() {
+            if meta_sm.frags.is_empty() {
                 attr_from_unit_kind(has_content, None, content_size, self.uid, self.gid)
             } else {
                 // Read via Engine::read_meta — the ONLY supported meta read path
-                // (P8.7b: sealed containers store nonce‖ct‖tag, not raw bytes).
-                match engine.read_meta(path).map_err(|e| FsError::Io(e.to_string()))? {
+                // (sealed containers store nonce‖ct‖tag, not raw bytes).
+                match engine.read_meta(key).map_err(|e| FsError::Io(e.to_string()))? {
                     Some(meta_buf) => {
                         attr_from_unit(Some(&meta_buf), content_size, self.uid, self.gid)
                     }
@@ -692,70 +1390,117 @@ impl FsAdapter {
             // No Meta stream → synthesise defaults, kind from stream presence.
             attr_from_unit_kind(has_content, None, content_size, self.uid, self.gid)
         };
-
-        Ok(attr)
+        // The record knows its names, so hard links are counted.  The
+        // subdirectories of a directory are not: 1 says so (as btrfs does),
+        // while 2 told programs that there are none.
+        let nlink = match &rec.binding {
+            _ if attr.kind == FileKind::Dir => 1,
+            Some(b) => b.names.len() as u32,
+            None => attr.nlink,
+        };
+        let mut attr = FsAttr { nlink, ..attr };
+        if let Some(&at) = self.logged.lock().times.get(&rec.uuid) {
+            (attr.mtime, attr.mtime_nsec) = at;
+            (attr.ctime, attr.ctime_nsec) = at;
+        }
+        Ok(Self::with_entry_times(engine, path, &rec, attr))
     }
 
-    /// Assign or retrieve the inode for a UUID, and record its path.
-    fn assign_ino(
-        inodes: &mut InodeTable,
-        paths: &mut HashMap<u64, String>,
-        uuid: Uuid,
-        path: String,
-    ) -> u64 {
-        let ino = inodes.get_or_assign(uuid);
-        paths.insert(ino, path);
-        ino
+    /// Changes the metadata of `path` by `f`; symlink target and extended
+    /// attributes stay.  Before, every chmod, chown and utimes removed the
+    /// extended attributes and with them the ACLs.  Bytes that are no
+    /// attributes (another program stored them) are replaced if `replace`,
+    /// else they stay.
+    fn change_attr(
+        &self,
+        engine: &mut Engine,
+        path: &str,
+        replace: bool,
+        f: impl FnOnce(&mut FsAttr, &mut BTreeMap<String, Vec<u8>>),
+    ) -> Result<(), FsError> {
+        let key = Self::unit_key(path);
+        let stored = engine.read_meta(key).map_err(FsError::from)?.unwrap_or_default();
+        let (symlink, mut xattrs) = match decode_meta_xattrs(&stored) {
+            Ok((_, symlink, xattrs)) => (symlink, xattrs),
+            Err(_) if replace || stored.is_empty() => Default::default(),
+            Err(_) => return Ok(()),
+        };
+        let mut attr = self.attr_for_path(engine, path)?;
+        f(&mut attr, &mut xattrs);
+        engine.write_meta(key, &encode_meta_xattrs(&attr, symlink.as_deref(), &xattrs)).map_err(FsError::from)?;
+        // The time of a write in the log is among them now.
+        if self.logged.lock().since.is_some() {
+            let uuid = engine.uuid_for_path(key).map_err(FsError::from)?;
+            self.logged.lock().times.remove(&uuid);
+        }
+        Ok(())
     }
 
-    /// Return the current Unix seconds (best-effort; 0 on error).
-    fn now_unix_secs() -> i64 {
+    /// The current time as Unix seconds and nanoseconds (0 before 1970).
+    fn now() -> (i64, u32) {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+            .unwrap_or_default()
+    }
+
+    /// The inode of a directory that is only part of a path (containers from
+    /// before v14).
+    fn ino_without_unit(&self, path: String) -> u64 {
+        let mut names = self.names.lock();
+        let known = names.paths.iter().find(|(_, p)| **p == path).map(|(ino, _)| *ino);
+        known.unwrap_or_else(|| {
+            let ino = self.next_dir_ino.fetch_add(1, Ordering::Relaxed);
+            names.paths.insert(ino, path);
+            ino
+        })
     }
 
     // ── Public FS operations ──────────────────────────────────────────────────
 
     /// Resolve `(parent_ino, name)` to an `(ino, FsAttr)` pair.
     pub fn lookup(&self, parent_ino: u64, name: &str) -> Result<LookupReply, FsError> {
-        // Step 1: resolve parent path (needs paths lock, released before engine).
-        let parent_path = self.path_of(parent_ino)?;
-        let child_path = Self::join_path(&parent_path, name);
-
-        // Step 2: resolve uuid via Engine.
-        let uuid = {
-            let engine = self.engine.read().unwrap();
-            engine.uuid_for_path(&child_path).map_err(FsError::from)?
-        };
-
-        // Step 3: assign inode (needs inodes + paths locks together).
         let ino = {
-            let mut inodes = self.inodes.lock().unwrap();
-            let mut paths = self.paths.lock().unwrap();
-            Self::assign_ino(&mut inodes, &mut paths, uuid, child_path.clone())
+            let engine = self.engine.read();
+            let path = Self::join_path(&self.path_of(parent_ino)?, name);
+            match engine.uuid_for_path(&path) {
+                Ok(uuid) => self.names.lock().assign(uuid, path),
+                Err(sfs_core::Error::NotFound(_)) if Self::has_entries(&engine, &path)? => {
+                    self.ino_without_unit(path)
+                }
+                Err(e) => return Err(e.into()),
+            }
         };
-
-        // Step 4: build attr (needs engine lock).
-        let attr = {
-            let engine = self.engine.read().unwrap();
-            self.attr_for_path(&engine, &child_path)?
-        };
-
-        Ok(LookupReply { ino, attr })
+        Ok(LookupReply { ino, attr: self.getattr(ino)? })
     }
 
     /// Return the attributes for `ino`.
     ///
-    /// `ROOT_INO` is special-cased: returns a synthesised Dir attr.
+    /// Size and
+    /// `mtime` of an open file include the writes that are still buffered.
+    /// Before, they did not: a `utimes` between write and close (`cp -a`)
+    /// reported size 0, and for the second the kernel keeps that, the file
+    /// read as empty.
     pub fn getattr(&self, ino: u64) -> Result<FsAttr, FsError> {
-        if ino == InodeTable::ROOT_INO {
-            return Ok(attr_from_unit(None, 0, self.uid, self.gid));
-        }
+        let file = self.open_file(ino);
+        let cache = file.as_ref().map(|f| f.cache.read());
+        let engine = self.engine.read();
         let path = self.path_of(ino)?;
-        let engine = self.engine.read().unwrap();
-        self.attr_for_path(&engine, &path)
+        let mut attr = match self.attr_for_path(&engine, &path) {
+            Err(FsError::NotFound) if Self::has_entries(&engine, &path)? => {
+                attr_from_unit(None, 0, self.uid, self.gid)
+            }
+            attr => attr?,
+        };
+        if let Some(cache) = cache.filter(|c| c.is_dirty()) {
+            attr.size = cache.len();
+            attr.blocks = blocks_for_size(attr.size);
+            if let Some((secs, nsec)) = cache.written() {
+                (attr.mtime, attr.mtime_nsec) = (secs, nsec);
+                (attr.ctime, attr.ctime_nsec) = (secs, nsec);
+            }
+        }
+        Ok(attr)
     }
 
     /// The value of the synthetic `user.sfs.conflict` xattr for `ino`, or `None`
@@ -773,8 +1518,8 @@ impl FsAdapter {
         if ino == InodeTable::ROOT_INO {
             return Ok(None);
         }
+        let engine = self.engine.read();
         let path = self.path_of(ino)?;
-        let engine = self.engine.read().unwrap();
         let key = path.as_bytes();
         // Directories / units with no content stream, and unregistered paths,
         // are never "conflicted": treat any such signal as "no marker".
@@ -801,8 +1546,8 @@ impl FsAdapter {
     // (attr, symlink, xattr-map), applies the change, re-encodes (v3 when any
     // xattr remains, else byte-identical v2), and writes it back through the
     // engine's meta path.  The `user.`, `security.` and `trusted.` namespaces
-    // plus the POSIX-ACL blobs (`system.posix_acl_access`/`_default`) are stored
-    // opaquely and round-trip; see `check_xattr_name` for the accepted set.
+    // are stored opaquely and round-trip; the two POSIX ACLs of `system.` are
+    // tied to the permission bits (see `crate::acl`).
 
     /// Read a unit's current `(FsAttr, symlink_target, xattr-map)` from its Meta
     /// stream.  A unit with no readable meta yields synthesised attrs and an
@@ -812,15 +1557,19 @@ impl FsAdapter {
         &self,
         engine: &Engine,
         path: &str,
-    ) -> Result<(FsAttr, Option<String>, std::collections::BTreeMap<String, Vec<u8>>), FsError> {
-        match engine.read_meta(path).map_err(|e| FsError::Io(e.to_string()))? {
-            Some(buf) => decode_meta_xattrs(&buf).map_err(FsError::from),
-            None => {
-                // No meta bytes: fall back to the attr synthesised from stream
-                // presence, with no symlink target and no xattrs.
-                let attr = self.attr_for_path(engine, path)?;
-                Ok((attr, None, std::collections::BTreeMap::new()))
+    ) -> Result<(FsAttr, Option<String>, BTreeMap<String, Vec<u8>>), FsError> {
+        let attr = self.attr_for_path(engine, path)?;
+        let stored = match engine.read_meta(Self::unit_key(path)) {
+            Err(sfs_core::Error::NotFound(_)) if path == "/" => None,
+            stored => stored.map_err(|e| FsError::Io(e.to_string()))?,
+        };
+        match stored {
+            Some(buf) if !buf.is_empty() => {
+                let (_, symlink, xattrs) = decode_meta_xattrs(&buf).map_err(FsError::from)?;
+                Ok((attr, symlink, xattrs))
             }
+            // No metadata: no symlink target and no extended attributes.
+            _ => Ok((attr, None, BTreeMap::new())),
         }
     }
 
@@ -828,17 +1577,17 @@ impl FsAdapter {
     /// stream, staged in the open write batch.
     fn store_meta_xattrs(
         &self,
+        engine: &mut Engine,
         path: &str,
         attr: &FsAttr,
         symlink: Option<&str>,
-        xattrs: &std::collections::BTreeMap<String, Vec<u8>>,
+        xattrs: &BTreeMap<String, Vec<u8>>,
     ) -> Result<(), FsError> {
         let meta_bytes = encode_meta_xattrs(attr, symlink, xattrs);
-        let mut engine = self.engine.write().unwrap();
-        engine.begin_batch();
-        engine.write_meta(path, &meta_bytes).map_err(FsError::from)?;
-        self.note_write(&mut engine)?;
-        Ok(())
+        self.room_for(engine, meta_bytes.len() as u64)?;
+        self.begin_meta(engine, path)?;
+        engine.write_meta(Self::unit_key(path), &meta_bytes).map_err(FsError::from)?;
+        self.note_write(engine)
     }
 
     /// Validate an xattr name for a mutating op.
@@ -846,18 +1595,14 @@ impl FsAdapter {
     /// `user.`, `security.` and `trusted.` are stored opaquely (the FS is not
     /// the interpreter — LSMs / capabilities own their semantics; VFS enforces
     /// the access checks, e.g. CAP_SYS_ADMIN for `trusted.`, before this).
-    /// `system.*` (POSIX ACLs) needs the `->get_acl`/`->set_acl` VFS ops for
-    /// the `acl(5)` path and is a separate step — rejected here.
+    /// Of `system.` there are the two POSIX ACLs only (see [`crate::acl`]).
     fn check_xattr_name(name: &str) -> Result<(), FsError> {
         if name.starts_with("user.")
             || name.starts_with("security.")
             || name.starts_with("trusted.")
-            // POSIX ACLs: stored opaquely in the meta stream, same blob the
-            // kernel driver reads via ->get_acl (system.posix_acl_access/default).
-            // With the FUSE_POSIX_ACL init flag the kernel routes acl(5) through
-            // these xattr ops, giving kernel<->FUSE ACL data parity.
-            || name == "system.posix_acl_access"
-            || name == "system.posix_acl_default"
+            // The value the sfs kernel driver stores and reads as well.
+            || name == acl::ACCESS
+            || name == acl::DEFAULT
         {
             Ok(())
         } else {
@@ -871,16 +1616,16 @@ impl FsAdapter {
     /// `user.sfs.conflict` attribute is served separately by the FUSE layer via
     /// [`conflict_marker`](Self::conflict_marker); this reads only stored xattrs.
     pub fn get_xattr(&self, ino: u64, name: &str) -> Result<Vec<u8>, FsError> {
+        let engine = self.engine.read();
         let path = self.path_of(ino)?;
-        let engine = self.engine.read().unwrap();
         let (_attr, _symlink, xattrs) = self.load_meta_xattrs(&engine, &path)?;
         xattrs.get(name).cloned().ok_or(FsError::NoXattr)
     }
 
     /// List the names of all stored extended attributes on `ino` (sorted).
     pub fn list_xattrs(&self, ino: u64) -> Result<Vec<String>, FsError> {
+        let engine = self.engine.read();
         let path = self.path_of(ino)?;
-        let engine = self.engine.read().unwrap();
         let (_attr, _symlink, xattrs) = self.load_meta_xattrs(&engine, &path)?;
         Ok(xattrs.into_keys().collect())
     }
@@ -889,14 +1634,41 @@ impl FsAdapter {
     ///
     /// Rejects a non-`user.` namespace (`Unsupported`) and enforces the total
     /// xattr-size ceiling ([`MAX_XATTR_TOTAL`]) → `TooBig`.
+    ///
+    /// An access ACL sets the permission bits as well; one that says no more
+    /// than these is not stored.  A value that is no ACL is `Unsupported`.
     pub fn set_xattr(&self, ino: u64, name: &str, value: &[u8]) -> Result<(), FsError> {
+        self.set_xattr_as(ino, name, value, |_| true)
+    }
+
+    /// [`Self::set_xattr`] by a caller that may give files setgid for the
+    /// groups `may_setgid` accepts: as with chmod, an access ACL set by
+    /// another one takes the bit from the file.
+    pub fn set_xattr_as(
+        &self,
+        ino: u64,
+        name: &str,
+        value: &[u8],
+        may_setgid: impl FnOnce(u32) -> bool,
+    ) -> Result<(), FsError> {
         Self::check_xattr_name(name)?;
+        let mut engine = self.engine.write();
         let path = self.path_of(ino)?;
-        let (attr, symlink, mut xattrs) = {
-            let engine = self.engine.read().unwrap();
-            self.load_meta_xattrs(&engine, &path)?
-        };
+        let (mut attr, symlink, mut xattrs) = self.load_meta_xattrs(&engine, &path)?;
         xattrs.insert(name.to_string(), value.to_vec());
+        (attr.ctime, attr.ctime_nsec) = Self::now();
+        if name == acl::ACCESS || name == acl::DEFAULT {
+            let acl = Acl::parse(value).ok_or(FsError::Unsupported)?;
+            if name == acl::ACCESS {
+                attr.mode = acl.mode(attr.mode);
+                if attr.mode & 0o2000 != 0 && !may_setgid(attr.gid) {
+                    attr.mode &= !0o2000;
+                }
+                if acl.is_minimal() {
+                    xattrs.remove(name);
+                }
+            }
+        }
 
         // Enforce the total on-disk xattr size ceiling (sum of name+value bytes).
         let total: usize = xattrs.iter().map(|(n, v)| n.len() + v.len()).sum();
@@ -904,117 +1676,102 @@ impl FsAdapter {
             return Err(FsError::TooBig);
         }
 
-        self.store_meta_xattrs(&path, &attr, symlink.as_deref(), &xattrs)
+        self.store_meta_xattrs(&mut engine, &path, &attr, symlink.as_deref(), &xattrs)
     }
 
     /// Remove extended attribute `name` from `ino`.  `Err(NoXattr)` if absent.
     pub fn remove_xattr(&self, ino: u64, name: &str) -> Result<(), FsError> {
         Self::check_xattr_name(name)?;
+        let mut engine = self.engine.write();
         let path = self.path_of(ino)?;
-        let (attr, symlink, mut xattrs) = {
-            let engine = self.engine.read().unwrap();
-            self.load_meta_xattrs(&engine, &path)?
-        };
+        let (mut attr, symlink, mut xattrs) = self.load_meta_xattrs(&engine, &path)?;
         if xattrs.remove(name).is_none() {
             return Err(FsError::NoXattr);
         }
-        self.store_meta_xattrs(&path, &attr, symlink.as_deref(), &xattrs)
+        (attr.ctime, attr.ctime_nsec) = Self::now();
+        self.store_meta_xattrs(&mut engine, &path, &attr, symlink.as_deref(), &xattrs)
     }
 
     /// List the immediate children of `ino`.
     pub fn readdir(&self, ino: u64) -> Result<Vec<DirItem>, FsError> {
+        let engine = self.engine.read();
         let path = self.path_of(ino)?;
-        let prefix = Self::to_dir_prefix(&path);
-
-        // List immediate children via Engine.
-        let entries = {
-            let engine = self.engine.read().unwrap();
-            engine.list_dir(&prefix).map_err(FsError::from)?
-        };
+        let entries = engine.list_dir(&Self::to_dir_prefix(&path)).map_err(FsError::from)?;
 
         let mut items = Vec::with_capacity(entries.len());
-
         for entry in entries {
             let child_path = Self::join_path(&path, &entry.name);
-
-            // Assign an inode for this child.
-            let child_ino = if let Some(uuid) = entry.uuid {
-                let mut inodes = self.inodes.lock().unwrap();
-                let mut paths = self.paths.lock().unwrap();
-                Self::assign_ino(&mut inodes, &mut paths, uuid, child_path)
-            } else {
-                let mut paths_guard = self.paths.lock().unwrap();
-                let existing_ino = paths_guard
-                    .iter()
-                    .find(|(_, p)| *p == &child_path)
-                    .map(|(ino, _)| *ino);
-                if let Some(ino) = existing_ino {
-                    ino
-                } else {
-                    let ino = self.next_dir_ino.fetch_add(1, Ordering::Relaxed);
-                    paths_guard.insert(ino, child_path);
-                    ino
-                }
+            let child_ino = match entry.uuid {
+                Some(uuid) => self.names.lock().assign(uuid, child_path.clone()),
+                None => self.ino_without_unit(child_path.clone()),
             };
-
             let kind = if entry.is_dir {
                 FileKind::Dir
             } else {
-                FileKind::File
+                // Before, a symlink was listed as a file: `find -type l` and
+                // every tool that trusts the listing did not see it.
+                let known = self.names.lock().symlinks.get(&child_ino).copied();
+                let symlink = known.unwrap_or_else(|| {
+                    let symlink = matches!(
+                        self.attr_for_path(&engine, &child_path),
+                        Ok(FsAttr { kind: FileKind::Symlink, .. })
+                    );
+                    self.names.lock().symlinks.insert(child_ino, symlink);
+                    symlink
+                });
+                if symlink { FileKind::Symlink } else { FileKind::File }
             };
-
-            items.push(DirItem {
-                name: entry.name,
-                ino: child_ino,
-                kind,
-            });
+            items.push(DirItem { name: entry.name, ino: child_ino, kind });
         }
-
         Ok(items)
     }
 
     /// Open `ino` for reading/writing.
     ///
-    /// Returns a file-handle ID (`fh`).  The fh is backed by a `WbCache`
-    /// initialised with the current file length so `read_through` knows the
-    /// logical size.  Base content is NOT read at open time; it is fetched
-    /// lazily by `read_through` closures when needed.
+    /// Returns a file-handle ID (`fh`).  Content is not read here;
+    /// `read_through` fetches it when needed.
     ///
     /// Named `open_fh` to avoid collision with `FsAdapter::open(container, …)`.
     pub fn open_fh(&self, ino: u64, _read: bool, _write: bool) -> Result<u64, FsError> {
-        let path = self.path_of(ino)?;
-
-        // Read only the current file size (not the full content) to seed the cache.
-        let base_len = {
-            let engine = self.engine.read().unwrap();
-            let attr = self.attr_for_path(&engine, &path)?;
-            attr.size
-        };
-
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        let mut handles = self.handles.lock().unwrap();
-        handles.insert(
-            fh,
-            Arc::new(Mutex::new(HandleState {
-                ino,
-                cache: WbCache::new(base_len),
-                readahead: None,
-                seq_next: 0,
-            })),
-        );
+        // `name_removed` needs the engine for writing: the file keeps its path
+        // until the handle is in the table.
+        let engine = self.engine.read();
+        let path = self.path_of(ino)?;
+        let size = self.attr_for_path(&engine, &path)?.size;
+        let names = self.names.lock();
+        if !names.paths.contains_key(&ino) {
+            return Err(FsError::NotFound); // the last handle of a removed file just closed
+        }
+        let mut open = self.open.lock();
+        let entry = open.files.entry(ino).or_insert_with(|| {
+            (Arc::new(OpenFile { ino, cache: RwLock::new(WbCache::new(size)) }), 0)
+        });
+        entry.1 += 1;
+        let file = Arc::clone(&entry.0);
+        open.handles.insert(fh, Handle { file, read: Arc::default() });
         Ok(fh)
     }
 
-    /// Buffer a write at `(fh, offset, data)` into the handle's `WbCache`.
-    ///
-    /// Does NOT touch the engine.  The write is coalesced with all prior writes
-    /// on this handle; ONE `engine.write` is issued on flush/fsync/release.
+    /// Buffer a write at `(fh, offset, data)`; the engine gets it with the next
+    /// flush, or now when `DIRTY_MAX` is reached.
     ///
     /// Returns the number of bytes written (always `data.len()` on success).
     pub fn write(&self, fh: u64, offset: u64, data: &[u8]) -> Result<u32, FsError> {
-        let handle = self.handle(fh)?;
-        let mut state = handle.lock().unwrap();
-        state.cache.write(offset, data);
+        // Here and not when the cache is written out: nobody hears of it then.
+        if offset.saturating_add(data.len() as u64) > sfs_core::version::store::MAX_UNIT_SIZE {
+            return Err(FsError::FileTooLarge);
+        }
+        let file = self.handle(fh)?.file;
+        let full = {
+            let mut cache = file.cache.write();
+            cache.write(offset, data);
+            cache.set_written(Some(Self::now()));
+            cache.dirty_bytes() >= DIRTY_MAX
+        };
+        if full {
+            self.write_out(&file)?;
+        }
         Ok(data.len() as u32)
     }
 
@@ -1025,13 +1782,9 @@ impl FsAdapter {
     /// written) are fetched lazily from the engine.  This satisfies
     /// read-after-write consistency within a single open handle.
     pub fn read_through(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, FsError> {
-        let t0 = if self.stats_on { Some(std::time::Instant::now()) } else { None };
-        // Clone the table entry, read the inode, then resolve the path without
-        // retaining either handle lock.  Only this handle is serialized during
-        // the actual cache/engine read; other file handles remain independent.
+        let t0 = if self.stats_on { Some(Instant::now()) } else { None };
+        // Only this handle is serialized during the read; others go on.
         let handle = self.handle(fh)?;
-        let ino = handle.lock().unwrap().ino;
-        let path = self.path_of(ino)?;
 
         // On a sequential committed-base miss, fetch a large window in ONE
         // engine.read_at so the next FUSE reads are served from memory.  Random
@@ -1040,18 +1793,19 @@ impl FsAdapter {
 
         let cur_gen = self.write_gen.load(Ordering::Relaxed);
         let use_ra = self.use_readahead;
-        let mut state = handle.lock().unwrap();
-        // Split borrow: WbCache and the read-ahead buffer are sibling fields.
-        let HandleState { cache, readahead, seq_next, .. } = &mut *state;
+        let mut state = handle.read.lock();
+        let ReadState { readahead, seq_next } = &mut *state;
         let seq_prev = *seq_next;   // copy: the closure borrows `readahead`, not this
-        let engine = self.engine.read().unwrap();
+        let cache = handle.file.cache.read();
+        let engine = self.engine.read();
+        let path = self.path_of(handle.file.ino)?;
         if let Some(t0) = t0 {
             self.st_ns_lock
                 .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         let result = cache.read_through(offset, size, |base_off, base_len| -> Result<Vec<u8>, FsError> {
             if !use_ra {
-                let te = if self.stats_on { Some(std::time::Instant::now()) } else { None };
+                let te = if self.stats_on { Some(Instant::now()) } else { None };
                 let r = engine
                     .read_at(&path, base_off, base_len)
                     .map_err(FsError::from)?;
@@ -1080,9 +1834,11 @@ impl FsAdapter {
             self.st_ra_miss.fetch_add(1, Ordering::Relaxed);
             let seq = base_off == seq_prev;
             let want = if seq { (base_len as u64).max(READAHEAD) as usize } else { base_len };
-            let te = if self.stats_on { Some(std::time::Instant::now()) } else { None };
+            let te = if self.stats_on { Some(Instant::now()) } else { None };
+            // What nobody asked for yet may not open.
             let big = engine
                 .read_at(&path, base_off, want)
+                .or_else(|_| engine.read_at(&path, base_off, base_len))
                 .map_err(FsError::from)?;
             if let Some(te) = te {
                 self.st_ns_engine
@@ -1125,65 +1881,124 @@ impl FsAdapter {
         Ok(result)
     }
 
-    /// Flush the write-back cache for `fh` to the engine.
+    /// Hands the buffered writes of the file to the engine (close).
     ///
-    /// Uses dirty-range buffering: only the modified byte extents are written.
-    /// Each extent becomes one `engine.write(path, offset, &data)` call — no
-    /// whole-file rewrite.  If the handle is not dirty, this is a no-op.
-    ///
-    /// # Locking order
-    ///
-    /// The handle-table mutex is released after cloning the entry.  The inode is
-    /// then read under the per-handle lock, the path is resolved without that
-    /// lock, and only the selected handle is locked while dirty extents are
-    /// removed.
+    /// Only the modified byte ranges are written.  A removed file keeps them
+    /// in RAM: it is gone with its last handle.
     pub fn flush(&self, fh: u64) -> Result<(), FsError> {
-        // Step 1: clone the table entry and read its inode.
-        let handle = self.handle(fh)?;
-        let ino = handle.lock().unwrap().ino;
-
-        // Step 2: resolve ino → path.
-        let path = self.path_of(ino)?;
-
-        // Step 3: take dirty extents from the cache.
-        let dirty_ranges = handle.lock().unwrap().cache.take_dirty_ranges();
-
-        // Step 4: write each dirty extent to the engine (engine lock, acquired last).
-        if let Some(extents) = dirty_ranges {
-            let mut engine = self.engine.write().unwrap();
-            // Stage into the open write batch (P8.10): flush = close, which under
-            // option-A is NOT a durability point — the batch commits on the
-            // window / fsync / unmount.  begin_batch is idempotent.
-            engine.begin_batch();
-
-            // Compute the highest byte offset across all extents.
-            let max_end = extents
-                .iter()
-                .map(|(offset, data)| offset + data.len() as u64)
-                .max()
-                .unwrap_or(0);
-
-            // If the extents reach past the current on-disk size (e.g. a seek-write
-            // that creates a gap), extend the file first.  This backs the gap with
-            // sparse HOLE fragments so the subsequent per-extent writes succeed.
-            // Without this, the second write in a non-adjacent pair errors with
-            // "gap write unsupported: call extend() first".
-            let current_size = engine
-                .unit_summary(&path)
-                .map_err(FsError::from)?
-                .size;
-            if max_end > current_size {
-                engine.extend(&path, max_end).map_err(FsError::from)?;
-            }
-
-            for (offset, data) in extents {
-                if !data.is_empty() {
-                    engine.write(&path, offset, &data).map_err(FsError::from)?;
-                }
-            }
-            self.note_write(&mut engine)?;
+        let file = self.handle(fh)?.file;
+        if self.is_removed(file.ino) {
+            return Ok(());
         }
-        Ok(())
+        self.write_out(&file)
+    }
+
+    /// Writes the buffered data of `file` to the engine and sets `mtime`.  On
+    /// an error they stay buffered, for the next attempt; where the old content
+    /// of a fragment does not open, only what was written to that one.
+    fn write_out(&self, file: &OpenFile) -> Result<(), FsError> {
+        if !file.cache.read().is_dirty() {
+            return Ok(());
+        }
+        let mut cache = file.cache.write();
+        let mut engine = self.engine.write();
+        let path = self.path_of(file.ino)?;
+        let extents = cache.take_dirty_ranges().unwrap_or_default();
+        let written = cache.written();
+        let stored = engine.unit_summary(&path).map_err(FsError::from)?.size;
+        let len = cache.len().max(stored);
+        let res = Self::fragment_exp(&engine, &path, stored, len).and_then(|exp| {
+            let bytes = Self::written_again(&extents, exp, len);
+            let old = bytes.min(stored.next_multiple_of(MAX_FRAGMENT));
+            match self.fits(&mut engine, bytes, old, true)? {
+                Fits::Nothing => Err(FsError::NoSpace),
+                fits => self.replace(&mut engine, fits, bytes, |e| self.write_extents(e, &path, &extents, exp.1, written)),
+            }
+        });
+        let (again, res) = match res {
+            Ok(None) => {
+                cache.set_written(None);
+                return Ok(());
+            }
+            Ok(Some(rest)) => (rest.extents, rest.why),
+            Err(e) => (extents, e),
+        };
+        again.iter().for_each(|(offset, data)| cache.write(*offset, data));
+        Err(res)
+    }
+
+    fn write_extents(
+        &self,
+        engine: &mut Engine,
+        path: &str,
+        extents: &[(u64, Vec<u8>)],
+        exp: u8,
+        written: Option<(i64, u32)>,
+    ) -> Result<Option<Unwritten>, FsError> {
+        // Stage into the open write batch: flush = close, which under
+        // option-A is NOT a durability point — the batch commits on the
+        // window / fsync / unmount.  begin_batch is idempotent.
+        engine.begin_batch();
+        self.date_content(engine, path)?;
+
+        // The extents come sorted by offset and do not overlap (WbCache
+        // keeps them in a BTreeMap, coalesced).  An extent that starts past
+        // the current size (a seek-write that leaves a gap) needs `extend`
+        // to its offset first: `Engine::write` refuses gap writes.  Only a
+        // real gap pays for it — `extend` seals the new last fragment under
+        // a fresh version, so extending to the end of every flush
+        // would write one fragment that the next write replaces at once.
+        //
+        // The engine stores whole fragments.  Extents that meet in one go to
+        // it as one, with what the file holds between them: before, 200 writes
+        // of 4 KiB all over a file of 64 MiB stored 850 MiB, its 16 fragments
+        // again for each of them.
+        let mut size = engine.unit_summary(path).map_err(FsError::from)?.size;
+        let mut rest = extents.iter().filter(|(_, data)| !data.is_empty()).peekable();
+        let mut unwritten = None;
+        while let Some((offset, data)) = rest.next() {
+            let mut data = Cow::Borrowed(data.as_slice());
+            while let Some((next, more)) = rest.peek() {
+                let end = offset + data.len() as u64;
+                if (end - 1) >> exp != next >> exp || data.len() >= JOIN_MAX {
+                    break;
+                }
+                let gap = (next - end) as usize;
+                let between = if end < size { engine.read_at(path, end, gap) } else { Ok(Vec::new()) };
+                // If it does not open, the write below reports that.
+                let Ok(mut between) = between else { break };
+                between.resize(gap, 0);
+                data.to_mut().extend_from_slice(&between);
+                data.to_mut().extend_from_slice(more);
+                rest.next();
+            }
+            let room = if *offset > size { engine.extend(path, *offset) } else { Ok(()) };
+            match room.and_then(|()| engine.write(path, *offset, &data)).map_err(FsError::from) {
+                Ok(()) => size = size.max(offset + data.len() as u64),
+                Err(why @ FsError::Io(_)) => {
+                    let unwritten = unwritten.get_or_insert(Unwritten { why, extents: Vec::new() });
+                    let cut = engine.content_fragsize_exp(path).unwrap_or(exp);
+                    for (at, piece) in pieces(*offset, &data, cut) {
+                        match engine.write(path, at, piece).map_err(FsError::from) {
+                            Ok(()) => size = size.max(at + piece.len() as u64),
+                            Err(FsError::NoSpace) => return Err(FsError::NoSpace),
+                            Err(_) => unwritten.extents.push((at, piece.to_vec())),
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // Before, a write left `mtime` as it was: make, rsync and backups
+        // did not see the change.
+        if let Some((secs, nsec)) = written {
+            self.change_attr(engine, path, false, |attr, _| {
+                (attr.mtime, attr.mtime_nsec) = (secs, nsec);
+                (attr.ctime, attr.ctime_nsec) = (secs, nsec);
+            })?;
+        }
+        self.note_write(engine)?;
+        Ok(unwritten)
     }
 
     /// Return the current logical file size for `fh` from the write-back cache.
@@ -1192,41 +2007,62 @@ impl FsAdapter {
     /// size without flushing to the engine — the cache tracks `len` after each
     /// `write(offset, data)` call.
     pub fn fh_size(&self, fh: u64) -> Result<u64, FsError> {
-        let handle = self.handle(fh)?;
-        let state = handle.lock().unwrap();
-        Ok(state.cache.len())
+        let file = self.handle(fh)?.file;
+        let len = file.cache.read().len();
+        Ok(len)
     }
 
-    /// FUSE `fsync` → **the** durability point (P8.9c + P8.10).
+    /// FUSE `fsync` → **the** durability point.
     ///
     /// Under option-A close-batching, `flush`/`close` only STAGE into the open
     /// write batch; `fsync` is the explicit POSIX durability request, so it
     /// stages this handle's data and then force-commits the whole open batch:
-    /// ONE `sync_all` + header commit makes everything durable.  After `fsync`
-    /// returns, the data survives a crash (`fsync_is_durable_without_release`);
+    /// ONE `sync_all` + header commit makes everything durable.  A little data
+    /// in a large file goes to the write-ahead log instead (`log_out`).  After
+    /// `fsync` returns, the data survives a crash (`fsync_is_durable_without_release`);
     /// writes since the last commit that were NEVER fsync'd may be lost on a
     /// crash — POSIX-legal, and the price of build-tree speed (2000 files/s vs
     /// 20).  Container integrity is never at risk either way.
     pub fn fsync(&self, fh: u64) -> Result<(), FsError> {
-        self.flush(fh)?;
-        self.commit_now()
+        let file = self.handle(fh)?.file;
+        if !self.log_out(&file)? {
+            let written = self.write_out(&file);
+            self.commit_now()?;
+            written?;
+        }
+        match self.lost.lock().take() {
+            Some(e) => Err(FsError::Io(format!("an earlier commit failed: {e}"))),
+            None => Ok(()),
+        }
     }
 
-    /// Flush and drop the open handle.
-    ///
-    /// After `release`, the `fh` is invalid; further `write`/`read_through`
-    /// calls with it will return `FsError::NotFound`.
     /// TEST/DIAGNOSTIC: the content stream's fragment-size exponent for `path`.
     pub fn debug_content_fragsize_exp(&self, path: &str) -> Result<u8, FsError> {
-        let engine = self.engine.read().unwrap();
+        let engine = self.engine.read();
         engine.content_fragsize_exp(path).map_err(FsError::from)
     }
 
+    /// Flush and drop the open handle, also when the flush fails.
+    ///
+    /// After `release`, the `fh` is invalid; further `write`/`read_through`
+    /// calls with it will return `FsError::NotFound`.
     pub fn release(&self, fh: u64) -> Result<(), FsError> {
-        self.flush(fh)?;
-        let mut handles = self.handles.lock().unwrap();
-        handles.remove(&fh);
-        Ok(())
+        let flushed = self.flush(fh);
+        let mut names = self.names.lock();
+        let mut open = self.open.lock();
+        let ino = open.handles.remove(&fh).ok_or(FsError::NotFound)?.file.ino;
+        if let Some((_, handles)) = open.files.get_mut(&ino) {
+            *handles -= 1;
+            if *handles == 0 {
+                open.files.remove(&ino);
+                if names.paths.get(&ino).is_some_and(|p| p.starts_with(REMOVED_PREFIX)) {
+                    names.forget(ino);
+                    let mut room = self.room.lock();
+                    (room.removed, room.nothing_left) = (true, None);
+                }
+            }
+        }
+        flushed
     }
 
     /// Read up to `size` bytes from `ino` starting at `offset`.
@@ -1234,248 +2070,194 @@ impl FsAdapter {
     /// Reads from the committed engine content (not the WbCache).
     /// Use `read_through` for read-after-write within an open handle.
     pub fn read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, FsError> {
+        let engine = self.engine.read();
         let path = self.path_of(ino)?;
-        let engine = self.engine.read().unwrap();
         engine
             .read_at(&path, offset, size as usize)
             .map_err(FsError::from)
     }
 
-    // ── Write operations (T5) ─────────────────────────────────────────────────
+    // ── Write operations ──────────────────────────────────────────────────────
 
-    /// Create a regular file at `(parent_ino, name)` with `mode`.
+    /// Creates the entry `(parent_ino, name)` with `content` and the owner
+    /// `owner` (user, group).
     ///
-    /// 1. Builds the child path from `parent_ino → parent_path + name`.
-    /// 2. Calls `engine.create_unit(child_path)` to register a new content unit.
-    /// 3. Writes an initial meta stream (mode, uid/gid, timestamps via `encode_meta`).
-    /// 4. Assigns an inode and records the path.
-    /// 5. Returns `LookupReply { ino, attr }`.
+    /// As on other Linux file systems, a directory with setgid passes its
+    /// group on (and to directories setgid too), and one with a default ACL
+    /// passes that on; `umask` counts only without a default ACL.
+    fn create_entry(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        (kind, mode, umask): (FileKind, u32, u32),
+        content: &[u8],
+        (uid, gid): (u32, u32),
+    ) -> Result<LookupReply, FsError> {
+        let (now, nsec) = Self::now();
+        let mut attr = FsAttr {
+            size: content.len() as u64,
+            blocks: 0,
+            mode,
+            uid,
+            gid,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            kind,
+            nlink: 1,
+            atime_nsec: nsec,
+            mtime_nsec: nsec,
+            ctime_nsec: nsec,
+        };
+        let ino = {
+            let mut engine = self.engine.write();
+            let parent = self.path_of(parent_ino)?;
+            let path = Self::join_path(&parent, name);
+            if engine.uuid_for_path(&path).is_ok() {
+                return Err(FsError::Exists);
+            }
+            self.room_for(&mut engine, content.len() as u64)?;
+            // A directory that only the paths of its entries name has no
+            // attributes.
+            let mut inherited = BTreeMap::new();
+            if engine.uuid_for_path(Self::unit_key(&parent)).is_ok() {
+                let (dir, _, xattrs) = self.load_meta_xattrs(&engine, &parent)?;
+                if dir.mode & 0o2000 != 0 {
+                    attr.gid = dir.gid;
+                    if kind == FileKind::Dir {
+                        attr.mode |= 0o2000;
+                    }
+                }
+                inherited = xattrs;
+            }
+            let mut xattrs = BTreeMap::new();
+            if kind != FileKind::Symlink {
+                match inherited.remove(acl::DEFAULT) {
+                    Some(value) => {
+                        let mut acl = Acl::parse(&value)
+                            .ok_or_else(|| FsError::Io(format!("{parent}: invalid default ACL")))?;
+                        attr.mode = acl.inherit(attr.mode);
+                        if !acl.is_minimal() {
+                            xattrs.insert(acl::ACCESS.to_string(), acl.encode());
+                        }
+                        if kind == FileKind::Dir {
+                            xattrs.insert(acl::DEFAULT.to_string(), value);
+                        }
+                    }
+                    None => attr.mode &= !(umask & 0o777),
+                }
+            }
+            let meta = encode_meta_xattrs(&attr, None, &xattrs);
+            Self::begin_names(&mut engine, &[&parent])?;
+            let uuid = match kind {
+                FileKind::Dir => engine.mkdir_with_meta(&path, &meta),
+                _ => engine.create_unit_with_meta(&path, &meta),
+            }
+            .map_err(FsError::from)?;
+            if !content.is_empty() {
+                engine.write(&path, 0, content).map_err(FsError::from)?;
+            }
+            self.note_write(&mut engine)?;
+            self.names.lock().assign(uuid, path)
+        };
+        Ok(LookupReply { ino, attr: self.getattr(ino)? })
+    }
+
+    /// Create a regular file at `(parent_ino, name)` with `mode`, owned by the
+    /// default user.
     ///
     /// Named `create_file` (not `create`) to avoid collision with the static
-    /// constructor `FsAdapter::create(container, uid, gid)` (Rust E0592).
-    pub fn create_file(
+    /// constructor `FsAdapter::create(container, uid, gid)`.
+    pub fn create_file(&self, parent_ino: u64, name: &str, mode: u32) -> Result<LookupReply, FsError> {
+        self.create_file_as(parent_ino, name, (mode, 0), (self.uid, self.gid))
+    }
+
+    /// [`Self::create_file`] with a umask, owned by `owner` (user, group).
+    pub fn create_file_as(
         &self,
         parent_ino: u64,
         name: &str,
-        mode: u32,
+        (mode, umask): (u32, u32),
+        owner: (u32, u32),
     ) -> Result<LookupReply, FsError> {
-        let parent_path = self.path_of(parent_ino)?;
-        let child_path = Self::join_path(&parent_path, name);
-
-        let now = Self::now_unix_secs();
-        let attr = FsAttr {
-            size: 0,
-            blocks: 0,
-            mode: 0o100_000 | (mode & 0o7777),
-            uid: self.uid,
-            gid: self.gid,
-            atime: now,
-            mtime: now,
-            ctime: now,
-            kind: FileKind::File,
-            nlink: 1,
-            atime_nsec: 0,
-            mtime_nsec: 0,
-            ctime_nsec: 0,
-        };
-        let meta_bytes = encode_meta(&attr, None);
-
-        let uuid = {
-            let mut engine = self.engine.write().unwrap();
-            if engine.uuid_for_path(&child_path).is_ok() {
-                return Err(FsError::Exists);
-            }
-            engine.begin_batch();
-            let uuid = engine
-                .create_unit_with_meta(&child_path, &meta_bytes)
-                .map_err(FsError::from)?;
-            self.note_write(&mut engine)?;
-            uuid
-        };
-
-        let ino = {
-            let mut inodes = self.inodes.lock().unwrap();
-            let mut paths = self.paths.lock().unwrap();
-            Self::assign_ino(&mut inodes, &mut paths, uuid, child_path.clone())
-        };
-
-        // Re-read the attr from engine to ensure consistency.
-        let attr_out = {
-            let engine = self.engine.read().unwrap();
-            self.attr_for_path(&engine, &child_path)?
-        };
-
-        Ok(LookupReply { ino, attr: attr_out })
+        let mode = 0o100_000 | (mode & 0o7777);
+        self.create_entry(parent_ino, name, (FileKind::File, mode, umask), b"", owner)
     }
 
-    /// Create a directory at `(parent_ino, name)` with `mode`.
-    ///
-    /// Calls `engine.mkdir(child_path)` (meta-only unit) and writes an initial
-    /// meta stream.
-    pub fn mkdir(
+    /// Create a directory at `(parent_ino, name)` with `mode`, owned by the
+    /// default user.
+    pub fn mkdir(&self, parent_ino: u64, name: &str, mode: u32) -> Result<LookupReply, FsError> {
+        self.mkdir_as(parent_ino, name, (mode, 0), (self.uid, self.gid))
+    }
+
+    /// [`Self::mkdir`] with a umask, owned by `owner` (user, group).
+    pub fn mkdir_as(
         &self,
         parent_ino: u64,
         name: &str,
-        mode: u32,
+        (mode, umask): (u32, u32),
+        owner: (u32, u32),
     ) -> Result<LookupReply, FsError> {
-        let parent_path = self.path_of(parent_ino)?;
-        let child_path = Self::join_path(&parent_path, name);
-
-        let now = Self::now_unix_secs();
-        let attr = FsAttr {
-            size: 0,
-            blocks: 0,
-            mode: 0o040_000 | (mode & 0o7777),
-            uid: self.uid,
-            gid: self.gid,
-            atime: now,
-            mtime: now,
-            ctime: now,
-            kind: FileKind::Dir,
-            nlink: 2,
-            atime_nsec: 0,
-            mtime_nsec: 0,
-            ctime_nsec: 0,
-        };
-        let meta_bytes = encode_meta(&attr, None);
-
-        let uuid = {
-            let mut engine = self.engine.write().unwrap();
-            if engine.uuid_for_path(&child_path).is_ok() {
-                return Err(FsError::Exists);
-            }
-            engine.begin_batch();
-            let uuid = engine
-                .mkdir_with_meta(&child_path, &meta_bytes)
-                .map_err(FsError::from)?;
-            self.note_write(&mut engine)?;
-            uuid
-        };
-
-        let ino = {
-            let mut inodes = self.inodes.lock().unwrap();
-            let mut paths = self.paths.lock().unwrap();
-            Self::assign_ino(&mut inodes, &mut paths, uuid, child_path.clone())
-        };
-
-        let attr_out = {
-            let engine = self.engine.read().unwrap();
-            self.attr_for_path(&engine, &child_path)?
-        };
-
-        Ok(LookupReply { ino, attr: attr_out })
+        let mode = 0o040_000 | (mode & 0o7777);
+        self.create_entry(parent_ino, name, (FileKind::Dir, mode, umask), b"", owner)
     }
 
-    /// Create a symbolic link at `(parent_ino, name)` pointing at `target`.
+    /// Create a symbolic link at `(parent_ino, name)` pointing at `target`,
+    /// owned by the default user.
+    pub fn symlink(&self, parent_ino: u64, name: &str, target: &str) -> Result<LookupReply, FsError> {
+        self.symlink_as(parent_ino, name, target, (self.uid, self.gid))
+    }
+
+    /// [`Self::symlink`] owned by `owner` (user, group).
     ///
-    /// The link is a unit whose metadata stream records `FileKind::Symlink` and
-    /// the target string; per POSIX the link's `size` is the byte length of the
-    /// target.  `target` is stored verbatim (not resolved).
-    pub fn symlink(
+    /// The target is stored as the unit's CONTENT — a symlink's content IS its
+    /// target (POSIX), which makes `size` come out equal to the target length
+    /// via the normal content-geometry computation and lets `readlink` read it
+    /// back through the ordinary (cipher-aware) read path.  The metadata only
+    /// marks the kind.  `target` is stored verbatim (not resolved).
+    pub fn symlink_as(
         &self,
         parent_ino: u64,
         name: &str,
         target: &str,
+        owner: (u32, u32),
     ) -> Result<LookupReply, FsError> {
-        let parent_path = self.path_of(parent_ino)?;
-        let child_path = Self::join_path(&parent_path, name);
-
-        let now = Self::now_unix_secs();
-        let attr = FsAttr {
-            size: target.len() as u64,
-            blocks: 0,
-            mode: 0o120_000 | 0o777, // S_IFLNK | rwxrwxrwx (symlink perms are ignored)
-            uid: self.uid,
-            gid: self.gid,
-            atime: now,
-            mtime: now,
-            ctime: now,
-            kind: FileKind::Symlink,
-            nlink: 1,
-            atime_nsec: 0,
-            mtime_nsec: 0,
-            ctime_nsec: 0,
-        };
-        // The symlink target is stored as the unit's CONTENT — a symlink's
-        // content IS its target (POSIX), which makes `size` come out equal to the
-        // target length via the normal content-geometry computation and lets
-        // `readlink` read it back through the ordinary (cipher-aware) read path.
-        // The metadata only marks the kind.
-        let meta_bytes = encode_meta(&attr, None);
-
-        let uuid = {
-            let mut engine = self.engine.write().unwrap();
-            if engine.uuid_for_path(&child_path).is_ok() {
-                return Err(FsError::Exists);
-            }
-            engine.begin_batch();
-            let uuid = engine
-                .create_unit_with_meta(&child_path, &meta_bytes)
-                .map_err(FsError::from)?;
-            engine
-                .write(&child_path, 0, target.as_bytes())
-                .map_err(FsError::from)?;
-            self.note_write(&mut engine)?;
-            uuid
-        };
-
-        let ino = {
-            let mut inodes = self.inodes.lock().unwrap();
-            let mut paths = self.paths.lock().unwrap();
-            Self::assign_ino(&mut inodes, &mut paths, uuid, child_path.clone())
-        };
-
-        let attr_out = {
-            let engine = self.engine.read().unwrap();
-            self.attr_for_path(&engine, &child_path)?
-        };
-
-        Ok(LookupReply { ino, attr: attr_out })
+        // S_IFLNK | rwxrwxrwx (symlink perms are ignored)
+        self.create_entry(parent_ino, name, (FileKind::Symlink, 0o120_777, 0), target.as_bytes(), owner)
     }
 
     /// Create a **hardlink** to the unit at `source_ino` under
-    /// `(newparent_ino, newname)` (P8.9a — D-13 aliases).
+    /// `(newparent_ino, newname)` (D-13 aliases).
     ///
     /// Returns the SAME inode as the source (POSIX: one inode, two names) —
     /// the uuid↔ino table guarantees this for free, because both paths
     /// resolve to one uuid.
-    ///
-    /// # Documented limits
-    /// - `nlink` stays 1 in `getattr` (an honest count would be an O(keys)
-    ///   catalog scan per stat).
-    /// - The internal ino→path cache holds ONE current path per inode (the
-    ///   most recently used name).  Unlinking that cached name while the other
-    ///   name is alive makes ino-based access fail until the surviving name is
-    ///   looked up again — a lookup refreshes the mapping.
     pub fn link(
         &self,
         source_ino: u64,
         newparent_ino: u64,
         newname: &str,
     ) -> Result<LookupReply, FsError> {
-        let source_path = self.path_of(source_ino)?;
-        let parent_path = self.path_of(newparent_ino)?;
-        let new_path = Self::join_path(&parent_path, newname);
-
-        let uuid = {
-            let mut engine = self.engine.write().unwrap();
-            engine.link(&source_path, &new_path).map_err(FsError::from)?;
-            engine.uuid_for_path(&new_path).map_err(FsError::from)?
-        };
-
-        // Same uuid → same ino (the whole point of a hardlink).
         let ino = {
-            let mut inodes = self.inodes.lock().unwrap();
-            let mut paths = self.paths.lock().unwrap();
-            Self::assign_ino(&mut inodes, &mut paths, uuid, new_path.clone())
+            let mut engine = self.engine.write();
+            let source_path = self.path_of(source_ino)?;
+            let parent = self.path_of(newparent_ino)?;
+            let new_path = Self::join_path(&parent, newname);
+            if source_path.starts_with(REMOVED_PREFIX) {
+                return Err(FsError::NotFound); // link(2): ENOENT without a name left
+            }
+            if engine.uuid_for_path(&new_path).is_ok() {
+                return Err(FsError::Exists);
+            }
+            self.room_for(&mut engine, 0)?;
+            Self::begin_names(&mut engine, &[&parent])?;
+            engine.link(&source_path, &new_path).map_err(FsError::from)?;
+            let uuid = engine.uuid_for_path(&new_path).map_err(FsError::from)?;
+            self.note_write(&mut engine)?;
+            self.names.lock().assign(uuid, new_path)
         };
         debug_assert_eq!(ino, source_ino, "hardlink must share the source inode");
-
-        let attr = {
-            let engine = self.engine.read().unwrap();
-            self.attr_for_path(&engine, &new_path)?
-        };
-        Ok(LookupReply { ino, attr })
+        Ok(LookupReply { ino, attr: self.getattr(ino)? })
     }
 
     /// Read the target of the symbolic link at `ino`.
@@ -1483,8 +2265,8 @@ impl FsAdapter {
     /// Returns `FsError::Io` (mapped to EINVAL/EIO by the binding) if the inode
     /// is not a symlink or its target is not valid UTF-8.
     pub fn readlink(&self, ino: u64) -> Result<String, FsError> {
+        let engine = self.engine.read();
         let path = self.path_of(ino)?;
-        let engine = self.engine.read().unwrap();
         let attr = self.attr_for_path(&engine, &path)?;
         if attr.kind != FileKind::Symlink {
             return Err(FsError::Io("readlink: not a symlink".into()));
@@ -1493,99 +2275,49 @@ impl FsAdapter {
         String::from_utf8(bytes).map_err(|_| FsError::Io("readlink: target not UTF-8".into()))
     }
 
-    /// Remove the file at `(parent_ino, name)`.
-    ///
-    /// Calls `engine.remove(path)` and removes the path from the `paths` map.
+    /// Remove the file at `(parent_ino, name)`.  One that is still open can be
+    /// used until its last handle is closed.
     pub fn unlink(&self, parent_ino: u64, name: &str) -> Result<(), FsError> {
-        let parent_path = self.path_of(parent_ino)?;
-        let child_path = Self::join_path(&parent_path, name);
-
-        // Look up ino for this path (if known) so we can remove it from paths.
-        let ino_opt = {
-            let paths = self.paths.lock().unwrap();
-            paths
-                .iter()
-                .find(|(_, p)| *p == &child_path)
-                .map(|(ino, _)| *ino)
-        };
-
-        {
-            let mut engine = self.engine.write().unwrap();
-            engine.remove(&child_path).map_err(FsError::from)?;
-        }
-
-        // Remove inode mapping.
-        if let Some(ino) = ino_opt {
-            let mut paths = self.paths.lock().unwrap();
-            paths.remove(&ino);
-            // Also remove from InodeTable so lookups don't use a stale ino.
-            let mut inodes = self.inodes.lock().unwrap();
-            inodes.forget(ino);
-        }
-
-        Ok(())
+        let mut engine = self.engine.write();
+        self.remove_entry(&mut engine, &self.path_of(parent_ino)?, name)
     }
 
-    /// Remove the directory at `(parent_ino, name)`.
-    ///
-    /// # POSIX ENOTEMPTY guard
-    ///
-    /// Before calling `engine.remove`, this method checks whether the directory
-    /// has any children via `engine.list_dir(prefix)`.  If any children exist,
-    /// it returns `Err(FsError::NotEmpty)` — matching POSIX `ENOTEMPTY` — and
-    /// the directory is left untouched.  This prevents silent data corruption:
-    /// without this guard, `engine.remove` would delete only the directory's own
-    /// key while leaving all child keys stranded and unreachable.
+    /// Remove the directory at `(parent_ino, name)`; `NotEmpty` (POSIX
+    /// `ENOTEMPTY`) when it has entries.
     pub fn rmdir(&self, parent_ino: u64, name: &str) -> Result<(), FsError> {
-        let parent_path = self.path_of(parent_ino)?;
-        let child_path = Self::join_path(&parent_path, name);
-        let dir_prefix = Self::to_dir_prefix(&child_path);
-
-        // Check emptiness before removing.
-        {
-            let engine = self.engine.read().unwrap();
-            let children = engine.list_dir(&dir_prefix).map_err(FsError::from)?;
-            if !children.is_empty() {
-                return Err(FsError::NotEmpty);
-            }
+        let mut engine = self.engine.write();
+        let parent = self.path_of(parent_ino)?;
+        if Self::has_entries(&engine, &Self::join_path(&parent, name))? {
+            return Err(FsError::NotEmpty);
         }
+        self.remove_entry(&mut engine, &parent, name)
+    }
 
-        // Look up ino for this path (if known) so we can remove it from paths.
-        let ino_opt = {
-            let paths = self.paths.lock().unwrap();
-            paths
-                .iter()
-                .find(|(_, p)| *p == &child_path)
-                .map(|(ino, _)| *ino)
-        };
-
-        {
-            let mut engine = self.engine.write().unwrap();
-            engine.remove(&child_path).map_err(FsError::from)?;
-        }
-
-        // Remove inode mapping.
-        if let Some(ino) = ino_opt {
-            let mut paths = self.paths.lock().unwrap();
-            paths.remove(&ino);
-            let mut inodes = self.inodes.lock().unwrap();
-            inodes.forget(ino);
-        }
-
-        Ok(())
+    fn remove_entry(&self, engine: &mut Engine, parent: &str, name: &str) -> Result<(), FsError> {
+        let path = Self::join_path(parent, name);
+        let uuid = engine.uuid_for_path(&path).map_err(FsError::from)?;
+        self.room_to_remove(engine)?;
+        Self::begin_names(engine, &[parent])?;
+        engine.remove(&path).map_err(FsError::from)?;
+        self.name_removed(engine, &uuid)?;
+        self.note_write(engine)
     }
 
     /// Rename `(parent_ino, name)` → `(newparent_ino, newname)`.
     ///
-    /// 1. Resolves old_path and new_path.
-    /// 2. Detects whether the source is a directory with children.  If so, the
-    ///    whole subtree moves via `engine.rename_prefix` (P8.7c — the D-13 O(n)
-    ///    prefix rewrite, atomic under one header commit).  A plain file or an
-    ///    empty directory uses the single-key `engine.rename`.
-    /// 3. Updates the `paths` map for the renamed inode AND every cached
-    ///    descendant path, so subsequent getattr/read resolve correctly.
+    /// A directory moves with its entries (`Engine::rename_prefix`).  Units and
+    /// inodes stay the same, only paths change.
     ///
-    /// UUIDs (and inodes) are stable across rename — only paths change.
+    /// An entry at the new path is replaced as rename(2) does, removal and
+    /// rename under one header commit: a file by a file, an empty directory
+    /// by a directory.  Two names of one unit (hardlinks) both stay.  Before,
+    /// every rename onto an existing name failed with an I/O error, and with
+    /// it `git init` and every program that saves through a temporary file.
+    ///
+    /// # Errors
+    ///
+    /// `IsDir` (a file onto a directory), `NotDir` (a directory onto a file),
+    /// `NotEmpty` (onto a directory with entries).
     pub fn rename(
         &self,
         parent_ino: u64,
@@ -1593,64 +2325,120 @@ impl FsAdapter {
         newparent_ino: u64,
         newname: &str,
     ) -> Result<(), FsError> {
-        let parent_path = self.path_of(parent_ino)?;
-        let old_path = Self::join_path(&parent_path, name);
-        let newparent_path = self.path_of(newparent_ino)?;
-        let new_path = Self::join_path(&newparent_path, newname);
+        self.rename_entry(parent_ino, name, newparent_ino, newname, true)
+    }
 
-        // Directory with children → subtree move; otherwise single-key rename.
-        let has_children = {
-            let engine = self.engine.read().unwrap();
-            let dir_prefix = Self::to_dir_prefix(&old_path);
-            !engine.list_dir(&dir_prefix).map_err(FsError::from)?.is_empty()
+    /// [`Self::rename`] that fails with `Exists` when the new name is taken
+    /// (`RENAME_NOREPLACE`).
+    pub fn rename_noreplace(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        newparent_ino: u64,
+        newname: &str,
+    ) -> Result<(), FsError> {
+        self.rename_entry(parent_ino, name, newparent_ino, newname, false)
+    }
+
+    fn rename_entry(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        newparent_ino: u64,
+        newname: &str,
+        replace: bool,
+    ) -> Result<(), FsError> {
+        let mut engine = self.engine.write();
+        let (old_parent, new_parent) = (self.path_of(parent_ino)?, self.path_of(newparent_ino)?);
+        let old_path = Self::join_path(&old_parent, name);
+        let new_path = Self::join_path(&new_parent, newname);
+        // `None`: a directory that is only part of a path (before v14).
+        let unit_at = |path: &str| match engine.uuid_for_path(path) {
+            Ok(uuid) => Ok(Some(uuid)),
+            Err(sfs_core::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(FsError::from(e)),
         };
-
-        {
-            let mut engine = self.engine.write().unwrap();
-            if has_children {
-                engine
-                    .rename_prefix(&old_path, &new_path)
-                    .map_err(FsError::from)?;
-            } else {
-                engine.rename(&old_path, &new_path).map_err(FsError::from)?;
+        let uuid = unit_at(&old_path)?;
+        let replaced = unit_at(&new_path)?;
+        let has_children = Self::has_entries(&engine, &old_path)?;
+        if uuid.is_none() && !has_children {
+            return Err(FsError::NotFound);
+        }
+        let target_has_children = Self::has_entries(&engine, &new_path)?;
+        if replaced.is_some() || target_has_children {
+            if !replace {
+                return Err(FsError::Exists);
+            }
+            if replaced == uuid {
+                return Ok(()); // two names of one file
+            }
+            let is_dir = |uuid: Option<Uuid>, path: &str| match uuid {
+                Some(_) => Ok(self.attr_for_path(&engine, path)?.kind == FileKind::Dir),
+                None => Ok::<_, FsError>(true),
+            };
+            match (is_dir(uuid, &old_path)?, is_dir(replaced, &new_path)?) {
+                (false, true) => return Err(FsError::IsDir),
+                (true, false) => return Err(FsError::NotDir),
+                _ if target_has_children => return Err(FsError::NotEmpty),
+                _ => {}
             }
         }
 
-        // Update the ino→path mapping: the renamed entry itself plus (for a
-        // subtree move) every cached descendant path under the old prefix.
+        // Also without the reserve: a file is replaced by a rename.
+        self.room_to_remove(&mut engine)?;
+        Self::begin_names(&mut engine, &[&old_parent, &new_parent])?;
+        engine
+            .transaction(|e| {
+                if replaced.is_some() {
+                    e.remove(&new_path)?;
+                }
+                if has_children {
+                    e.rename_prefix(&old_path, &new_path).map(|_| ())
+                } else {
+                    e.rename(&old_path, &new_path)
+                }
+            })
+            .map_err(FsError::from)?;
+        if let Some(gone) = &replaced {
+            self.name_removed(&engine, gone)?;
+        }
+
+        // The renamed entry and, for a directory, every known path below it.
         {
-            let mut paths = self.paths.lock().unwrap();
-            let old_child_prefix = format!("{old_path}/");
-            for (_ino, p) in paths.iter_mut() {
-                if *p == old_path {
-                    *p = new_path.clone();
-                } else if has_children {
-                    if let Some(rest) = p.strip_prefix(&old_child_prefix) {
+            let mut names = self.names.lock();
+            if let Some(ino) = uuid.and_then(|u| names.inodes.ino_of(&u)) {
+                names.paths.insert(ino, new_path.clone());
+            }
+            if has_children {
+                let old_child_prefix = format!("{old_path}/");
+                for p in names.paths.values_mut() {
+                    if *p == old_path {
+                        *p = new_path.clone();
+                    } else if let Some(rest) = p.strip_prefix(&old_child_prefix) {
                         *p = format!("{new_path}/{rest}");
                     }
                 }
             }
         }
-
-        Ok(())
+        self.note_write(&mut engine)
     }
 
-    /// Filesystem statistics for `statfs(2)` / WinFsp volume info (P8.7c).
+    /// Space of the container for `statfs(2)`.
     ///
-    /// Reports the container's own geometry (the container is a growable file
-    /// inside the host FS, so host-level free space is not ours to promise):
-    /// - `blocks`      — container length in `block_size` units,
-    /// - `bfree`/`bavail` — the free gap between the live frontier and the
-    ///   eviction tail (the space writable without growing the file).
+    /// The container file grows when it is full, so the free space of the file
+    /// system it lies in counts.  Before, only the gap inside the container
+    /// was reported, and programs that look before they write (Finder,
+    /// Explorer, installers) refused files the mount had room for.
     pub fn statfs(&self) -> Result<FsStatvfs, FsError> {
-        let engine = self.engine.read().unwrap();
-        let s = sfs_core::inspect::space_stats(&engine);
-        let bs = s.block_size.max(1);
+        let engine = self.engine.read();
+        let (used, free, held) = Self::space(&engine)?;
+        let bs = BLOCK;
+        let free = free + held;
         Ok(FsStatvfs {
             block_size: bs as u32,
-            blocks: s.container_len / bs,
-            blocks_free: s.free_bytes / bs,
-            blocks_avail: s.free_bytes / bs,
+            blocks: (used + free) / bs,
+            blocks_free: free / bs,
+            blocks_avail: free / bs,
             namelen: 255,
         })
     }
@@ -1677,123 +2465,114 @@ impl FsAdapter {
         times: TimesArg,
         size: Option<u64>,
     ) -> Result<FsAttr, FsError> {
+        let file = self.open_file(ino);
+        let mut cache = file.as_ref().map(|f| f.cache.write());
+        let mut engine = self.engine.write();
         let path = self.path_of(ino)?;
-
-        // Read current attrs.
-        let mut attr = {
-            let engine = self.engine.read().unwrap();
-            self.attr_for_path(&engine, &path)?
-        };
-
-        // Apply changes.  chown/times are per-field optional so a partial
-        // `chown(uid-only)` or `utimens(atime-only)` updates just that field and
-        // preserves the other (POSIX).
-        if let Some(perm) = chmod {
-            // Preserve file-type bits, update permission bits.
-            let type_bits = attr.mode & !0o7777;
-            attr.mode = type_bits | (perm & 0o7777);
-        }
-        if let Some((uid, gid)) = chown {
-            if let Some(u) = uid {
-                attr.uid = u;
-            }
-            if let Some(g) = gid {
-                attr.gid = g;
-            }
-        }
-        if let Some((atime, mtime)) = times {
-            if let Some((a, a_ns)) = atime {
-                attr.atime = a;
-                attr.atime_nsec = a_ns;
-            }
-            if let Some((m, m_ns)) = mtime {
-                attr.mtime = m;
-                attr.mtime_nsec = m_ns;
-            }
-        }
-        let now = Self::now_unix_secs();
-        attr.ctime = now; // ctime updates on any setattr.
-
-        // Handle size change (truncate/extend).
+        let mut resized = false;
         if let Some(new_size) = size {
-            attr.size = new_size;
-            attr.blocks = blocks_for_size(new_size);
-
-            // Get the current size cheaply from the unit summary (reads the
-            // head UnitRecord once; does NOT decrypt any content blocks).
-            let current_size = {
-                let engine = self.engine.read().unwrap();
-                engine.unit_summary(&path).map_err(FsError::from)?.size
-            };
-
-            if new_size < current_size {
-                // Truncate: use Engine::truncate to shrink the content stream.
-                let mut engine = self.engine.write().unwrap();
-                engine.truncate(&path, new_size).map_err(FsError::from)?;
-            } else if new_size > current_size {
-                // Sparse extend: Engine::extend grows the logical size by adding
-                // hole markers — no zero bytes are written to disk.  The read
-                // path returns zeros for hole fragments transparently.
-                // No cap needed: the extend is O(fragments) in metadata only.
-                let mut engine = self.engine.write().unwrap();
+            // The size in the engine; an open file can have another one in its
+            // cache.  Neither call reads or decrypts content.
+            let stored = engine.unit_summary(&path).map_err(FsError::from)?.size;
+            resized = new_size != cache.as_ref().filter(|c| c.is_dirty()).map_or(stored, |c| c.len());
+            // The last fragment is sealed again.
+            let last = MAX_FRAGMENT.min(new_size.next_multiple_of(4096));
+            if new_size < stored {
+                // Who runs out of room empties files as well: what is cut off
+                // stays as an old version only where there is room for it.
+                let old = stored - new_size + last;
+                let fits = match self.fits(&mut engine, last, old, false) {
+                    Err(FsError::NoSpace) => Fits::Nothing,
+                    fits => fits?,
+                };
+                self.replace(&mut engine, fits, old, |e| {
+                    self.begin_meta(e, &path)?;
+                    e.truncate(&path, new_size).map_err(FsError::from)
+                })?;
+            } else if new_size > stored {
+                // Sparse: hole markers, only the new last fragment is sealed
+                // (at most one fragment of zeros).
+                self.room_for(&mut engine, last)?;
+                self.begin_meta(&mut engine, &path)?;
                 engine.extend(&path, new_size).map_err(FsError::from)?;
             }
-            // new_size == current_size: no-op for content.
-
-            // A size change rewrites the content stream on disk (truncate drops
-            // the tail, extend adds holes).  Bump write_gen so every handle's
-            // read-ahead buffer is treated as stale — otherwise a handle that
-            // prefetched the old tail would serve pre-truncate bytes where the
-            // file now reads as a hole (silent, no EIO).  setattr does not go
-            // through note_write (it writes meta directly), so invalidate here.
-            if new_size != current_size {
-                self.write_gen.fetch_add(1, Ordering::Relaxed);
+            // Without this, buffered writes past the new size would bring the
+            // dropped end back with the next flush.
+            if let Some(cache) = &mut cache {
+                cache.truncate(new_size);
             }
+        }
 
-            // CRITICAL: keep every open handle's write-back cache consistent with
-            // the new size.  Without this, a handle whose `base` was snapshotted
-            // before the truncate would resurrect the dropped tail on its next
-            // flush (silent data corruption).  The fd itself stays valid — we
-            // resize the cache, we do not drop the handle.
-            {
-                let handles: Vec<_> = self
-                    .handles
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .cloned()
-                    .collect();
-                for handle in handles {
-                    let mut h = handle.lock().unwrap();
-                    if h.ino == ino {
-                        h.cache.truncate(new_size);
-                    }
+        self.room_to_remove(&mut engine)?;
+        self.begin_meta(&mut engine, &path)?;
+        let now = Self::now();
+        let (atime, mtime) = times.unwrap_or_default();
+        // A time that is set replaces the one of the writes before it.
+        let mtime = mtime.or(resized.then_some(now));
+        if let (Some(_), Some(cache)) = (mtime, &mut cache) {
+            cache.set_written(None);
+        }
+        self.change_attr(&mut engine, &path, true, |attr, xattrs| {
+            if let Some(perm) = chmod {
+                // Keep the file-type bits.
+                attr.mode = (attr.mode & !0o7777) | (perm & 0o7777);
+                if let Some(mut acl) = xattrs.get(acl::ACCESS).and_then(|v| Acl::parse(v)) {
+                    acl.chmod(perm);
+                    xattrs.insert(acl::ACCESS.into(), acl.encode());
                 }
             }
-        }
-
-        // Write the updated meta stream.
-        let meta_bytes = encode_meta(&attr, None);
-        {
-            let mut engine = self.engine.write().unwrap();
-            engine.write_meta(&path, &meta_bytes).map_err(FsError::from)?;
-        }
-
-        // Return the fresh attrs (re-read for consistency with any size override).
-        let attr_out = {
-            let engine = self.engine.read().unwrap();
-            self.attr_for_path(&engine, &path)?
-        };
-        Ok(attr_out)
+            let (uid, gid) = chown.unwrap_or_default();
+            attr.uid = uid.unwrap_or(attr.uid);
+            attr.gid = gid.unwrap_or(attr.gid);
+            (attr.atime, attr.atime_nsec) = atime.unwrap_or((attr.atime, attr.atime_nsec));
+            (attr.mtime, attr.mtime_nsec) = mtime.unwrap_or((attr.mtime, attr.mtime_nsec));
+            (attr.ctime, attr.ctime_nsec) = now;
+        })?;
+        // Also makes every read-ahead buffer stale: after a truncate it could
+        // hold bytes that are a hole now.
+        self.note_write(&mut engine)?;
+        drop(engine);
+        drop(cache);
+        self.getattr(ino)
     }
 }
 
-// ── Re-export the placeholder for backwards compat ────────────────────────────
-// The smoke tests still use `FsAdapter::new_placeholder()`; we keep that
-// constructor on the real `FsAdapter` as an alias that creates a fresh
-// in-memory engine over a temporary container.
+// ── Write-back in the background ──────────────────────────────────────────────
 
-// ── Drop: commit the open write batch on unmount (P8.10) ──────────────────────
+/// Calls [`FsAdapter::write_back`] every second, and when the open batch gets
+/// that old, until it is dropped.
+///
+/// Dropping waits for the thread, so the adapter can be dropped afterwards
+/// (its last commit) on the thread that ends the mount.
+pub struct WriteBack {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WriteBack {
+    /// Starts the thread for `adapter`.
+    pub fn start(adapter: &Arc<FsAdapter>) -> std::io::Result<Self> {
+        let adapter = Arc::clone(adapter);
+        let (stop, stopped) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new().name("sfs-write-back".into()).spawn(move || {
+            while stopped.recv_timeout(adapter.until_commit()) == Err(mpsc::RecvTimeoutError::Timeout) {
+                adapter.write_back();
+            }
+        })?;
+        Ok(WriteBack { stop: Some(stop), thread: Some(thread) })
+    }
+}
+
+impl Drop for WriteBack {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+// ── Drop: commit the open write batch on unmount ──────────────────────────────
 
 impl Drop for FsAdapter {
     /// A clean unmount commits whatever is still staged in the open batch, so
@@ -1801,16 +2580,23 @@ impl Drop for FsAdapter {
     /// Drop — leaves the last un-fsync'd window uncommitted; POSIX-legal, and
     /// the container stays integrity-consistent.)
     fn drop(&mut self) {
-        if let Ok(mut engine) = self.engine.write() {
-            // Drop cannot propagate a Result — but a clean-unmount commit
-            // failure must not be SILENT: it would lose staged (un-fsync'd)
-            // writes without any signal (the #68 silent-loss class, at teardown).
-            // Data that was fsync'd is already durable; only the open batch is at
-            // risk here. Surface it on stderr so the operator sees it.
-            if let Err(e) = engine.commit_batch() {
-                eprintln!(
-                    "sfs: clean-unmount commit failed — staged un-fsync'd writes may be lost: {e}"
-                );
+        // After a panic in a change the engine is half changed and commits nothing.
+        if self.engine.get_mut().is_none() {
+            eprintln!("sfs: an operation panicked, the un-fsync'd writes are not committed");
+            return;
+        }
+        let mut engine = self.engine.write();
+        // Drop cannot propagate a Result — but a clean-unmount commit
+        // failure must not be SILENT: it would lose staged (un-fsync'd)
+        // writes without any signal.  Data that was fsync'd is already durable;
+        // only the open batch is at risk here.
+        if let Err(e) = engine.commit_batch() {
+            eprintln!("sfs: clean-unmount commit failed — staged un-fsync'd writes may be lost: {e}");
+        }
+        // Only a mount that wrote has something there.
+        if self.logged.lock().since.is_some() || engine.wal_mode_active() && !engine.is_read_only() {
+            if let Err(e) = self.settle_log(&mut engine).and_then(|()| engine.disable_wal().map_err(FsError::from)) {
+                eprintln!("sfs: the write-ahead log stays in the container, for the next mount: {e}");
             }
         }
     }
@@ -1951,6 +2737,126 @@ mod tests {
         assert_eq!(adapter.conflict_marker(InodeTable::ROOT_INO).unwrap(), None);
     }
 
+    /// The root keeps mode, owner, extended attributes and ACLs like every
+    /// directory, also over a remount; before the first change it belongs to
+    /// the mounting user.  They were refused as unsupported.
+    #[test]
+    fn the_root_has_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.sfs");
+        let adapter = FsAdapter::from_engine(Engine::create(&path).unwrap(), 1000, 1001);
+
+        let root = adapter.getattr(ROOT_INO).unwrap();
+        assert_eq!((root.uid, root.gid, root.mode, root.nlink), (1000, 1001, 0o040_755, 1));
+        for name in ["system.posix_acl_access", "system.posix_acl_default", "user.x"] {
+            // "Not set" and no failure: the kernel asks for the ACL of the root
+            // before anyone but its owner may enter the mount.
+            assert!(matches!(adapter.get_xattr(ROOT_INO, name), Err(FsError::NoXattr)));
+            assert!(matches!(adapter.remove_xattr(ROOT_INO, name), Err(FsError::NoXattr)));
+        }
+        assert!(adapter.list_xattrs(ROOT_INO).unwrap().is_empty());
+
+        adapter.set_xattr(ROOT_INO, "user.x", b"v").unwrap();
+        let set = adapter.setattr(ROOT_INO, Some(0o2770), Some((None, Some(7))), None, None).unwrap();
+        assert_eq!((set.uid, set.gid, set.mode), (1000, 7, 0o042_770));
+        // An entry inherits from the root as from any directory.
+        assert_eq!(adapter.create_file(ROOT_INO, "f", 0o644).unwrap().attr.gid, 7);
+        drop(adapter);
+
+        // Another user mounts the container.
+        let adapter = FsAdapter::open(&path, 5, 5).unwrap();
+        let root = adapter.getattr(ROOT_INO).unwrap();
+        assert_eq!((root.uid, root.gid, root.mode), (1000, 7, 0o042_770));
+        assert_eq!(adapter.get_xattr(ROOT_INO, "user.x").unwrap(), b"v");
+        let names: Vec<String> = adapter.readdir(ROOT_INO).unwrap().into_iter().map(|d| d.name).collect();
+        assert_eq!(names, ["f"], "the unit of the root is no entry");
+    }
+
+    /// mtime and ctime of a directory are the time its entries changed, by
+    /// create, link, rename and unlink, also over a remount.  A time that is
+    /// set afterwards (`cp -a`, `rsync -t`) stays, and `chmod` does not bring
+    /// an old one back.
+    #[test]
+    fn a_directory_has_the_time_of_its_last_entry_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.sfs");
+        let adapter = FsAdapter::from_engine(Engine::create(&path).unwrap(), 0, 0);
+        let mtime = |a: &FsAdapter, ino| {
+            let attr = a.getattr(ino).unwrap();
+            assert!((attr.ctime, attr.ctime_nsec) >= (attr.mtime, attr.mtime_nsec));
+            (attr.mtime, attr.mtime_nsec)
+        };
+        let old = (1_000_000_000, 5);
+        let d = adapter.mkdir(ROOT_INO, "d", 0o755).unwrap().ino;
+        let reset = |a: &FsAdapter, ino| {
+            a.setattr(ino, None, None, Some((None, Some(old))), None).unwrap();
+            assert_eq!(mtime(a, ino), old, "a time that is set stays");
+        };
+        type Change<'a> = (&'a str, &'a dyn Fn(u64));
+        let changes: [Change<'_>; 5] = [
+            ("create", &|p| assert!(adapter.create_file(p, "a", 0o644).is_ok())),
+            ("link", &|p| assert!(adapter.link(adapter.lookup(p, "a").unwrap().ino, p, "b").is_ok())),
+            ("rename", &|p| adapter.rename(p, "b", p, "c").unwrap()),
+            ("unlink", &|p| adapter.unlink(p, "c").unwrap()),
+            ("mkdir", &|p| assert!(adapter.mkdir(p, "sub", 0o755).is_ok())),
+        ];
+        for ino in [d, ROOT_INO] {
+            for (what, change) in &changes {
+                reset(&adapter, ino);
+                let before = FsAdapter::now();
+                change(ino);
+                assert!(mtime(&adapter, ino) >= before, "{what} in {ino}");
+            }
+        }
+        // A move changes both directories; a write into a file none.
+        let e = adapter.mkdir(ROOT_INO, "e", 0o755).unwrap().ino;
+        reset(&adapter, d);
+        reset(&adapter, e);
+        adapter.rename(d, "a", e, "a").unwrap();
+        assert!(mtime(&adapter, d) > old && mtime(&adapter, e) > old, "a move");
+        reset(&adapter, e);
+        let f = adapter.lookup(e, "a").unwrap().ino;
+        let fh = adapter.open_fh(f, true, true).unwrap();
+        adapter.write(fh, 0, b"x").unwrap();
+        adapter.release(fh).unwrap();
+        assert_eq!(mtime(&adapter, e), old, "a write is no change of the directory");
+
+        let changed = mtime(&adapter, d);
+        adapter.setattr(d, Some(0o700), None, None, None).unwrap();
+        assert_eq!(mtime(&adapter, d), changed, "chmod leaves mtime");
+        let root = mtime(&adapter, ROOT_INO);
+        drop(adapter);
+        let adapter = FsAdapter::open(&path, 0, 0).unwrap();
+        let d = adapter.lookup(ROOT_INO, "d").unwrap().ino;
+        assert_eq!((mtime(&adapter, d), mtime(&adapter, ROOT_INO)), (changed, root), "after a remount");
+    }
+
+    /// An access ACL set by a caller outside the group of the file takes
+    /// setgid from it, as chmod does.
+    #[test]
+    fn an_acl_keeps_setgid_only_for_its_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::create(&dir.path().join("x.sfs")).unwrap();
+        let adapter = FsAdapter::from_engine(engine, 0, 0);
+        let ino = adapter.create_file_as(ROOT_INO, "f", (0o2750, 0), (1, 7)).unwrap().ino;
+        // user::rwx group::r-x other::---
+        let acl: Vec<u8> = [2u32.to_le_bytes().to_vec()]
+            .into_iter()
+            .chain([(1u16, 7u16), (4, 5), (32, 0)].map(|(tag, perm)| {
+                [&tag.to_le_bytes()[..], &perm.to_le_bytes()[..], &u32::MAX.to_le_bytes()[..]].concat()
+            }))
+            .flatten()
+            .collect();
+        for (member, mode) in [(true, 0o102_750), (false, 0o100_750)] {
+            let may = |gid: u32| {
+                assert_eq!(gid, 7);
+                member
+            };
+            adapter.set_xattr_as(ino, acl::ACCESS, &acl, may).unwrap();
+            assert_eq!(adapter.getattr(ino).unwrap().mode, mode);
+        }
+    }
+
     // ── D3: user extended attributes ──────────────────────────────────────────
 
     /// set → get → list → remove round-trip on a real file, persisting through
@@ -2046,28 +2952,85 @@ mod tests {
         assert!(matches!(adapter.get_xattr(ino, "security.selinux"), Err(FsError::NoXattr)));
     }
 
-    /// `system.posix_acl_*` is stored opaquely (D3 ACL data parity with the
-    /// kernel driver); every OTHER `system.*` name is still rejected.
+    /// An ACL value of `(tag, permissions, id)` entries.
+    fn acl_value(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut value = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries {
+            value.extend([tag.to_le_bytes(), perm.to_le_bytes()].concat());
+            value.extend(id.to_le_bytes());
+        }
+        value
+    }
+
+    /// Owner `u`, user 1234 rwx, owning group `g`, mask `m`, other `o`.
+    fn named_acl(u: u16, g: u16, m: u16, o: u16) -> Vec<u8> {
+        let none = u32::MAX;
+        acl_value(&[(1, u, none), (2, 7, 1234), (4, g, none), (16, m, none), (32, o, none)])
+    }
+
+    /// The access ACL and the permission bits follow each other: `cp -a` of
+    /// coreutils before 9 sets the permissions through the ACL only, and its
+    /// files kept the mode 0600 of their creation.
     #[test]
-    fn xattr_system_namespace_only_posix_acl_allowed() {
+    fn the_access_acl_and_the_mode_follow_each_other() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::create(&dir.path().join("x.sfs")).unwrap();
         let adapter = FsAdapter::from_engine(engine, 0, 0);
+        let ino = adapter.create_file(ROOT_INO, "f", 0o600).unwrap().ino;
+        let mode = || adapter.getattr(ino).unwrap().mode;
 
-        let ino = adapter.create_file(ROOT_INO, "f.txt", 0o644).unwrap().ino;
-        // POSIX ACL names round-trip (stored in the meta stream).
-        adapter
-            .set_xattr(ino, "system.posix_acl_access", b"aclblob")
-            .expect("system.posix_acl_access is stored for ACL parity");
-        assert_eq!(
-            adapter.get_xattr(ino, "system.posix_acl_access").unwrap(),
-            b"aclblob"
-        );
+        // Says no more than the mode: sets it and is not stored.
+        let none = u32::MAX;
+        let minimal = acl_value(&[(1, 6, none), (4, 4, none), (32, 4, none)]);
+        adapter.set_xattr(ino, acl::ACCESS, &minimal).unwrap();
+        assert_eq!(mode(), 0o100_644);
+        assert!(matches!(adapter.get_xattr(ino, acl::ACCESS), Err(FsError::NoXattr)));
+
+        // The group bits are the mask.
+        adapter.set_xattr(ino, acl::ACCESS, &named_acl(6, 4, 7, 0)).unwrap();
+        assert_eq!(mode(), 0o100_670);
+        adapter.setattr(ino, Some(0o751), None, None, None).unwrap();
+        assert_eq!(mode(), 0o100_751);
+        assert_eq!(adapter.get_xattr(ino, acl::ACCESS).unwrap(), named_acl(7, 4, 5, 1));
+
+        assert!(matches!(adapter.set_xattr(ino, acl::ACCESS, b"x"), Err(FsError::Unsupported)));
+        assert_eq!(mode(), 0o100_751);
         // Any other system.* name stays unsupported.
-        assert!(matches!(
-            adapter.set_xattr(ino, "system.other", b"x"),
-            Err(FsError::Unsupported)
-        ));
+        assert!(matches!(adapter.set_xattr(ino, "system.x", b"x"), Err(FsError::Unsupported)));
+    }
+
+    /// New entries take over the default ACL (without the umask) and the group
+    /// of a directory with setgid; without a default ACL the umask counts.
+    #[test]
+    fn new_entries_inherit_from_their_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::create(&dir.path().join("x.sfs")).unwrap();
+        let adapter = FsAdapter::from_engine(engine, 0, 0);
+        let (user, umask) = ((1000, 1000), 0o077);
+        let xattrs = |ino| adapter.list_xattrs(ino).unwrap();
+
+        let plain = adapter.mkdir_as(ROOT_INO, "plain", (0o777, umask), user).unwrap();
+        assert_eq!(plain.attr.mode, 0o040_700);
+        let f = adapter.create_file_as(plain.ino, "f", (0o666, umask), user).unwrap();
+        assert_eq!((f.attr.mode, xattrs(f.ino).len()), (0o100_600, 0));
+
+        let shared = adapter.mkdir_as(ROOT_INO, "shared", (0o777, 0), user).unwrap().ino;
+        adapter.setattr(shared, Some(0o2775), Some((None, Some(50))), None, None).unwrap();
+        adapter.set_xattr(shared, acl::DEFAULT, &named_acl(7, 5, 7, 5)).unwrap();
+        assert_eq!(adapter.getattr(shared).unwrap().mode, 0o042_775);
+
+        let f = adapter.create_file_as(shared, "f", (0o666, umask), user).unwrap();
+        assert_eq!((f.attr.mode, f.attr.uid, f.attr.gid), (0o100_664, 1000, 50));
+        assert_eq!(xattrs(f.ino), [acl::ACCESS]);
+        assert_eq!(adapter.get_xattr(f.ino, acl::ACCESS).unwrap(), named_acl(6, 5, 6, 4));
+
+        let d = adapter.mkdir_as(shared, "d", (0o777, umask), user).unwrap();
+        assert_eq!((d.attr.mode, d.attr.gid), (0o042_775, 50));
+        assert_eq!(xattrs(d.ino), [acl::ACCESS, acl::DEFAULT]);
+        assert_eq!(adapter.get_xattr(d.ino, acl::DEFAULT).unwrap(), named_acl(7, 5, 7, 5));
+
+        let l = adapter.symlink_as(shared, "l", "f", user).unwrap();
+        assert_eq!((l.attr.mode, l.attr.gid, xattrs(l.ino).len()), (0o120_777, 50, 0));
     }
 
     /// Exceeding the total-size ceiling fails closed with E2BIG-class error.

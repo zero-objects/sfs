@@ -2,6 +2,7 @@
 
 pub mod alloc;
 pub mod backend;
+pub mod claim;
 pub mod defrag;
 pub mod header;
 pub mod segment;

@@ -1,4 +1,4 @@
-//! Typed value model + `type:value` codec (Phase 8.3, D-23 Annex A · task 8-2).
+//! Typed value model + `type:value` codec (D-23 Annex A).
 //!
 //! A NoSQL record is a flat map `property -> Value`.  Each value is encoded
 //! **serde-free** as a 1-byte type tag followed by a type-specific little-endian

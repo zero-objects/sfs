@@ -38,20 +38,24 @@
 
 pub mod aead;
 pub mod bench;
+pub mod channel;
 pub mod fingerprint;
 pub mod identity;
+pub mod integrity;
 pub mod kdf;
 pub mod key_grant;
+pub mod key_ring;
 pub mod negotiate;
 pub mod none;
 pub mod p2p;
 pub mod sign;
+pub mod tag;
 pub mod xts;
 
-pub use aead::AeadAes256Gcm;
+pub use aead::{AeadAes256Gcm, AeadAes256GcmNt, AeadAes256GcmRt};
 pub use identity::Identity;
 pub use kdf::{derive_root_key, generate_salt, SALT_LEN};
-pub use key_grant::{open_key_grant, seal_key_grant};
+pub use key_grant::{open_key_grant_full, seal_key_grant_v3, verify_key_grant};
 pub use none::CipherNone;
 pub use sign::{keypair_from_seed, keypair_pubkey, sign, verify, SigningKeyHandle, PUBKEY_LEN, SEED_LEN, SIGNATURE_LEN};
 pub use xts::XtsAes256;
@@ -107,10 +111,10 @@ pub(crate) fn derive_header_mac_key(root_key: &[u8; 32]) -> [u8; 32] {
 /// (K-01) — a deterministic derivation over public salts/infos, no secret of
 /// its own.
 pub fn header_mac(root_key: &[u8; 32], header_body: &[u8]) -> [u8; 32] {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     let k_hdr = derive_header_mac_key(root_key);
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&k_hdr)
+    let mut mac = Hmac::<Sha256>::new_from_slice(&k_hdr)
         .expect("HMAC accepts any key length");
     mac.update(header_body);
     let tag = mac.finalize().into_bytes();
@@ -125,11 +129,18 @@ pub fn header_mac(root_key: &[u8; 32], header_body: &[u8]) -> [u8; 32] {
 
 /// Stable numeric identifier for a cipher suite.
 ///
-/// | ID | Suite               | Authenticated |
-/// |----|---------------------|---------------|
-/// |  0 | None (identity)     | no            |
-/// |  1 | AES-256-GCM (AEAD)  | yes           |
-/// |  2 | AES-256-XTS         | no            |
+/// | ID | Suite                              | Authenticated | Tag in the record |
+/// |----|------------------------------------|---------------|-------------------|
+/// |  0 | None (identity)                    | no            | 0                 |
+/// |  1 | AES-256-GCM, tag in the block      | yes           | 0                 |
+/// |  2 | AES-256-XTS                        | no            | 0                 |
+/// |  3 | AES-256-GCM, tag in the record     | yes           | 16                |
+/// |  4 | AES-256-GCM, random nonce and tag in the record | yes | 28            |
+///
+/// New GCM content is sealed under suite 4 only ([`write_suite`]); 1 and 3 are
+/// read.
+///
+/// The last column is [`record_tag_len`].
 pub type CipherSuiteId = u16;
 
 /// Identity (no-op) cipher suite ID (`0`).
@@ -144,11 +155,51 @@ pub type CipherSuiteId = u16;
 /// be opted into explicitly.
 pub const CIPHER_NONE: CipherSuiteId = 0;
 
-/// AES-256-GCM suite ID (`1`).
+/// AES-256-GCM suite ID (`1`): "GCM, tag in the block".  The block holds
+/// the whole sealed form `ciphertext || tag`; the record carries no tag.
 pub const CIPHER_AES256_GCM: CipherSuiteId = 1;
 
 /// AES-256-XTS suite ID (`2`).
 pub const CIPHER_XTS_AES256: CipherSuiteId = 2;
+
+/// AES-256-GCM suite ID (`3`): "GCM, tag in the record".  The block holds the
+/// ciphertext alone, the record the 16-byte tag of the fragment.  Read only:
+/// fragments of a v13 container keep it when the container is lifted.
+pub const CIPHER_AES256_GCM_RT: CipherSuiteId = 3;
+
+/// AES-256-GCM suite ID (`4`): "GCM, nonce and tag in the record" (format
+/// v14), the suite of every new GCM content fragment.  The block holds the
+/// ciphertext alone, the record `nonce[12] || tag[16]`.
+///
+/// The nonce is random, not derived from the fragment's version: after a crash,
+/// a failed operation or the restore of an older copy of the container the
+/// same version is assigned again to other content.  The [`BlockCtx`] is the
+/// additional authenticated data, so a block opens only at its place.
+pub const CIPHER_AES256_GCM_NT: CipherSuiteId = 4;
+
+/// Length of the tag a fragment sealed under `suite` carries in its record
+/// (format v14): 28 for [`CIPHER_AES256_GCM_NT`] (nonce and tag), 16 for
+/// [`CIPHER_AES256_GCM_RT`], 0 for [`CIPHER_NONE`], [`CIPHER_AES256_GCM`] and
+/// [`CIPHER_XTS_AES256`], `None` for an unknown suite.
+pub const fn record_tag_len(suite: CipherSuiteId) -> Option<usize> {
+    match suite {
+        CIPHER_NONE | CIPHER_AES256_GCM | CIPHER_XTS_AES256 => Some(0),
+        CIPHER_AES256_GCM_RT => Some(tag::TAG_LEN),
+        CIPHER_AES256_GCM_NT => Some(tag::NONCE_TAG_LEN),
+        _ => None,
+    }
+}
+
+/// The suite new content fragments are sealed under when the header names
+/// `header_suite` (format v14): the GCM suites with a derived nonce
+/// ([`CIPHER_AES256_GCM`], [`CIPHER_AES256_GCM_RT`]) become
+/// [`CIPHER_AES256_GCM_NT`]; every other suite is written as itself.
+pub const fn write_suite(header_suite: CipherSuiteId) -> CipherSuiteId {
+    match header_suite {
+        CIPHER_AES256_GCM | CIPHER_AES256_GCM_RT => CIPHER_AES256_GCM_NT,
+        other => other,
+    }
+}
 
 /// Ordered list of [`CipherSuiteId`]s that a single device supports.
 ///
@@ -171,14 +222,19 @@ pub struct CapSet(pub Vec<CipherSuiteId>);
 ///
 /// # Invariant (nonce/tweak uniqueness)
 ///
-/// A `(root_key, uuid, frag, version, key_epoch)` tuple is sealed at most once.
-/// The `version` alone is NOT sufficient: a `sync_id` can fall back to an
-/// earlier value under the SAME `root_key` (backup restore, crash orphan,
-/// alias recycling), which would re-use a `(key, nonce)` pair in GCM —
-/// catastrophic. Binding `key_epoch` into the derivation closes this: any event
-/// that could reintroduce an old `root_key` (restore/rotation) MUST bump
-/// `key_epoch` monotonically, so the derived nonce/key/tweak differ even when
-/// `(uuid, frag, version)` repeat. See `docs/security-format-fixes.md` §#4.
+/// The tuple `(root_key, uuid, frag, version, key_epoch)` is not unique: a
+/// `sync_id` falls back to an earlier value under the same `root_key` after a
+/// crash, a failed operation or the restore of an older copy, and the version is
+/// then assigned to other content.
+///
+/// - GCM: new content is sealed under [`CIPHER_AES256_GCM_NT`] with a random
+///   nonce; the context is authenticated, not the source of the nonce.  The
+///   suites that derive the nonce from the context are read, never written.
+/// - XTS: the tweak repeats.  As with every sector rewritten on a dm-crypt
+///   device, two copies of the container then show which 16-byte blocks are
+///   equal, and nothing else.
+/// - `key_epoch` separates the blocks of a root key from those of a restored
+///   earlier one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockCtx {
     /// 128-bit block UUID (content-addressable identity).
@@ -228,13 +284,13 @@ pub trait CipherSuite: Send + Sync {
     /// Encrypt `plaintext` under `key` and the per-block `ctx`.
     ///
     /// Returns `Ok(ciphertext)` where `ciphertext` contains all data needed to
-    /// `open` later (nonce/tweak are derived from `ctx` and need not be stored
-    /// separately).
+    /// `open` later (nonce/tweak are derived from `ctx`, or the nonce is part of
+    /// it: [`CIPHER_AES256_GCM_NT`]).
     ///
     /// # Errors
     ///
     /// - `XtsAes256`: returns `Err(Error::Crypto(_))` if `plaintext.len() < 16`.
-    ///   This is a release-safe, non-panicking guard. The **write path (Task 9)**
+    ///   This is a release-safe, non-panicking guard. The **write path**
     ///   must pad sub-16-byte final chunks up to 16 bytes and recover the true
     ///   length via `last_frag_length` — XTS callers are responsible for
     ///   satisfying the ≥ 16 byte precondition before calling `seal`.
@@ -249,6 +305,14 @@ pub trait CipherSuite: Send + Sync {
     /// their behaviour is byte-identical). `XtsAes256` overrides this to `16`.
     fn min_plaintext_len(&self) -> usize {
         0
+    }
+
+    /// Length of the authentication tag at the end of what [`Self::seal`]
+    /// returns, which a content fragment keeps in its record instead of its
+    /// block: [`record_tag_len`] of [`Self::id`].  This is the one
+    /// table; a suite does not override it.
+    fn detached_tag_len(&self) -> usize {
+        record_tag_len(self.id()).expect("a registered cipher suite has a record tag length")
     }
 
     /// Decrypt `ciphertext` under `key` and `ctx`.
@@ -273,6 +337,26 @@ pub trait CipherSuite: Send + Sync {
         *buf = self.open(key, ctx, buf)?;
         Ok(())
     }
+
+    /// The bytes of a sealed block of `sealed_len` bytes that
+    /// [`Self::open_part`] needs for the bytes `want` of its plaintext; `want`
+    /// ends at `sealed_len` or before.
+    ///
+    /// `None` for a suite that opens a block only as a whole: every
+    /// authenticated one, whose tag covers all of it.
+    fn part(&self, sealed_len: usize, want: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        let _ = (sealed_len, want);
+        None
+    }
+
+    /// Decrypt in place `buf`, the bytes from `at` on of a sealed block of
+    /// `sealed_len` bytes, as [`Self::part`] named them.
+    ///
+    /// `Err(Error::Crypto(_))` for a suite without parts.
+    fn open_part(&self, key: &[u8; 32], ctx: &BlockCtx, sealed_len: usize, at: usize, buf: &mut [u8]) -> Result<()> {
+        let _ = (key, ctx, sealed_len, at, buf);
+        Err(crate::Error::Crypto(format!("suite {} opens a block only as a whole", self.id())))
+    }
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -292,10 +376,19 @@ impl CipherRegistry {
     /// Note: `CIPHER_NONE` (id 0) is a valid, registered suite and will return
     /// `Some(Box::new(CipherNone))`.  It provides no confidentiality or
     /// integrity — callers should only use it when they have explicitly opted in.
+    ///
+    /// [`CIPHER_AES256_GCM`] and [`CIPHER_AES256_GCM_RT`] are the same AEAD;
+    /// they differ only in where the tag is kept ([`record_tag_len`], which
+    /// [`CipherSuite::detached_tag_len`] returns).  The
+    /// caller splits the tag off after `seal` and appends it before `open`
+    /// ([`tag`]).  [`CIPHER_AES256_GCM_NT`] seals under the same key with a
+    /// random nonce.
     pub fn get(id: CipherSuiteId) -> Option<Box<dyn CipherSuite>> {
         match id {
             CIPHER_NONE => Some(Box::new(CipherNone)),
             CIPHER_AES256_GCM => Some(Box::new(AeadAes256Gcm)),
+            CIPHER_AES256_GCM_RT => Some(Box::new(AeadAes256GcmRt)),
+            CIPHER_AES256_GCM_NT => Some(Box::new(AeadAes256GcmNt)),
             CIPHER_XTS_AES256 => Some(Box::new(XtsAes256)),
             _ => None,
         }
@@ -373,6 +466,38 @@ mod tests {
         // even when (uuid, frag, version) are identical.
         let e = BlockCtx { uuid: [1u8; 16], frag: 0, version: 0, key_epoch: 1 };
         assert_ne!(a.to_bytes(), e.to_bytes());
+    }
+
+    #[test]
+    fn record_tag_len_per_suite() {
+        assert_eq!(record_tag_len(CIPHER_NONE), Some(0));
+        assert_eq!(record_tag_len(CIPHER_AES256_GCM), Some(0));
+        assert_eq!(record_tag_len(CIPHER_XTS_AES256), Some(0));
+        assert_eq!(record_tag_len(CIPHER_AES256_GCM_RT), Some(16));
+        assert_eq!(record_tag_len(CIPHER_AES256_GCM_NT), Some(28));
+        assert_eq!(record_tag_len(5), None);
+        assert_eq!(record_tag_len(0xBEEF), None);
+    }
+
+    #[test]
+    fn write_suite_maps_gcm_to_the_random_nonce() {
+        for gcm in [CIPHER_AES256_GCM, CIPHER_AES256_GCM_RT, CIPHER_AES256_GCM_NT] {
+            assert_eq!(write_suite(gcm), CIPHER_AES256_GCM_NT);
+        }
+        assert_eq!(write_suite(CIPHER_XTS_AES256), CIPHER_XTS_AES256);
+        assert_eq!(write_suite(CIPHER_NONE), CIPHER_NONE);
+    }
+
+    #[test]
+    fn registry_gcm_tag_in_the_record_is_the_same_aead() {
+        let ctx = BlockCtx { uuid: [4; 16], frag: 1, version: 2, key_epoch: 0 };
+        let key = [9u8; 32];
+        let a = CipherRegistry::get(CIPHER_AES256_GCM).unwrap();
+        let b = CipherRegistry::get(CIPHER_AES256_GCM_RT).unwrap();
+        let sealed = a.seal(&key, &ctx, b"plaintext").unwrap();
+        assert_eq!(b.seal(&key, &ctx, b"plaintext").unwrap(), sealed);
+        assert_eq!(b.open(&key, &ctx, &sealed).unwrap(), b"plaintext");
+        assert!(CipherRegistry::get(5).is_none());
     }
 
     #[test]

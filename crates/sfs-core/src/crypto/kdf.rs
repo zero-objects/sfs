@@ -6,7 +6,7 @@
 //! container with a passphrase rather than a raw 32-byte key.  A passphrase must
 //! never be used *directly* as the AEAD root key (low entropy, no domain
 //! separation), so it is stretched through **Argon2id** with a per-container
-//! salt into a 32-byte `root_key` suitable for [`Engine::create_with_key`] /
+//! salt into a 32-byte `root_key` suitable for `Engine::create_with_key` /
 //! [`Engine::open_with_key`](crate::version::store::Engine::open_with_key).
 //!
 //! The salt is NOT secret — it only has to be stable and unique per container so

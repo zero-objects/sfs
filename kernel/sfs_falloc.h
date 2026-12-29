@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * sfs forward-region block allocator (WS8 8.2b) — session freelist + bump
+ * sfs forward-region block allocator — session freelist + bump
  * fallback, the kernel-side mirror of crates/sfs-core/src/container/alloc.rs.
  *
  * Rust model being mirrored (alloc.rs):
  *   - CatalogHead and LiveMid share ONE forward frontier (`live_hwm`,
  *     alloc.rs:425-439); the EvictionTail grows DOWNWARD from `tail_low`.
  *     The kernel equivalent: `frontier` grows up, `cap` (== tail_low, already
- *     bounded by the WAL reservation / device end via the WS1 1.3 frontier
+ *     bounded by the WAL reservation / device end via the frontier
  *     reconstruction) moves down on tail allocs. A device never grows —
  *     forward/backward collision is honest -ENOSPC (grow_for does not apply).
  *   - Per-REGION freelists (BTreeMap coalescing, alloc.rs Freelist): freed
@@ -17,10 +17,10 @@
  *     Region routing is explicit (the caller says which region a block belongs
  *     to — Rust's region_tags map, here trivial because the only freed blocks
  *     are trie node pairs [CatalogHead] and same-commit staging [LiveMid]).
- *   - SESSION-ONLY: freelists are never persisted. Reopen stays conservative —
- *     the existing frontier reconstruction (highest committed-reachable block
- *     end) is authoritative and the freelists start empty (rebuild_allocator /
- *     set_forward_frontier semantics, alloc.rs:619).
+ *   - The lists live in memory. A clean unmount writes them behind the
+ *     frontier, and the next mount takes them over (sfs_space.h); after a crash
+ *     they start empty, and the first commit that finds no room looks for the
+ *     free blocks (sfs_space_rebuild).
  *
  * Reclaim-scope semantics (alloc.rs begin_reclaim_scope:506 /
  * free_reclaimable:534, proven by sfs-core catalog_reclaim tests):
@@ -42,7 +42,7 @@
  *   nothing else (records/parent chains never point at trie nodes), so
  *   releasing them session-side is crash-safe: a crash mid-NEXT-commit
  *   recovers the freshly published root, which does not name them. Rust
- *   instead leaks these until defrag (WS11) — the kernel cannot afford that
+ *   instead leaks these until defrag — the kernel cannot afford that
  *   on a fixed-size device (monotonic growth), hence the extension. A FAILED
  *   commit calls sfs_falloc_abort(): the deferred list is dropped (the old
  *   root stays live, its nodes must stay allocated) — they are re-orphaned,
@@ -56,15 +56,21 @@
 
 #include "sfs_format.h"
 
-/* Region ids (alloc.rs Region). The EvictionTail freelist exists since WS11:
- * the retention pass frees dropped tail slots into it and
- * sfs_falloc_alloc_tail serves from it first-fit before moving `cap` down —
+/* Region ids (alloc.rs Region). The EvictionTail freelist holds the
+ * tail slots the retention pass drops; sfs_falloc_alloc_tail serves from it first-fit before moving `cap` down —
  * exactly Rust alloc_aligned's freelist-first order (alloc.rs:407) applied
  * to Region::EvictionTail. */
 #define SFS_FREG_HEAD 0   /* CatalogHead: trie node pairs */
 #define SFS_FREG_LIVE 1   /* LiveMid: records / content / meta blocks */
-#define SFS_FREG_TAIL 2   /* EvictionTail: dropped EvictedBlock slots (WS11) */
+#define SFS_FREG_TAIL 2   /* EvictionTail: dropped EvictedBlock slots */
 #define SFS_FREG_N    3
+
+/* What shares a block with its like (Rust `Part`). A removed file keeps its
+ * metadata and loses its content: in one block, the content of small files would
+ * never give a whole block back. */
+#define SFS_PACK_CONTENT 0
+#define SFS_PACK_META    1
+#define SFS_PACK_N       2
 
 struct sfs_fext {
 	u64 addr;
@@ -75,15 +81,29 @@ struct sfs_fext {
 struct sfs_flist {
 	struct sfs_fext *v;
 	u32 n, cap;
+	u8 lost;		/* something found no room on it */
 };
 
 #define SFS_FALLOC_NO_FLOOR ((u64)~0ULL)
+
+/* At most so many dead parts of pack blocks are remembered (64 KiB). */
+#define SFS_FALLOC_DEAD_MAX 4096
 
 struct sfs_falloc {
 	u64 frontier;               /* next free forward byte (live_hwm) */
 	u64 cap;                    /* exclusive bound: tail_low */
 	struct sfs_flist free_r[SFS_FREG_N];
 	u64 floor;                  /* reclaim floor; NO_FLOOR outside a commit */
+	struct sfs_flist fresh;     /* below the floor, but taken from a free
+				     * list by this commit: no published root
+				     * knows it, so a node in it that is
+				     * replaced is free at once. Without this
+				     * a commit in a container that has only
+				     * gaps left needs room for every state
+				     * of every node on its way. */
+	/* Only gaps are left: take the smallest one that is long enough, so
+	 * that the long ones stay for records. */
+	u8 tight;
 	struct sfs_flist deferred;  /* superseded committed-root node pairs
 				     * (HEAD region), released on publish */
 	struct sfs_flist deferred_live; /* superseded committed DATA blocks
@@ -91,16 +111,25 @@ struct sfs_falloc {
 				     * Option B, #65): released to the LIVE
 				     * freelist on publish, dropped on abort —
 				     * the data-block analogue of `deferred`. */
+	struct sfs_flist deferred_part; /* the same for parts of pack blocks,
+				     * to the byte */
+	/*
+	 * The bytes of pack blocks nothing names any more, as far as this
+	 * mount knows (Rust `dead_parts`). A block that lies in here whole
+	 * goes to the LIVE freelist. What is handed out leaves the list, so it
+	 * never holds a byte in use.
+	 */
+	struct sfs_flist dead;
 
 	/*
-	 * Discard bookkeeping (WS11 11.3, kernel addition — Rust Phase 1
-	 * never returns space to the OS). Conservative both-slots rule:
+	 * Discard bookkeeping (kernel addition: the Rust engine
+	 * sends no discards). Conservative both-slots rule:
 	 * after a publish the LOSER header slot still describes the previous
 	 * root, which may reference extents freed BY that publish — an
 	 * extent may only be discarded once one FULL publish has passed
 	 * since its free (the loser slot then holds a seq that no longer
 	 * references it). Explicitly-noted frees only (eviction drops,
-	 * chain/defrag frees, WS8 deferred retirement) — gap-scan space is
+	 * chain/defrag frees, deferred retirement) — gap-scan space is
 	 * NEVER discarded (it may be loser-referenced orphan history).
 	 *
 	 *   disc_pend — noted frees of the current publish window;
@@ -114,18 +143,19 @@ struct sfs_falloc {
 	struct sfs_flist disc_ok;
 
 	/*
-	 * Sub-block packing (D-2/D-15, item E) — session-RAM sub-allocator
+	 * Sub-block packing (D-2/D-15) — session-RAM sub-allocator
 	 * over the LiveMid region. Owns at most one open BASE_BLOCK-aligned
-	 * block and bump-allocates sub-slots inside it for content fragments
-	 * whose sealed length is 0 < len < BASE_BLOCK. Byte-parity authority:
-	 * core PackAllocator (version/store.rs). Session-only, exactly like
-	 * the freelists: a reopen starts with no open block (pack_base == 0)
-	 * and a partially filled block's free tail is never reconstructed for
-	 * reuse (correctness over compaction). pack_base == 0 is the "no open
+	 * block for each SFS_PACK_* and bump-allocates sub-slots inside it for content fragments
+	 * and metadata whose sealed length is 0 < len < BASE_BLOCK. Same places
+	 * as core Allocator::alloc_packed (container/alloc.rs). A mount starts
+	 * with no open block; the free rest of a block from the last session
+	 * comes back through `dead`. base == 0 is the "no open
 	 * block" sentinel — addr 0 is the header slot, never a LiveMid block.
 	 */
-	u64 pack_base;              /* open pack block base addr, 0 = none */
-	u64 pack_used;              /* bytes bump-allocated in the open block */
+	struct sfs_pack {
+		u64 base;           /* open pack block base addr, 0 = none */
+		u64 used;           /* bytes bump-allocated in the open block */
+	} pack[SFS_PACK_N];
 };
 
 /* Initialise with a reconstructed window [frontier, cap). Freelists empty
@@ -142,15 +172,18 @@ void sfs_falloc_destroy(struct sfs_falloc *a);
 u64 sfs_falloc_alloc(struct sfs_falloc *a, u64 len, int region);
 
 /*
- * Sub-block packing allocation (D-2/D-15, item E). Bump-allocate a `len`-byte
- * sub-slot (caller guarantees 0 < len < BASE_BLOCK) inside the open pack block,
+ * Sub-block packing allocation (D-2/D-15). Bump-allocate a `len`-byte
+ * sub-slot (caller guarantees 0 < len < BASE_BLOCK) inside the open pack block
+ * for `what` (SFS_PACK_*),
  * opening a fresh BASE_BLOCK LiveMid block from the frontier/freelist when the
  * payload will not fit (used + len > BASE_BLOCK). Returns the sub-slot byte
- * addr (possibly non-BASE_BLOCK-aligned) or 0 on ENOSPC. Deterministic mirror
- * of the core PackAllocator so a kernel-packed container is byte-identical to a
- * core-packed one.
+ * addr (possibly non-BASE_BLOCK-aligned) or 0 on ENOSPC. Places are chosen as in
+ * Allocator::alloc_packed.
  */
-u64 sfs_falloc_alloc_packed(struct sfs_falloc *a, u64 len);
+u64 sfs_falloc_alloc_packed(struct sfs_falloc *a, u64 len, int what);
+
+/* The next part of either kind opens a new block. */
+void sfs_falloc_close_packs(struct sfs_falloc *a);
 
 /* EvictionTail allocation: first-fit from the TAIL freelist (alloc.rs:407),
  * else cap -= round_up_block(len); returns the block's address or 0 when the
@@ -159,7 +192,7 @@ u64 sfs_falloc_alloc_tail(struct sfs_falloc *a, u64 len);
 
 /* First-fit PEEK (alloc.rs first_fit:545): lowest freelist address in
  * `region` that fits round_up_block(len), without taking it. 0 = none.
- * The defrag pass (WS11 11.2) uses it to decide whether a fragment can move
+ * The defrag pass uses it to decide whether a fragment can move
  * to a strictly lower address before committing to the allocation. */
 u64 sfs_falloc_peek(const struct sfs_falloc *a, u64 len, int region);
 
@@ -168,15 +201,19 @@ u64 sfs_falloc_peek(const struct sfs_falloc *a, u64 len, int region);
  * block as leaked; that is always safe). */
 int sfs_falloc_free(struct sfs_falloc *a, u64 addr, u64 len, int region);
 
+/* Take over [addr, addr+len) from the list of the last session: whole blocks to
+ * the LIVE freelist, the rest as dead parts of pack blocks. */
+void sfs_falloc_adopt(struct sfs_falloc *a, u64 addr, u64 len);
+
 /* Open the commit's reclaim scope: floor = current frontier (kept at the
  * lower value if a scope is somehow already open — alloc.rs:506). */
 void sfs_falloc_begin(struct sfs_falloc *a);
 
 /*
  * Supersession hook for one CoW trie node pair (SFS_TRIE_PAIR_SIZE at `addr`):
- *   addr >= floor → allocated within this commit, freed for immediate reuse
- *                    (Rust free_reclaimable parity);
- *   addr <  floor → referenced by (or contemporary with) the COMMITTED root:
+ *   addr >= floor, or taken from a free list by this commit (`fresh`)
+ *                  → allocated within this commit, freed for immediate reuse;
+ *   else           → referenced by (or contemporary with) the COMMITTED root:
  *                    deferred until publish (kernel extension, see above).
  * No scope open → no-op (Rust: free_node_cow outside a transaction).
  * Best-effort: on allocation failure the block is silently leaked (safe).
@@ -208,10 +245,45 @@ void sfs_falloc_publish(struct sfs_falloc *a);
  * never referenced by any published header, so reusing them later is safe. */
 void sfs_falloc_abort(struct sfs_falloc *a);
 
+/*
+ * Forget the free lists of the forward region and set the frontier; the caller
+ * then frees every gap below it (sfs_space_rebuild).
+ */
+void sfs_falloc_reset_forward(struct sfs_falloc *a, u64 frontier);
+
+/* The tail shrank: [old cap, cap) is part of the free middle again. */
+void sfs_falloc_raise_cap(struct sfs_falloc *a, u64 cap);
+
+/* Is the tail block at `addr` one that was dropped? */
+int sfs_falloc_tail_is_free(const struct sfs_falloc *a, u64 addr);
+
+/* 1: gaps of the forward region found no room on their lists since the last
+ * sfs_falloc_reset_forward(). */
+int sfs_falloc_lost(const struct sfs_falloc *a);
+
+/*
+ * The parts of the tail before `end` that are in use, by address: with *i = 0 and
+ * *at = a->cap at first, 1 for [*at, *stop) and 0 after the last one. The next call
+ * begins with *at = *stop.
+ */
+int sfs_falloc_tail_used(const struct sfs_falloc *a, u64 end, u32 *i, u64 *at,
+			 u64 *stop);
+
+/* What is free from `start` on is not any more: the tail ends there. */
+void sfs_falloc_close_top(struct sfs_falloc *a, u64 start);
+
 /* Total free bytes in `region`'s freelist (tests / diagnostics). */
 u64 sfs_falloc_free_bytes(const struct sfs_falloc *a, int region);
 
-/* ── Discard tracking (WS11 11.3) ─────────────────────────────────────────
+/* The largest fragment size for which `need` bytes of content find room: the free
+ * extents hold that much in pieces of 1 << exp bytes. SFS_FRAGSIZE_FLOOR_EXP if
+ * none does. */
+u8 sfs_falloc_fragsize_exp(const struct sfs_falloc *a, u64 need);
+
+/* What the publish of the open commit gives back. */
+u64 sfs_falloc_replaced(const struct sfs_falloc *a);
+
+/* ── Discard tracking ─────────────────────────────────────────────────────
  *
  * Note a just-freed extent as a future discard candidate (coalescing insert
  * into disc_pend; best-effort — an insert failure only loses a discard).

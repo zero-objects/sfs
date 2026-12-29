@@ -65,7 +65,7 @@ pub struct RankedCap {
 /// Rank `supported` cipher suites by their MEASURED relative speed on this hardware.
 ///
 /// For each suite ID that [`CipherRegistry::get`] recognises, runs
-/// [`BENCH_ITERATIONS`] rounds of `seal` + `open` on a [`BENCH_BUFFER_BYTES`]-byte
+/// `BENCH_ITERATIONS` rounds of `seal` + `open` on a `BENCH_BUFFER_BYTES`-byte
 /// in-memory plaintext, then sorts ascending by total elapsed time and assigns
 /// ranks 1..=N (1 = fastest).
 ///
@@ -82,7 +82,7 @@ pub struct RankedCap {
 /// # Notes
 ///
 /// - Only relative ranks are returned.  Absolute timing data is never exposed.
-/// - XTS requires plaintext ≥ 16 bytes — the fixed [`BENCH_BUFFER_BYTES`] buffer
+/// - XTS requires plaintext ≥ 16 bytes — the fixed `BENCH_BUFFER_BYTES` buffer
 ///   satisfies this constraint trivially.
 pub fn rank_capabilities(supported: &[CipherSuiteId]) -> Vec<RankedCap> {
     // Build the fixed plaintext and ctx once.

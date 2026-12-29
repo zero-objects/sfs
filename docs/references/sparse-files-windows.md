@@ -22,11 +22,9 @@ Without step 1, the file is treated as a regular (dense) file. Without step 2, a
 
 **Result**: On Windows, growing a container via `set_len` allocates real disk space for the zero-filled extension. This is a documented gap compared to Unix behaviour.
 
-## What we do in Task 2
+## What sfs does
 
-We do NOT implement sparse files on Windows. `set_len` creates a dense file with zeros. Behaviour is functionally correct (reads from unwritten regions return zeros), but not storage-efficient.
-
-A future task could implement Windows sparse support using `DeviceIoControl` via the `windows-sys` crate. This is documented as a known gap.
+Sparse files are not implemented on Windows. `set_len` creates a dense file with zeros. Behaviour is functionally correct (reads from unwritten regions return zeros), but not storage-efficient.
 
 ## Reads from unwritten regions
 

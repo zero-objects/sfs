@@ -1,4 +1,4 @@
-//! Phase 5 Task 10: Per-container block-size padding (D-11) integration tests.
+//! Per-container block-size padding (D-11) integration tests.
 //!
 //! Verifies that:
 //! 1. `padded_blocks_uniform_size` — every content block's on-disk ciphertext
@@ -17,8 +17,8 @@ use tempfile::tempdir;
 
 // Minimum fragment size used by sfs (FRAGSIZE_FLOOR_EXP = 12 → 4096 bytes).
 const FRAG_SIZE: usize = 4096;
-// GCM tag length appended to plaintext during sealing.
-const GCM_TAG_LEN: usize = 16;
+// Nonce and GCM tag appended to the ciphertext of an exported block.
+const GCM_TAG_LEN: usize = sfs_core::crypto::tag::NONCE_TAG_LEN;
 
 // ── Test 1: padded_blocks_uniform_size ───────────────────────────────────────
 //
@@ -202,7 +202,7 @@ fn padding_off_by_default() {
         frag1_ct.len() < full_ct_len,
         "default (pad_blocks=false): last fragment ciphertext must be shorter than full block"
     );
-    // Exact check: 42 plaintext bytes + 16-byte GCM tag.
+    // Exact check: 42 plaintext bytes + nonce and GCM tag.
     assert_eq!(
         frag1_ct.len(),
         42 + GCM_TAG_LEN,
@@ -302,4 +302,25 @@ fn padded_block_export_uniform() {
         frag1_ct, frag1_b,
         "re-exported frag1 from B must match A's export"
     );
+}
+
+/// A change of the cipher seals the padded length again.  Before, it stored the
+/// last fragment in its true length.
+#[test]
+fn recipher_keeps_the_length_hidden() {
+    use sfs_core::crypto::{CIPHER_AES256_GCM, CIPHER_NONE, CIPHER_XTS_AES256};
+    let dir = tempdir().unwrap();
+    let mut eng = Engine::create_padded(&dir.path().join("c.sfs")).unwrap();
+    let content: Vec<u8> = (0..FRAG_SIZE + 42).map(|i| (i % 251) as u8).collect();
+    eng.create_unit("/f").unwrap();
+    eng.write("/f", 0, &content).unwrap();
+    for (suite, extra) in [(CIPHER_XTS_AES256, 0), (CIPHER_NONE, 0), (CIPHER_AES256_GCM, GCM_TAG_LEN)] {
+        eng.recipher(suite).unwrap();
+        let unit = eng.sync_manifest().unwrap().remove(0);
+        for (frag, version) in unit.frag_versions.iter().enumerate() {
+            let (sealed, _) = eng.export_block(unit.uuid, frag as u32, *version).unwrap();
+            assert_eq!(sealed.len(), FRAG_SIZE + extra, "suite {suite}, fragment {frag}");
+        }
+        assert_eq!(eng.read("/f").unwrap(), content, "suite {suite}");
+    }
 }

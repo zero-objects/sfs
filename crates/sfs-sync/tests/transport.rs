@@ -15,7 +15,7 @@ fn uuid(seed: u8) -> [u8; 16] {
 /// Helper: build a VersionVector with one bump on host alias 0.
 fn vv_one_bump() -> VersionVector {
     let mut vv = VersionVector::new();
-    vv.bump(0);
+    vv.bump(0).unwrap();
     vv
 }
 
@@ -117,9 +117,9 @@ fn multiple_units_and_account_isolation() {
         .unwrap();
 
     let mut vv_a = VersionVector::new();
-    vv_a.bump(0);
+    vv_a.bump(0).unwrap();
     let mut vv_b = VersionVector::new();
-    vv_b.bump(1);
+    vv_b.bump(1).unwrap();
 
     transport.set_vv("alice", unit_a, vv_a.clone()).unwrap();
     transport.set_vv("bob", unit_b, vv_b.clone()).unwrap();

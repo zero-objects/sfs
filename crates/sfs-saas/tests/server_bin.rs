@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use sfs_saas::config::AtRest;
 use sfs_saas::server::{serve_tls, serve_tls_with_ttl};
-use sfs_saas::store::EngineStore;
+use sfs_saas::account::AccountStore;
 use sfs_saas::{srp, wire};
 
 // ── TempFile helper ──────────────────────────────────────────────────────────
@@ -178,7 +178,7 @@ async fn smoke_start_register_shutdown_checkpoint_survives() {
     let (cert_der, key_der) = gen_cert();
 
     // Open the store at the temp path.
-    let store = EngineStore::open(tmp.path(), &AtRest::None).expect("open store");
+    let store = AccountStore::open(tmp.path(), &AtRest::None).expect("open store");
 
     // Start the in-process TLS server (ephemeral port via serve_tls wrapper).
     let handle = serve_tls(store, cert_der.clone(), key_der)
@@ -214,7 +214,7 @@ async fn smoke_start_register_shutdown_checkpoint_survives() {
 
     // Reopen the container and assert the account survived checkpoint.
     let store2 =
-        EngineStore::open(tmp.path(), &AtRest::None).expect("reopen store after shutdown");
+        AccountStore::open(tmp.path(), &AtRest::None).expect("reopen store after shutdown");
     let creds = store2
         .get_credentials("alice@test")
         .expect("get_credentials after reopen");
@@ -236,7 +236,7 @@ async fn token_ttl_zero_rejects_authed_request() {
     let (cert_der, key_der) = gen_cert();
 
     // Use TTL=0 so every minted token is immediately expired.
-    let store = EngineStore::open(tmp.path(), &AtRest::None).expect("open store");
+    let store = AccountStore::open(tmp.path(), &AtRest::None).expect("open store");
     let handle = serve_tls_with_ttl(store, cert_der.clone(), key_der, 0, ephemeral_addr())
         .await
         .expect("serve_tls_with_ttl");
@@ -306,7 +306,7 @@ async fn token_ttl_zero_real_token_expires_and_is_evicted() {
     let (cert_der, key_der) = gen_cert();
 
     // TTL=0: tokens expire at the moment of minting.
-    let store = EngineStore::open(tmp.path(), &AtRest::None).expect("open store");
+    let store = AccountStore::open(tmp.path(), &AtRest::None).expect("open store");
     let handle = serve_tls_with_ttl(store, cert_der.clone(), key_der, 0, ephemeral_addr())
         .await
         .expect("serve_tls_with_ttl");

@@ -1,257 +1,308 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sfs directory read path — .iterate_shared (readdir) over the key catalog.
+ * readdir. The entries of a directory are the keys that begin with its path and
+ * a '/', up to the next '/'. An open directory takes them all at its beginning,
+ * so what is made or removed meanwhile does not move the others.
  *
- * Directory listing is a prefix scan of the KEY catalog (raw path bytes ->
- * 16-byte UUID). docs/kernel-driver/02-catalog-trie.md §6.3/§"readdir":
- *   prefix  = dir_path ending with '/'          (root: "/")
- *   for each (path, uuid) from scan_prefix(prefix), sorted by raw key bytes:
- *       rest    = path[len(prefix)..]
- *       segment = rest up to (but excluding) the first '/'
- *       a '/' in rest ⇒ segment is (also) a directory
- *   deduplicate consecutive equal segments (implicit directories: many keys
- *   share an intermediate segment; sorted input ⇒ compare against the last one).
- *
- * The dir path is recovered from the dentry via dentry_path_raw(), which yields
- * exactly the container key space ("/foo/bar", leading slash, no trailing) —
- * it is relative to this filesystem's root, matching the key encoding.
+ * The position of an entry is a hash of its name. It stays the same whatever
+ * else changes in the directory, also for the next open: an NFS server opens it
+ * for every call and goes on at a position from before.
  */
-
 #include "sfs_fs.h"
-#include "sfs_internal.h"   /* sfs_fs_ioctl (WS11 maintenance) */
 
-#include <linux/slab.h>
 #include <linux/dcache.h>
-#include <linux/string.h>
-#include <linux/limits.h>
-#include <linux/fs.h>
-#include <linux/err.h>
+#include <linux/slab.h>
+#include <linux/sort.h>
+#include <linux/xxhash.h>
 
-/*
- * ctx->pos cookie scheme: 0 and 1 are "." and ".." (owned by dir_emit_dots).
- * Real entries are indexed 0,1,2,... in deduplicated scan order; entry k has
- * cookie k + 2. `target` is the first entry index we still owe userspace on
- * this call (= ctx->pos - 2 captured after the dots). `uniq_index` counts
- * unique segments seen so far in the (re)scan; entries below `target` are
- * replayed only to rebuild dedup state, not emitted.
- */
-struct sfs_readdir_state {
-	struct dir_context *ctx;
-	struct sfs_ns *ns;   /* pending namespace overlay; ns_lock held */
-	const u8 *prefix;
-	u32 prefix_len;
-	u32 added_idx;       /* merge cursor into ns->added (sorted) */
-	u64 target;
-	u64 uniq_index;
-	u32 last_seg_len;
-	int have_last;
-	char last_seg[NAME_MAX + 1];
+struct dir_entry {
+	u64 pos;		/* 2 and more; ascending */
+	u64 ino;
+	u32 name, len;		/* in dir_list.names */
+	bool key;		/* the entry has a key, ino is from there */
+	bool dir;		/* there are keys below it */
 };
 
-/* Emit ONE unique segment (dedup + cookie bookkeeping). Returns non-zero
- * when the dir_context buffer is full (stop the scan). */
-static int sfs_readdir_emit_seg(struct sfs_readdir_state *st, const u8 *rest,
-				u32 seg_len, int has_slash, u64 ino)
+struct dir_list {
+	struct dir_entry *v;
+	u32 n, cap;
+	char *names;
+	u32 names_len, names_cap;
+	/* While the list is made. */
+	struct super_block *sb;
+	const struct sfs_ns *ns;
+	u32 prefix_len;
+};
+
+static void list_free(struct dir_list *l)
 {
-	/* Dedup against the previous unique segment (input is sorted). */
-	if (st->have_last && seg_len == st->last_seg_len &&
-	    memcmp(rest, st->last_seg, seg_len) == 0)
+	if (!l)
+		return;
+	kvfree(l->v);
+	kvfree(l->names);
+	kfree(l);
+}
+
+/* A buffer of twice the size with the first `used` bytes, or NULL. */
+static void *grown(void *old, size_t used, size_t size)
+{
+	void *new = kvmalloc(size, GFP_KERNEL);
+
+	if (new && old)
+		memcpy(new, old, used);
+	if (new)
+		kvfree(old);
+	return new;
+}
+
+static int entry_add(struct dir_list *l, const u8 *name, u32 len, u64 ino,
+		    bool key, bool dir)
+{
+	struct dir_entry *e;
+
+	/* Nobody could ask for one that long. */
+	if (len == 0 || len > NAME_MAX)
 		return 0;
+	if (l->n == l->cap) {
+		u32 cap = l->cap ? l->cap * 2 : 64;
 
-	memcpy(st->last_seg, rest, seg_len);
-	st->last_seg_len = seg_len;
-	st->have_last = 1;
-
-	if (st->uniq_index >= st->target) {
-		unsigned int type = has_slash ? DT_DIR : DT_UNKNOWN;
-
-		if (!dir_emit(st->ctx, (const char *)rest, seg_len, ino, type))
-			return 1;   /* buffer full; ctx->pos still points here */
-		st->ctx->pos = st->uniq_index + 3;   /* = 2 + (uniq_index + 1) */
+		e = grown(l->v, l->n * sizeof(*e), cap * sizeof(*e));
+		if (!e)
+			return -ENOMEM;
+		l->v = e;
+		l->cap = cap;
 	}
-	st->uniq_index++;
+	if (l->names_cap - l->names_len < len) {
+		u32 cap = max(l->names_cap * 2, 4096u);
+		char *names = grown(l->names, l->names_len, cap);
+
+		if (!names)
+			return -ENOMEM;
+		l->names = names;
+		l->names_cap = cap;
+	}
+	memcpy(l->names + l->names_len, name, len);
+	e = &l->v[l->n++];
+	e->pos = 2 + (xxh64(name, len, 0) >> 2);
+	e->ino = ino;
+	e->name = l->names_len;
+	e->len = len;
+	e->key = key;
+	e->dir = dir;
+	l->names_len += len;
 	return 0;
 }
 
-/* Split one overlay/trie key (already prefix-matched) into its first
- * segment. Returns segment length (0 = skip), sets *has_slash. */
-static u32 sfs_readdir_seg(struct sfs_readdir_state *st, const u8 *key,
-			   u32 key_len, const u8 **rest_out, int *has_slash)
+static int list_cb(void *ud, const u8 *key, u32 klen, const u8 *val, u32 vlen)
 {
-	const u8 *rest = key + st->prefix_len;
-	u32 rest_len = key_len - st->prefix_len;
-	u32 seg_len = 0;
+	struct dir_list *l = ud;
+	const u8 *name = key + l->prefix_len;
+	u32 len = klen - l->prefix_len;
 
-	if (rest_len == 0)
+	if (!val)
+		return entry_add(l, name, len - 1, 0, false, true);
+	/* Gone, or the overlay has it again. */
+	if (sfs_ns_lookup(l->ns, key, klen, NULL) != SFS_NS_NONE)
 		return 0;
-	while (seg_len < rest_len && rest[seg_len] != '/')
-		seg_len++;
-	*has_slash = (seg_len < rest_len);
-	*rest_out = rest;
-	/* Empty segment (leading '/') or over-long component: skip without
-	 * touching dedup/index — corrupt or unrepresentable. */
-	if (seg_len == 0 || seg_len > NAME_MAX)
-		return 0;
-	return seg_len;
+	if (vlen != SFS_UUID_LEN)
+		return -EUCLEAN;
+	return entry_add(l, name, len, sfs_le64(val), true, false);
 }
 
-/* Merge every pending ADDED key (renamed-in names, sorted like the trie
- * scan) whose segment sorts strictly BEFORE (limit,limit_len) — or all of
- * them when limit is NULL (end of scan). Returns non-zero on buffer-full. */
-static int sfs_readdir_drain_added(struct sfs_readdir_state *st,
-				   const u8 *limit, u32 limit_len)
+/* What waits for a commit. */
+static int list_pending(struct dir_list *l, const char *prefix)
 {
-	while (st->added_idx < st->ns->added_n) {
-		const struct sfs_ns_key *e = &st->ns->added[st->added_idx];
-		const u8 *rest;
-		u32 seg_len;
-		int has_slash = 0;
+	u32 i = sfs_ns_added_lower_bound(l->ns, (const u8 *)prefix,
+					 l->prefix_len);
+	const struct sfs_ns_key *k;
+	int err = 0;
 
-		if (e->len < st->prefix_len ||
-		    memcmp(e->key, st->prefix, st->prefix_len) != 0)
-			return 0;   /* sorted: past the prefix range */
-		seg_len = sfs_readdir_seg(st, e->key, e->len, &rest,
-					  &has_slash);
-		if (seg_len && limit) {
-			u32 n = seg_len < limit_len ? seg_len : limit_len;
-			int c = memcmp(rest, limit, n);
+	for (; !err && (k = sfs_ns_added_at(l->ns, i)) != NULL; i++) {
+		const u8 *name = k->key + l->prefix_len, *slash;
+		u32 len = k->len - l->prefix_len;
 
-			if (c > 0 || (c == 0 && seg_len >= limit_len))
-				return 0;   /* >= the trie segment: later */
+		if (k->len < l->prefix_len ||
+		    memcmp(k->key, prefix, l->prefix_len) != 0)
+			break;
+		slash = memchr(name, '/', len);
+		if (!slash)
+			err = entry_add(l, name, len, sfs_le64(k->uuid), true,
+				       false);
+		else if (!l->n || !l->v[l->n - 1].dir ||
+			 l->v[l->n - 1].len != slash - name ||
+			 memcmp(l->names + l->v[l->n - 1].name, name,
+				slash - name) != 0)
+			err = entry_add(l, name, slash - name, 0, false, true);
+	}
+	return err;
+}
+
+static int entry_cmp(const void *pa, const void *pb, const void *names)
+{
+	const struct dir_entry *a = pa, *b = pb;
+
+	if (a->pos != b->pos)
+		return a->pos < b->pos ? -1 : 1;
+	return sfs_key_cmp((const u8 *)names + a->name, a->len,
+			   (const u8 *)names + b->name, b->len);
+}
+
+/* An entry that has only keys below it: is one of them still there, and which
+ * number does the directory have? 1, 0 or an error. */
+static int implicit_entry(struct dir_list *l, const char *prefix,
+			  struct dir_entry *e)
+{
+	u8 uuid[SFS_UUID_LEN];
+	u32 len = l->prefix_len + e->len;
+	char *path = kmalloc(len + 1, GFP_KERNEL);
+	int r;
+
+	if (!path)
+		return -ENOMEM;
+	memcpy(path, prefix, l->prefix_len);
+	memcpy(path + l->prefix_len, l->names + e->name, e->len);
+	path[len] = '\0';
+	r = sfs_has_entries(l->sb, path, len);
+	if (r > 0) {
+		int err = sfs_implicit_dir(l->sb, path, len, uuid);
+
+		if (err)
+			r = err;
+		else
+			e->ino = sfs_le64(uuid);
+	}
+	kfree(path);
+	return r;
+}
+
+/* Sort, and make one entry of what has the same name. */
+static int list_finish(struct dir_list *l, const char *prefix)
+{
+	u32 i, k, n = 0;
+	int r;
+
+	sort_r(l->v, l->n, sizeof(*l->v), entry_cmp, NULL, l->names);
+	for (i = 0; i < l->n; i = k) {
+		struct dir_entry e = l->v[i];
+
+		for (k = i + 1; k < l->n && l->v[k].len == e.len &&
+		     memcmp(l->names + l->v[k].name, l->names + e.name,
+			    e.len) == 0; k++) {
+			if (l->v[k].key)
+				e.ino = l->v[k].ino;
+			e.key |= l->v[k].key;
+			e.dir |= l->v[k].dir;
 		}
-		if (seg_len &&
-		    sfs_readdir_emit_seg(st, rest, seg_len, has_slash,
-					 !has_slash ? sfs_le64(e->uuid) : 0))
-			return 1;
-		st->added_idx++;
+		if (!e.key) {
+			r = implicit_entry(l, prefix, &e);
+			if (r < 0)
+				return r;
+			if (r == 0)
+				continue;
+		}
+		if (n && e.pos <= l->v[n - 1].pos)
+			e.pos = l->v[n - 1].pos + 1;
+		l->v[n++] = e;
 	}
+	l->n = n;
 	return 0;
 }
 
-/* sfs_trie_emit_fn: one (key,val) whose key starts with `prefix`. */
-static int sfs_readdir_emit(void *ud, const u8 *key, u32 key_len,
-			    const u8 *val, u32 val_len)
+static struct dir_list *list_make(struct dentry *dentry)
 {
-	struct sfs_readdir_state *st = ud;
-	const u8 *rest;
-	u32 rest_len, seg_len;
-	int has_slash;
+	struct super_block *sb = dentry->d_sb;
+	struct sfs_sb_info *sbi = SFS_SB(sb);
+	struct dir_list *l = kzalloc(sizeof(*l), GFP_KERNEL);
+	char *prefix;
+	u32 len;
+	int err;
 
-	/* Defensive: scan only yields prefix matches, but never trust length. */
-	if (key_len < st->prefix_len ||
-	    memcmp(key, st->prefix, st->prefix_len) != 0)
-		return 0;
-
-	/* Pending unlink/rename-away (WS4): the on-disk key is dead. */
-	if (sfs_ns_is_removed(st->ns, key, key_len))
-		return 0;
-
-	(void)rest_len;
-	seg_len = sfs_readdir_seg(st, key, key_len, &rest, &has_slash);
-	if (seg_len == 0)
-		return 0;
-
-	/* Sorted merge (WS4 4.2): pending renamed-in names that sort before
-	 * this on-disk segment are emitted first, keeping the deduplicated
-	 * cookie sequence deterministic across re-scans. */
-	if (sfs_readdir_drain_added(st, rest, seg_len))
-		return 1;
-
-	/* ino: for a direct child (no slash) `val` is its own UUID, so the
-	 * low 8 bytes LE match sfs_inode_set's i_ino. For an implicit
-	 * ancestor directory `val` belongs to a deeper key → use 0. */
-	return sfs_readdir_emit_seg(st, rest, seg_len, has_slash,
-				    (!has_slash && val_len >= 8)
-					    ? sfs_le64(val) : 0);
+	if (!l)
+		return ERR_PTR(-ENOMEM);
+	down_read(&sbi->ns_sem);
+	prefix = sfs_path_of(dentry, &len);
+	if (IS_ERR(prefix)) {
+		err = PTR_ERR(prefix);
+		goto out;
+	}
+	if (len > 1)
+		prefix[len++] = '/';	/* there is room: sfs_path_of() */
+	l->sb = sb;
+	l->ns = &sbi->ns;
+	l->prefix_len = len;
+	err = sfs_trie_list(sb, sfs_sb_block_read, &sbi->crypto,
+			    sbi->hdr.key_root, (const u8 *)prefix, len, list_cb,
+			    l);
+	if (!err)
+		err = list_pending(l, prefix);
+	if (!err)
+		err = list_finish(l, prefix);
+	kfree(prefix);
+out:
+	up_read(&sbi->ns_sem);
+	if (err) {
+		list_free(l);
+		return ERR_PTR(err == -EBADMSG ? -EIO : err);
+	}
+	return l;
 }
 
-/* .iterate_shared — v6.12 include/linux/fs.h:2072 (docs 05 §4). */
 static int sfs_readdir(struct file *file, struct dir_context *ctx)
 {
-	struct inode *dir = file_inode(file);
-	struct super_block *sb = dir->i_sb;
-	struct sfs_sb_info *sbi = SFS_SB(sb);
-	struct dentry *dentry = file->f_path.dentry;
-	struct sfs_readdir_state *st = NULL;
-	char *pathbuf = NULL, *prefix = NULL;
-	char *p;
-	u32 plen, prefix_len;
-	int ret;
+	struct dir_list *l = file->private_data;
+	u32 lo = 0, hi;
 
-	/* "." and ".." — advances ctx->pos to 2 when starting from the top. */
+	if (ctx->pos == 0 || !l) {
+		file->private_data = NULL;
+		list_free(l);
+		if (IS_DEADDIR(file_inode(file)))
+			return -ENOENT;
+		l = list_make(file_dentry(file));
+		if (IS_ERR(l))
+			return PTR_ERR(l);
+		file->private_data = l;
+	}
 	if (!dir_emit_dots(file, ctx))
 		return 0;
+	for (hi = l->n; lo < hi; ) {
+		u32 mid = lo + (hi - lo) / 2;
 
-	pathbuf = kmalloc(PATH_MAX, GFP_KERNEL);
-	prefix = kmalloc(PATH_MAX + 1, GFP_KERNEL);
-	st = kzalloc(sizeof(*st), GFP_KERNEL);
-	if (!pathbuf || !prefix || !st) {
-		ret = -ENOMEM;
-		goto out;
+		if (l->v[mid].pos < (u64)ctx->pos)
+			lo = mid + 1;
+		else
+			hi = mid;
 	}
+	for (; lo < l->n; lo++) {
+		const struct dir_entry *e = &l->v[lo];
 
-	/* Path relative to this fs root: "/" for root, "/foo/bar" otherwise —
-	 * exactly the key encoding. Fills from the end of pathbuf. */
-	p = dentry_path_raw(dentry, pathbuf, PATH_MAX);
-	if (IS_ERR(p)) {
-		ret = PTR_ERR(p);
-		goto out;
+		ctx->pos = e->pos;
+		/* What an entry with a key is, only its record says. */
+		if (!dir_emit(ctx, l->names + e->name, e->len, e->ino,
+			      e->dir ? DT_DIR : DT_UNKNOWN))
+			return 0;
 	}
-	plen = strlen(p);
+	ctx->pos = S64_MAX;
+	return 0;
+}
 
-	/* prefix = dir_path + '/'. Root is already "/" — don't double the slash. */
-	if (plen == 1 && p[0] == '/') {
-		prefix[0] = '/';
-		prefix_len = 1;
-	} else {
-		memcpy(prefix, p, plen);
-		prefix[plen] = '/';
-		prefix_len = plen + 1;
-	}
+static int sfs_dir_release(struct inode *inode, struct file *file)
+{
+	list_free(file->private_data);
+	return 0;
+}
 
-	st->ctx = ctx;
-	st->ns = &sbi->ns;
-	st->prefix = (const u8 *)prefix;
-	st->prefix_len = prefix_len;
-	st->target = (ctx->pos >= 2) ? (u64)ctx->pos - 2 : 0;
-	st->uniq_index = 0;
-	st->have_last = 0;
-	st->last_seg_len = 0;
-
-	/*
-	 * The whole enumeration runs under ns_lock so the overlay (removed
-	 * filter + sorted merge of renamed-in keys) is a stable snapshot;
-	 * the trie scan under it only reads (sb_bread), and namespace ops /
-	 * the commit's consume take ns_lock without holding other locks we
-	 * could deadlock against.
-	 */
-	mutex_lock(&sbi->ns_lock);
-	st->added_idx = sfs_ns_added_lower_bound(&sbi->ns, st->prefix,
-						 st->prefix_len);
-	/* dev = super_block *, read = sfs_sb_block_read (matches sfs_block_read_fn). */
-	ret = sfs_trie_scan(sb, sfs_sb_block_read, &sbi->crypto,
-			    sbi->hdr.key_root, st->prefix, st->prefix_len,
-			    sfs_readdir_emit, st);
-	/* ret < 0: I/O/corruption. ret > 0: stopped early by cb (buffer full) —
-	 * that is a normal "come back later", not an error. ret == 0: completed. */
-	if (ret == 0)
-		sfs_readdir_drain_added(st, NULL, 0);   /* tail of the merge */
-	mutex_unlock(&sbi->ns_lock);
-	if (ret < 0)
-		goto out;
-	ret = 0;
-
-out:
-	kfree(st);
-	kfree(prefix);
-	kfree(pathbuf);
-	return ret;
+/* Positions are hashes, no byte offsets. */
+static loff_t sfs_dir_llseek(struct file *file, loff_t offset, int whence)
+{
+	return generic_file_llseek_size(file, offset, whence, S64_MAX, S64_MAX);
 }
 
 const struct file_operations sfs_dir_ops = {
-	.llseek		= generic_file_llseek,
-	.read		= generic_read_dir,	/* read(2) on a directory → -EISDIR */
+	.llseek		= sfs_dir_llseek,
+	.read		= generic_read_dir,
 	.iterate_shared	= sfs_readdir,
-	.unlocked_ioctl	= sfs_fs_ioctl,		/* WS11 maintenance (fs-wide) */
+	.release	= sfs_dir_release,
+	.fsync		= sfs_fsync,
+	.unlocked_ioctl	= sfs_fs_ioctl,
 	.compat_ioctl	= sfs_fs_ioctl,
 };

@@ -1,0 +1,94 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>sfs-wasm</title>
+<pre id="out"></pre>
+<script type="module">
+// Containers made, kept, opened and read in the browser itself.  `run.py`
+// serves this page and waits for its report.
+import init, { SfsReader, SfsWriter } from "./pkg/sfs_wasm.js";
+
+const lines = [];
+let failed = 0;
+const check = (name, ok) => { lines.push(`${ok ? "ok  " : "FAIL"} ${name}`); failed += !ok; };
+const throws = (f) => { try { f(); return false; } catch { return true; } };
+const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const random = (n) => crypto.getRandomValues(new Uint8Array(n));
+const bytes = (n, tag) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + (i >> 9) + tag) & 255);
+
+/** Keeps `image` in IndexedDB and returns what comes back from it. */
+const kept = async (name, image) => {
+  const done = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  const open = indexedDB.open("sfs", 1);
+  open.onupgradeneeded = () => open.result.createObjectStore("containers");
+  const db = await done(open);
+  await done(db.transaction("containers", "readwrite").objectStore("containers").put(image, name));
+  const back = await done(db.transaction("containers").objectStore("containers").get(name));
+  db.close();
+  return back;
+};
+
+/** Fills a container; returns the content each file has to have. */
+const fill = (w) => {
+  const big = bytes(5 << 20, 7);
+  w.mkdir("/dir");
+  w.writeFile("/dir/hello.txt", new TextEncoder().encode("hi from the browser"));
+  w.writeFile("/big", big);
+  const piece = bytes(70000, 99);
+  w.writeAt("/big", 262144n - 100n, piece);
+  big.set(piece, 262144 - 100);
+  w.writeFile("/cut", bytes(20000, 3));
+  w.truncate("/cut", 5000n);
+  w.writeFile("/größe ☃", bytes(1, 1));
+  return { "/dir/hello.txt": new TextEncoder().encode("hi from the browser"), "/big": big, "/cut": bytes(20000, 3).slice(0, 5000), "/größe ☃": bytes(1, 1) };
+};
+
+const reads = (name, r, files) => {
+  const list = r.list("/");
+  check(`${name}: list`, Object.keys(files).every((f) => list.includes(f)));
+  for (const [path, want] of Object.entries(files)) check(`${name}: ${path}`, same(r.read(path), want));
+  check(`${name}: readAt`, same(r.readAt("/big", 1234567n, 300000), files["/big"].slice(1234567, 1534567)));
+  check(`${name}: readAt at the end`, r.readAt("/big", 5n << 20n, 10).length === 0);
+  check(`${name}: a missing file`, throws(() => r.read("/none")));
+};
+
+try {
+  await init();
+  for (const cipher of ["none", "xts", "gcm"]) {
+    const key = random(32);
+    const w = SfsWriter.create(key, cipher);
+    const files = fill(w);
+    const image = await kept(cipher, w.snapshot());
+    reads(cipher, SfsReader.open(image, key), files);
+    if (cipher !== "none") check(`${cipher}: another key`, throws(() => SfsReader.open(image, random(32))));
+    // Two containers with the same content under one key do not look alike.
+    if (cipher === "gcm") {
+      const again = SfsWriter.create(key, cipher);
+      fill(again);
+      check("gcm: nonces are random", !same(image, again.snapshot()));
+    }
+  }
+
+  const w = SfsWriter.createWithPassword("correct horse", "gcm");
+  const files = fill(w);
+  const image = await kept("password", w.snapshot());
+  reads("password", SfsReader.openWithPassword(image, "correct horse"), files);
+  check("password: another one", throws(() => SfsReader.openWithPassword(image, "wrong")));
+
+  const key = random(32);
+  const signer = SfsWriter.createSigned(key, "gcm", random(32));
+  const signedFiles = fill(signer);
+  const signed = await kept("signed", signer.snapshot());
+  reads("signed", SfsReader.open(signed, key), signedFiles);
+  // One changed byte in the middle of the large file: found, not read.
+  const damaged = signed.slice();
+  damaged[2 << 20] ^= 1;
+  check("signed: a changed byte", throws(() => SfsReader.open(damaged, key).read("/big")));
+  check("a key of 31 bytes", throws(() => SfsWriter.create(random(31), "gcm")));
+} catch (e) {
+  check(`ended early: ${e?.stack ?? e}`, false);
+}
+lines.push(`${lines.length} checks, ${failed} failed`);
+const report = lines.join("\n");
+document.getElementById("out").textContent = report;
+await fetch("/report", { method: "POST", body: report });
+</script>

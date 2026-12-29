@@ -28,8 +28,8 @@ Usage: mkfs.sfs [-c none|xts|gcm] [KEY SOURCE] [-L label] [-f] <device|file> [si
   -c, --cipher <suite>   Content cipher: none|gcm|xts (default gcm).  Metadata is
                          always GCM-authenticated (Security-Fix #5).
   -L, --label <label>    Volume label (advisory; shown by lsblk -f / blkid).
-  -f, --force            Proceed even if the target is mounted or already carries
-                         an sfs signature.
+  -f, --force            Proceed even if the target already carries an sfs
+                         signature.  Never on a mounted target.
   size-if-file           Optional size for a NEW container FILE (e.g. 256M, 2G).
                          Ignored for block devices (they define their own size).
 
@@ -165,10 +165,13 @@ fn has_sfs_signature(path: &Path) -> bool {
 /// are truncated to zero by the engine on create and skip this. Mirrors
 /// kernel/tools/sfs_mkfs.c.
 fn wipe_device(path: &Path, dev_len: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     const BLKDISCARD: libc::c_ulong = 0x1277; // _IO(0x12, 119)
     const BLKZEROOUT: libc::c_ulong = 0x127f; // _IO(0x12, 127)
-    let f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    // Claimed (Linux): a device that is mounted or in use is not wiped.
+    let excl = if cfg!(target_os = "linux") { libc::O_EXCL } else { 0 };
+    let f = std::fs::OpenOptions::new().read(true).write(true).custom_flags(excl).open(path)?;
     let fd = f.as_raw_fd();
     let range: [u64; 2] = [0, dev_len];
     // Fast path: TRIM the whole device.
@@ -201,9 +204,9 @@ fn run(opts: Opts) -> Result<(), String> {
     let is_device = dev_len.is_some();
 
     // ── Safety gates ──────────────────────────────────────────────────────────
-    if is_mounted(target) && !opts.force {
+    if is_mounted(target) {
         return Err(format!(
-            "{} is mounted — refusing to make a filesystem (use -f to override)",
+            "{} is mounted — refusing to make a filesystem",
             target.display()
         ));
     }
@@ -220,6 +223,8 @@ fn run(opts: Opts) -> Result<(), String> {
 
     // Devices: discard the whole device before laying down a fresh container.
     if let Some(len) = dev_len {
+        // Not while an engine has the device, or the file behind it, open.
+        let _hold = sfs_core::container::claim::hold_for_mount(target, false).map_err(|e| e.to_string())?;
         wipe_device(target, len)
             .map_err(|e| format!("wiping device: {e}"))?;
     } else if target.exists() && !opts.force {

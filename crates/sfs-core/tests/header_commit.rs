@@ -4,7 +4,6 @@
 //!   - Wireup:    create a real Backend, write/commit/load headers.
 //!   - Crash-sim: simulate a torn write to the inactive slot and verify that
 //!     `load` still returns the old consistent header.
-//!   - E2E:       deferred to Task 9 (full container with real catalog roots).
 
 use sfs_core::container::backend::{Backend, BASE_BLOCK};
 use sfs_core::container::header::{
@@ -12,7 +11,7 @@ use sfs_core::container::header::{
 };
 use sfs_core::crypto::CIPHER_AES256_GCM;
 use sfs_core::Error;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -20,9 +19,10 @@ use tempfile::NamedTempFile;
 const CONTAINER_SIZE: u64 = BASE_BLOCK as u64 * 4;
 
 /// Create a fresh container Backend in a temporary file.
-fn make_backend() -> (Backend, NamedTempFile) {
-    let tmp = NamedTempFile::new().expect("tempfile");
-    let b = Backend::create(tmp.path(), CONTAINER_SIZE).expect("Backend::create");
+fn make_backend() -> (Backend, TempPath) {
+    // Only the path: on Windows nobody else may have the file open for writing.
+    let tmp = NamedTempFile::new().expect("tempfile").into_temp_path();
+    let b = Backend::create(&tmp, CONTAINER_SIZE).expect("Backend::create");
     (b, tmp)
 }
 
@@ -54,6 +54,12 @@ fn make_header(seq: u64) -> ContainerHeader {
         key_epoch: 0,
         tail_low: 0,
         salt: [0u8; 16],
+        // v14: every field is mandatory, a slot without frontier or key ring
+        // is not read (the values only have to be non-zero here).
+        frontier: 0x4000,
+        changes_root: 0,
+        commit_head: [0u8; 16],
+        key_ring: [0, 0x30, 0, 0, 0, 0, 0, 0, 0x60, 0, 0, 0, 0, 0, 0, 0],
     }
 }
 
@@ -64,8 +70,8 @@ fn make_header(seq: u64) -> ContainerHeader {
 /// This is an independent implementation of the documented wire format so
 /// that the test also validates the serialization contract.
 fn header_to_wire(h: &ContainerHeader) -> Vec<u8> {
-    // v12 wire format (keyless / no-MAC): 183-byte body + 4-byte CRC = 187 bytes.
-    const BODY_SIZE: usize = 183;
+    // v14 wire format (keyless / no-MAC): 231-byte body + 4-byte CRC = 235 bytes.
+    const BODY_SIZE: usize = 231;
     const WIRE_SIZE: usize = BODY_SIZE + 4;
 
     let mut body = [0u8; BODY_SIZE];
@@ -136,6 +142,19 @@ fn header_to_wire(h: &ContainerHeader) -> Vec<u8> {
     pos += 8;
     // salt (v12 field, 16 bytes)
     body[pos..pos + 16].copy_from_slice(&h.salt);
+    pos += 16;
+    // frontier + changes_root (v13 fields, 8 bytes LE each)
+    body[pos..pos + 8].copy_from_slice(&h.frontier.to_le_bytes());
+    pos += 8;
+    body[pos..pos + 8].copy_from_slice(&h.changes_root.to_le_bytes());
+    pos += 8;
+    // commit_head (v13 field, 16 bytes)
+    body[pos..pos + 16].copy_from_slice(&h.commit_head);
+    pos += 16;
+    // key_ring (v13 field, mandatory from v14, 16 bytes)
+    body[pos..pos + 16].copy_from_slice(&h.key_ring);
+    pos += 16;
+    assert_eq!(pos, BODY_SIZE);
 
     let crc = crc32fast::hash(&body);
     let mut out = vec![0u8; WIRE_SIZE];
@@ -148,7 +167,7 @@ fn header_to_wire(h: &ContainerHeader) -> Vec<u8> {
 ///
 /// `ContainerHeader::commit` requires at least one valid slot to exist so it
 /// can determine the active slot. For the very first write we must bootstrap
-/// slot 0 directly, mirroring what the container-creation API (Task 4) will do.
+/// slot 0 directly, mirroring what the container-creation API will do.
 /// Slot 1 remains all zeros (invalid CRC), which is correct: `commit(seq 1)`
 /// will then detect slot 0 as the only valid slot, choose slot 1 as inactive,
 /// and write seq 1 there.
@@ -310,7 +329,7 @@ fn crash_sim_only_slot_corrupted() {
 
 // ── Field persistence tests ───────────────────────────────────────────────────
 
-/// Commit correctly persists non-zero catalog roots (simulates Task 6 pattern).
+/// Commit correctly persists non-zero catalog roots.
 #[test]
 fn wireup_catalog_roots_round_trip() {
     let (mut b, _tmp) = make_backend();
@@ -342,16 +361,4 @@ fn wireup_writer_set_round_trip() {
 
     let loaded = ContainerHeader::load(&b, None).expect("load");
     assert_eq!(loaded.writer_set, Some([0xCAu8; 16]));
-}
-
-// ── E2E (deferred) ────────────────────────────────────────────────────────────
-
-/// Full E2E with real catalog roots, key/id resolution, and FUSE integration.
-///
-/// Deferred to Task 9, which wires together the full container open/create
-/// path, catalog bootstrap, and the first real read/write round-trip.
-#[test]
-#[ignore = "deferred to Task 9: full container E2E with real catalog roots"]
-fn e2e_full_container_with_catalog_roots() {
-    todo!("Task 9")
 }

@@ -2,7 +2,7 @@
 
 Source: https://doc.rust-lang.org/stable/std/os/windows/fs/trait.FileExt.html
 
-## Key facts used in Task 2 (Backend)
+## Key facts used by the backend
 
 ### Trait methods
 - `seek_read(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>`

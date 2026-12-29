@@ -1,59 +1,110 @@
-//! Owner-signed, epoched, ADD-only Writer-Set object (Phase 7 Subsystem 2, Task 1).
+//! Owner-signed, epoched Writer-Set object (v14, tag `sfsu-wse2`).
 //!
-//! # Wire layout (signing region — everything before the trailing signature)
+//! # Wire layout
 //!
-//! ```text
-//! b"sfsu-wset"  9 bytes  — domain-separation tag
-//! epoch         8 bytes  — u64 little-endian (Writer-Set version counter)
-//! key_epoch     8 bytes  — u64 little-endian (re-key boundary this set is bound to)
-//! owner_pubkey 32 bytes  — Ed25519 verifying key (trust anchor)
-//! n             4 bytes  — u32 little-endian, number of writers
-//! writer₀      32 bytes  ─┐
-//! …                       │ n × 32 bytes
-//! writerₙ₋₁   32 bytes  ─┘
-//! r             4 bytes  — u32 little-endian, number of removed (tombstone) keys
-//! removed₀     32 bytes  ─┐
-//! …                       │ r × 32 bytes
-//! removedᵣ₋₁  32 bytes  ─┘
-//! ```
+//! Lengths are those of [`WriterSet::signing_bytes`] and [`WriterSet::seal`];
+//! integers are little-endian.  "Signed" says whether the field lies inside
+//! the signing region (everything before the trailing signature).
 //!
-//! `key_epoch` binds a Writer-Set to a content-key re-key boundary (Phase 7
-//! Subsystem 4).  Member *removal* (a non-superset successor) is valid ONLY when
+//! | Field | Length | Signed |
+//! |---|---|---|
+//! | tag `b"sfsu-wse2"` (domain separation) | 9 | yes |
+//! | epoch (Writer-Set version counter) | 8 | yes |
+//! | key_epoch (re-key boundary the set is bound to) | 8 | yes |
+//! | owner_pubkey (Ed25519 verifying key, trust anchor) | 32 | yes |
+//! | container (id of the container, [`crate::crypto::integrity::container_id`]) | 16 | yes |
+//! | before_v14 (0 or 1) | 1 | yes |
+//! | n (number of writers) | 4 | yes |
+//! | writers | n x 32 | yes |
+//! | r (number of removed keys) | 4 | yes |
+//! | removed | r x 32 | yes |
+//! | removed_at (content-key epoch from which `removed[i]` no longer writes; exactly one per removed key) | r x 8 | yes |
+//! | owner signature (Ed25519 over the signing region) | 64 | no |
+//!
+//! The shortest blob (no writers, no removed keys) has 146 bytes.
+//!
+//! # One container
+//!
+//! An owner signs the sets of all its containers with one key.  `container`
+//! says which one a set is for; a replica takes no other
+//! ([`crate::Engine::adopt_writer_set`]).  A blob with the old tag names none
+//! ([`NO_CONTAINER`]): it counts where it is stored and is never taken from a
+//! peer.  The owner's next change of the set, or its next sync
+//! ([`crate::Engine::bind_writer_set`]), writes one that does.
+//!
+//! [`WriterSet::seal`] appends a 64-byte Ed25519 signature over the signing
+//! region and always writes this form.  [`WriterSet::open`] reads it, and
+//! hands a blob with the old tag ([`crate::alt::writerset::TAG`]) to [`crate::alt::writerset::open`]
+//! (read only; a blob without removal epochs opens with all of them 0).  The
+//! lift to v14 does not touch the Writer-Set blob: an old blob stays until the
+//! owner changes the set.
+//!
+//! # Epochs
+//!
+//! `write_epoch` of a record ([`Signed::V14`]) and `removed_at` of a removed
+//! member count the same quantity: the content-key epoch (`header.key_epoch`).
+//! `key_epoch` of the set is bound to it.  A member removal is valid only at a
+//! strictly higher `key_epoch` (`revoke` rotates first), so
+//! `removed_at[i]` is the first epoch from which records of `removed[i]` no
+//! longer count.  `removed_at.len() == removed.len()` is an invariant:
+//! [`WriterSet::seal`] asserts it and [`WriterSet::open`] refuses a blob that
+//! breaks it with [`crate::Error::Integrity`].
+//!
+//! # Accepting a foreign record
+//!
+//! [`WriterSet::accepts`] is the single rule that decides whether a key counts
+//! as signer of a record taken in from elsewhere (sync import).  It does not
+//! verify signatures; the caller finds the member whose signature verifies over
+//! the record's signed message and asks `accepts` for that key.  A signature that verifies but is not accepted makes the
+//! record rejected, not invalid.
+//!
+//! - [`Signed::V14`]: `pk` is a current writer, or it is in `removed[i]` and
+//!   `write_epoch < removed_at[i]`.  With `removed_at[i] == 0` (an old blob)
+//!   nothing counts: the member was removed before any v14 record was written.
+//! - [`Signed::Alt`]: `before_v14` is set and `pk` is in `writers ∪ removed`;
+//!   `removed_at` is not consulted.  In a container made in v14 nothing counts:
+//!   the form names no container, and its signature does not cover the content.
+//!
+//! `key_epoch` binds a Writer-Set to a content-key re-key boundary.
+//! Member *removal* (a non-superset successor) is valid ONLY when
 //! `key_epoch` strictly increases; at the same `key_epoch` the add-only superset
-//! rule (Sub-2 W3) still holds.
+//! rule still holds.
 //!
 //! `removed` is the owner-signed tombstone of pubkeys ever dropped from
-//! `writers` (Phase 7 Subsystem 4, R4).  It exists for **read authenticity
-//! only**: an EXISTING on-disk record signed by a now-removed member must still
-//! verify (the record was vetted against then-current membership when written),
-//! so reads accept a signature from `writers ∪ removed`.  NEW writes/imports are
-//! gated on `writers` ALONE (current membership) — a removed member can never
-//! inject new content.  `removed` is covered by the owner signature (canonical,
-//! length-prefixed, immediately after `writers`).
+//! `writers`.  Reading an EXISTING on-disk record accepts a signature from
+//! `writers ∪ removed` ([`WriterSet::is_authorized_reader`]): the record was
+//! vetted when it was written.
 //!
-//! `seal` appends a 64-byte Ed25519 signature over the signing region.
-//! `open` parses the entire blob, bounds-checks `n` before allocating,
+//! `open` parses the entire blob, bounds-checks `n` and `r` before allocating,
 //! and verifies the signature against the embedded `owner_pubkey`.
 
+use crate::crypto::integrity::{ContainerId, CONTAINER_ID_LEN, NO_CONTAINER};
 use crate::crypto::{sign, verify, SigningKeyHandle};
+use crate::unit::Signed;
 use crate::{Error, Result};
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
-const TAG: &[u8; 9] = b"sfsu-wset";
-const TAG_LEN: usize = 9;
-const EPOCH_LEN: usize = 8;
-const KEY_EPOCH_LEN: usize = 8;
-const PUBKEY_LEN: usize = 32;
-const N_LEN: usize = 4;
+/// Domain-separation tag of the v14 form.
+pub const TAG: &[u8; 9] = b"sfsu-wse2";
+pub(crate) const TAG_LEN: usize = 9;
+pub(crate) const EPOCH_LEN: usize = 8;
+pub(crate) const KEY_EPOCH_LEN: usize = 8;
+pub(crate) const PUBKEY_LEN: usize = 32;
+pub(crate) const N_LEN: usize = 4;
 /// Length of the `r` (removed count) field — a `u32` little-endian count.
-const R_LEN: usize = 4;
-const SIG_LEN: usize = 64;
+pub(crate) const R_LEN: usize = 4;
+pub(crate) const SIG_LEN: usize = 64;
+/// Length of one removal epoch.
+const REMOVED_AT_LEN: usize = 8;
 
-/// Minimum length of a sealed Writer-Set blob (empty writer list, empty removed list).
+/// Length of `container` and `before_v14`.
+const BINDING_LEN: usize = CONTAINER_ID_LEN + 1;
+/// Minimum length of a sealed Writer-Set blob of the old form (empty writer
+/// list, empty removed list); the v14 form has [`BINDING_LEN`] more.
 ///
 /// tag(9) + epoch(8) + key_epoch(8) + owner_pubkey(32) + n(4) + r(4) + sig(64) = 129
-const MIN_BLOB_LEN: usize =
+pub(crate) const MIN_BLOB_LEN: usize =
     TAG_LEN + EPOCH_LEN + KEY_EPOCH_LEN + PUBKEY_LEN + N_LEN + R_LEN + SIG_LEN;
 
 // ── public struct ─────────────────────────────────────────────────────────────
@@ -67,24 +118,33 @@ const MIN_BLOB_LEN: usize =
 pub struct WriterSet {
     /// Monotonically increasing version counter; each owner edit increments it.
     pub epoch: u64,
-    /// Content-key re-key boundary this Writer-Set is bound to (Phase 7 Sub-4).
+    /// Content-key re-key boundary this Writer-Set is bound to.
     ///
     /// Monotonic (a high-water mark). A non-superset successor (member removal)
     /// is valid ONLY when this strictly increases relative to the previous set;
-    /// at the same `key_epoch` the Writer-Set remains ADD-only (Sub-2 W3).
+    /// at the same `key_epoch` the Writer-Set remains ADD-only.
     pub key_epoch: u64,
     /// Ed25519 public key of the container owner — the sole authority for
     /// producing new Writer-Set versions.  Embedded in the signed body so the
     /// blob is self-describing.
     pub owner_pubkey: [u8; 32],
+    /// The container the set is for; [`NO_CONTAINER`] in a set of the form
+    /// before v14.
+    pub container: ContainerId,
+    /// The container has records of the form before v14: it was lifted from
+    /// v12 or v13.  Only then [`Self::accepts`] takes such a record in: it
+    /// names no container, and its signature does not cover the content.
+    pub before_v14: bool,
     /// Current set of authorized writer identities (Ed25519 public keys).
     pub writers: Vec<[u8; 32]>,
-    /// Owner-signed tombstone: pubkeys ever removed from `writers` (Phase 7
-    /// Sub-4, R4).  Used for READ authenticity ONLY — an existing record signed
-    /// by a removed member must still verify (`writers ∪ removed`).  NEVER
-    /// consulted by the write/import acceptance gates (those use `writers`
-    /// alone), so a removed member can never inject NEW content.
+    /// Owner-signed tombstone: pubkeys ever removed from `writers`.  Reads of
+    /// existing records accept them ([`Self::is_authorized_reader`]); records
+    /// taken in from elsewhere are decided by [`Self::accepts`].
     pub removed: Vec<[u8; 32]>,
+    /// `removed_at[i]` is the first content-key epoch from which records of
+    /// `removed[i]` no longer count; parallel to `removed`.  0 for a
+    /// member removed before the field existed.
+    pub removed_at: Vec<u64>,
 }
 
 impl WriterSet {
@@ -92,25 +152,34 @@ impl WriterSet {
 
     /// Produce the canonical byte string that is signed (the signing region).
     ///
-    /// Layout: `tag | epoch LE8 | key_epoch LE8 | owner_pubkey 32 | n LE4 |
-    /// writer₀ 32 … writerₙ₋₁ 32 | r LE4 | removed₀ 32 … removedᵣ₋₁ 32`
+    /// Layout: `tag | epoch LE8 | key_epoch LE8 | owner_pubkey 32 |
+    /// container 16 | before_v14 1 | n LE4 | writer₀ 32 … writerₙ₋₁ 32 | r LE4 | removed₀ 32 … removedᵣ₋₁ 32 |
+    /// removed_at₀ LE8 … removed_atᵣ₋₁ LE8`
+    ///
+    /// # Panics
+    ///
+    /// When `removed_at.len() != removed.len()`.
     pub fn signing_bytes(&self) -> Vec<u8> {
         let n = self.writers.len();
         let r = self.removed.len();
+        assert_eq!(self.removed_at.len(), r, "removed_at is parallel to removed");
         let mut buf = Vec::with_capacity(
             TAG_LEN
                 + EPOCH_LEN
                 + KEY_EPOCH_LEN
                 + PUBKEY_LEN
+                + BINDING_LEN
                 + N_LEN
                 + n * PUBKEY_LEN
                 + R_LEN
-                + r * PUBKEY_LEN,
+                + r * (PUBKEY_LEN + REMOVED_AT_LEN),
         );
         buf.extend_from_slice(TAG);
         buf.extend_from_slice(&self.epoch.to_le_bytes());
         buf.extend_from_slice(&self.key_epoch.to_le_bytes());
         buf.extend_from_slice(&self.owner_pubkey);
+        buf.extend_from_slice(&self.container);
+        buf.push(self.before_v14 as u8);
         buf.extend_from_slice(&(n as u32).to_le_bytes());
         for w in &self.writers {
             buf.extend_from_slice(w);
@@ -119,15 +188,24 @@ impl WriterSet {
         for w in &self.removed {
             buf.extend_from_slice(w);
         }
+        for at in &self.removed_at {
+            buf.extend_from_slice(&at.to_le_bytes());
+        }
         buf
     }
 
     // ── seal / open ───────────────────────────────────────────────────────────
 
-    /// Produce a sealed, owner-signed blob.
+    /// Produce a sealed, owner-signed blob in the v14 form (tag `sfsu-wse2`).
     ///
     /// The blob is `signing_bytes() || owner_signature(64)`.
+    ///
+    /// # Panics
+    ///
+    /// When `removed_at.len() != removed.len()`, and when the set names no
+    /// container.
     pub fn seal(&self, owner: &SigningKeyHandle) -> Vec<u8> {
+        assert_ne!(self.container, NO_CONTAINER, "a Writer-Set v14 names its container");
         let sb = self.signing_bytes();
         let sig = sign(owner, &sb);
         let mut blob = sb;
@@ -135,22 +213,16 @@ impl WriterSet {
         blob
     }
 
-    /// Parse and verify a sealed Writer-Set blob.
-    ///
-    /// Performs full bounds-checking before any heap allocation for the writer
-    /// list; rejects short blobs, blobs where the declared `n` is inconsistent
-    /// with the remaining length, and blobs whose owner signature does not verify.
+    /// Parse and verify a sealed Writer-Set blob: the v14 form (`sfsu-wse2`),
+    /// or the old form ([`crate::alt::writerset::TAG`]) through [`crate::alt::writerset::open`],
+    /// whose removal epochs are 0 where the blob had none.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Integrity`] on any of:
-    /// - blob shorter than [`MIN_BLOB_LEN`]
-    /// - domain tag mismatch
-    /// - declared `n` inconsistent with blob length
-    /// - `n * 32` overflows `usize`
-    /// - owner signature verification failure
+    /// Returns [`crate::Error::Integrity`] on a short blob, a wrong domain tag, a
+    /// length that does not fit the declared counts, and a failing owner
+    /// signature.
     pub fn open(blob: &[u8]) -> Result<WriterSet> {
-        // ── 1. Minimum length guard ───────────────────────────────────────────
         if blob.len() < MIN_BLOB_LEN {
             return Err(Error::Integrity(format!(
                 "writer-set blob too short: {} < {}",
@@ -158,126 +230,22 @@ impl WriterSet {
                 MIN_BLOB_LEN
             )));
         }
-
-        // ── 2. Domain tag ────────────────────────────────────────────────────
         let tag = &blob[..TAG_LEN];
-        if tag != TAG {
-            return Err(Error::Integrity("writer-set: wrong domain tag".into()));
+        if tag == TAG {
+            open_v14(blob)
+        } else if tag == crate::alt::writerset::TAG {
+            crate::alt::writerset::open(blob)
+        } else {
+            Err(Error::Integrity("writer-set: wrong domain tag".into()))
         }
-
-        // ── 3. Epoch ─────────────────────────────────────────────────────────
-        let epoch = u64::from_le_bytes(
-            blob[TAG_LEN..TAG_LEN + EPOCH_LEN]
-                .try_into()
-                .expect("slice is exactly 8 bytes"),
-        );
-
-        // ── 3b. Key-epoch (re-key boundary binding, Phase 7 Sub-4) ───────────
-        let key_epoch_start = TAG_LEN + EPOCH_LEN;
-        let key_epoch = u64::from_le_bytes(
-            blob[key_epoch_start..key_epoch_start + KEY_EPOCH_LEN]
-                .try_into()
-                .expect("slice is exactly 8 bytes"),
-        );
-
-        // ── 4. Owner pubkey ───────────────────────────────────────────────────
-        let owner_start = key_epoch_start + KEY_EPOCH_LEN;
-        let owner_end = owner_start + PUBKEY_LEN;
-        let mut owner_pubkey = [0u8; 32];
-        owner_pubkey.copy_from_slice(&blob[owner_start..owner_end]);
-
-        // ── 5. n (writer count) — bounds-check BEFORE allocating ─────────────
-        let n_start = owner_end;
-        let n_end = n_start + N_LEN;
-        let n = u32::from_le_bytes(
-            blob[n_start..n_end].try_into().expect("slice is exactly 4 bytes"),
-        ) as usize;
-
-        // n writers × 32 bytes must fit, plus room for the r-count field (4 bytes).
-        let writers_bytes = n.checked_mul(PUBKEY_LEN).ok_or_else(|| {
-            Error::Integrity("writer-set: writer count overflows usize".into())
-        })?;
-        let writers_end = n_end
-            .checked_add(writers_bytes)
-            .ok_or_else(|| Error::Integrity("writer-set: writers region overflows usize".into()))?;
-        // We must be able to read the `r` count field right after the writers.
-        let r_end = writers_end
-            .checked_add(R_LEN)
-            .ok_or_else(|| Error::Integrity("writer-set: removed-count field overflows usize".into()))?;
-        if blob.len() < r_end {
-            return Err(Error::Integrity(format!(
-                "writer-set: blob too short for n={} (need {} bytes before removed-count, got {})",
-                n,
-                r_end,
-                blob.len()
-            )));
-        }
-
-        // ── 5b. r (removed count) — bounds-check BEFORE allocating ───────────
-        let r = u32::from_le_bytes(
-            blob[writers_end..r_end].try_into().expect("slice is exactly 4 bytes"),
-        ) as usize;
-        let removed_bytes = r.checked_mul(PUBKEY_LEN).ok_or_else(|| {
-            Error::Integrity("writer-set: removed count overflows usize".into())
-        })?;
-        // The signing region is everything up to (but excluding) the trailing sig:
-        // ...| writers | r | removed
-        let signing_region_len = r_end
-            .checked_add(removed_bytes)
-            .ok_or_else(|| Error::Integrity("writer-set: removed region overflows usize".into()))?;
-        let expected_total = signing_region_len
-            .checked_add(SIG_LEN)
-            .ok_or_else(|| Error::Integrity("writer-set: total length overflows usize".into()))?;
-        if blob.len() != expected_total {
-            return Err(Error::Integrity(format!(
-                "writer-set: expected {} bytes for n={}, r={}, got {}",
-                expected_total,
-                n,
-                r,
-                blob.len()
-            )));
-        }
-
-        // ── 6. Parse writers, then removed (tombstone) ───────────────────────
-        let writers_start = n_end;
-        let mut writers = Vec::with_capacity(n);
-        for chunk in blob[writers_start..writers_end].chunks_exact(PUBKEY_LEN) {
-            let mut pk = [0u8; 32];
-            pk.copy_from_slice(chunk);
-            writers.push(pk);
-        }
-        let removed_start = r_end;
-        let removed_end = signing_region_len;
-        let mut removed = Vec::with_capacity(r);
-        for chunk in blob[removed_start..removed_end].chunks_exact(PUBKEY_LEN) {
-            let mut pk = [0u8; 32];
-            pk.copy_from_slice(chunk);
-            removed.push(pk);
-        }
-
-        // ── 7. Signature — verify over the signing region ─────────────────────
-        let sig_start = signing_region_len;
-        let sig: &[u8; 64] = blob[sig_start..sig_start + SIG_LEN]
-            .try_into()
-            .expect("slice is exactly 64 bytes");
-        let signing_region = &blob[..signing_region_len];
-        if !verify(&owner_pubkey, signing_region, sig) {
-            return Err(Error::Integrity(
-                "writer-set: owner signature verification failed".into(),
-            ));
-        }
-
-        Ok(WriterSet { epoch, key_epoch, owner_pubkey, writers, removed })
     }
 
     // ── membership / succession ───────────────────────────────────────────────
 
     /// Returns `true` iff `pubkey` is a CURRENT writer in this set.
     ///
-    /// This is the **write/import acceptance** gate: a NEW local write must be
-    /// signed by a current member, and a NEW incoming record (import) must carry
-    /// a current member's signature.  It deliberately does NOT consult `removed`
-    /// — a removed member must never be able to inject new content (no write hole).
+    /// A NEW local write must be signed by a current member.  It deliberately
+    /// does NOT consult `removed`.
     pub fn contains(&self, pubkey: &[u8; 32]) -> bool {
         self.writers.contains(pubkey)
     }
@@ -285,29 +253,60 @@ impl WriterSet {
     /// Returns `true` iff `pubkey` was EVER authorized to write — i.e. is a
     /// current writer OR a removed (tombstoned) member: `writers ∪ removed`.
     ///
-    /// This is the **read authenticity** gate (Phase 7 Sub-4, R4): an EXISTING
+    /// This is the **read authenticity** gate: an EXISTING
     /// on-disk record signed by a member who was authorized *at the time it was
     /// written* must stay readable for everyone (incl. the owner) even after that
-    /// member is removed.  Because NEW records are gated on [`contains`] (current
-    /// membership) at import/write time, accepting a removed member's PAST
-    /// signature on read cannot be abused.
+    /// member is removed.  Records taken in from elsewhere are decided by
+    /// [`Self::accepts`].
     pub fn is_authorized_reader(&self, pubkey: &[u8; 32]) -> bool {
         self.writers.contains(pubkey) || self.removed.contains(pubkey)
+    }
+
+    /// Whether `pk`, whose signature over the record's signed part the caller
+    /// has verified, counts as signer of the record `signed` taken in from
+    /// elsewhere (see the module doc, "Accepting a foreign record").
+    ///
+    /// - [`Signed::V14`]: `pk` is a current writer, or in `removed[i]` with
+    ///   `write_epoch < removed_at[i]`.  The removed member chooses the epoch
+    ///   it signs: with an earlier one it can keep writing records that are
+    ///   accepted.
+    /// - [`Signed::Alt`]: `pk` is in `writers ∪ removed`, and the container has
+    ///   records of that form ([`Self::before_v14`]).
+    pub fn accepts(&self, pk: &[u8; 32], signed: &Signed) -> bool {
+        if matches!(signed, Signed::Alt { .. }) && !self.before_v14 {
+            return false;
+        }
+        if self.contains(pk) {
+            return true;
+        }
+        match signed {
+            Signed::Alt { .. } => self.removed.contains(pk),
+            Signed::V14 { write_epoch, .. } => self
+                .removed
+                .iter()
+                .zip(&self.removed_at)
+                .any(|(m, at)| m == pk && write_epoch < at),
+        }
     }
 
     /// Returns `true` iff `self` is a valid successor of `prev`:
     ///
     /// - `self.epoch > prev.epoch` (strictly monotonic Writer-Set version)
     /// - `self.owner_pubkey == prev.owner_pubkey` (same owner, no ownership transfer)
+    /// - `self` names a container, the one `prev` names if it names one
+    /// - `self.before_v14` if `prev.before_v14`
     /// - `self.key_epoch >= prev.key_epoch` (key_epoch is a monotonic high-water
     ///   mark; a rollback is never a valid successor)
+    /// - `removed_at` is parallel to `removed`, names no epoch past
+    ///   `self.key_epoch`, and moves no known (non-zero) removal epoch of
+    ///   `prev` later (that would admit more of the removed member's records)
     /// - **either** every writer in `prev.writers` is also in `self.writers`
-    ///   (Sub-2 ADD-only superset) **or** `self.key_epoch > prev.key_epoch`
-    ///   (Phase 7 Sub-4: member removal is valid ONLY at a genuine re-key
+    ///   (add-only) **or** `self.key_epoch > prev.key_epoch`
+    ///   (member removal is valid ONLY at a genuine re-key
     ///   boundary — a strict key_epoch increase).
     ///
-    /// A non-superset successor at the SAME `key_epoch` is rejected — the Sub-2
-    /// W3 invariant (no silent mid-epoch removal) still holds.
+    /// A non-superset successor at the SAME `key_epoch` is rejected:
+    /// no member is removed silently within a key epoch.
     pub fn is_valid_successor_of(&self, prev: &WriterSet) -> bool {
         if self.epoch <= prev.epoch {
             return false;
@@ -315,9 +314,37 @@ impl WriterSet {
         if self.owner_pubkey != prev.owner_pubkey {
             return false;
         }
+        // The set of another container, or one that names none.
+        if self.container == NO_CONTAINER
+            || (prev.container != NO_CONTAINER && self.container != prev.container)
+        {
+            return false;
+        }
+        // Records before v14 do not go away with a new set.
+        if prev.before_v14 && !self.before_v14 {
+            return false;
+        }
         // key_epoch is monotonic: a successor must never roll it back.
         if self.key_epoch < prev.key_epoch {
             return false;
+        }
+        // Removal epochs: parallel, never past the set's key epoch,
+        // and a known one is never moved later.
+        if self.removed_at.len() != self.removed.len() {
+            return false;
+        }
+        if self.removed_at.iter().any(|&e| e > self.key_epoch) {
+            return false;
+        }
+        for (m, &before) in prev.removed.iter().zip(&prev.removed_at) {
+            if before == 0 {
+                continue;
+            }
+            if let Some(j) = self.removed.iter().position(|x| x == m) {
+                if self.removed_at[j] > before {
+                    return false;
+                }
+            }
         }
         let is_superset = prev.writers.iter().all(|w| self.contains(w));
         // Superset → always OK (add-only, any key_epoch ≥ prev).
@@ -326,12 +353,100 @@ impl WriterSet {
     }
 }
 
+/// Parse and verify a blob in the v14 form (tag already checked, length at
+/// least [`MIN_BLOB_LEN`]).  Bounds-checks `n` and `r` before allocating.
+fn open_v14(blob: &[u8]) -> Result<WriterSet> {
+    let u64_at = |at: usize| {
+        u64::from_le_bytes(blob[at..at + 8].try_into().expect("slice is exactly 8 bytes"))
+    };
+    let u32_at = |at: usize| {
+        u32::from_le_bytes(blob[at..at + 4].try_into().expect("slice is exactly 4 bytes")) as usize
+    };
+    let epoch = u64_at(TAG_LEN);
+    let key_epoch = u64_at(TAG_LEN + EPOCH_LEN);
+    let owner_start = TAG_LEN + EPOCH_LEN + KEY_EPOCH_LEN;
+    let mut owner_pubkey = [0u8; 32];
+    owner_pubkey.copy_from_slice(&blob[owner_start..owner_start + PUBKEY_LEN]);
+    let container_start = owner_start + PUBKEY_LEN;
+    let n_start = container_start + BINDING_LEN;
+    if blob.len() < n_start + N_LEN + R_LEN + SIG_LEN {
+        return Err(Error::Integrity("writer-set: too short for the v14 form".into()));
+    }
+    let mut container = NO_CONTAINER;
+    container.copy_from_slice(&blob[container_start..n_start - 1]);
+    if container == NO_CONTAINER {
+        return Err(Error::Integrity("writer-set: names no container".into()));
+    }
+    let before_v14 = match blob[n_start - 1] {
+        0 => false,
+        1 => true,
+        b => return Err(Error::Integrity(format!("writer-set: before_v14 is {b}, not 0 or 1"))),
+    };
+    let n = u32_at(n_start);
+    let writers_start = n_start + N_LEN;
+    let writers_end = n
+        .checked_mul(PUBKEY_LEN)
+        .and_then(|b| writers_start.checked_add(b))
+        .ok_or_else(|| Error::Integrity("writer-set: writers region overflows usize".into()))?;
+    let removed_start = writers_end
+        .checked_add(R_LEN)
+        .ok_or_else(|| Error::Integrity("writer-set: removed-count field overflows usize".into()))?;
+    let min_len = removed_start
+        .checked_add(SIG_LEN)
+        .ok_or_else(|| Error::Integrity("writer-set: minimum length overflows usize".into()))?;
+    if blob.len() < min_len {
+        return Err(Error::Integrity(format!(
+            "writer-set: blob too short for n={n} (need {min_len} bytes before removed-count, got {})",
+            blob.len()
+        )));
+    }
+    let r = u32_at(writers_end);
+    let removed_end = r
+        .checked_mul(PUBKEY_LEN)
+        .and_then(|b| removed_start.checked_add(b))
+        .ok_or_else(|| Error::Integrity("writer-set: removed region overflows usize".into()))?;
+    let region_end = r
+        .checked_mul(REMOVED_AT_LEN)
+        .and_then(|b| removed_end.checked_add(b))
+        .ok_or_else(|| Error::Integrity("writer-set: removal epochs overflow usize".into()))?;
+    let expected = region_end
+        .checked_add(SIG_LEN)
+        .ok_or_else(|| Error::Integrity("writer-set: total length overflows usize".into()))?;
+    if blob.len() != expected {
+        return Err(Error::Integrity(format!(
+            "writer-set: expected {expected} bytes for n={n}, r={r}, got {}",
+            blob.len()
+        )));
+    }
+
+    let keys = |from: usize, to: usize| -> Vec<[u8; 32]> {
+        blob[from..to]
+            .chunks_exact(PUBKEY_LEN)
+            .map(|c| {
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(c);
+                pk
+            })
+            .collect()
+    };
+    let writers = keys(writers_start, writers_end);
+    let removed = keys(removed_start, removed_end);
+    let removed_at: Vec<u64> = (0..r).map(|i| u64_at(removed_end + i * REMOVED_AT_LEN)).collect();
+
+    let sig: &[u8; 64] = blob[region_end..].try_into().expect("slice is exactly 64 bytes");
+    if !verify(&owner_pubkey, &blob[..region_end], sig) {
+        return Err(Error::Integrity("writer-set: owner signature verification failed".into()));
+    }
+    Ok(WriterSet { epoch, key_epoch, owner_pubkey, container, before_v14, writers, removed, removed_at })
+}
+
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
     use crate::crypto::keypair_from_seed;
 
     fn owner_keypair() -> ([u8; 32], SigningKeyHandle) {
@@ -342,7 +457,38 @@ mod tests {
         keypair_from_seed(&[seed_byte; 32]).0
     }
 
-    // ── T1: seal/open round-trip + signature verifies ─────────────────────────
+    /// The container of a set does not change, and a container with records
+    /// from before v14 keeps them.
+    #[test]
+    fn successor_keeps_container_and_before_v14() {
+        let (owner_pubkey, _) = owner_keypair();
+        let set = |epoch, container, before_v14| WriterSet {
+            epoch,
+            key_epoch: 0,
+            owner_pubkey,
+            container,
+            before_v14,
+            writers: vec![owner_pubkey],
+            removed: vec![],
+            removed_at: vec![],
+        };
+        const X: ContainerId = [1; 16];
+        const Y: ContainerId = [2; 16];
+        for (prev, next, valid) in [
+            ((X, false), (X, false), true),
+            ((X, false), (Y, false), false),
+            ((X, false), (NO_CONTAINER, false), false),
+            ((NO_CONTAINER, true), (X, true), true),
+            ((NO_CONTAINER, true), (NO_CONTAINER, true), false),
+            ((X, false), (X, true), true),
+            ((X, true), (X, false), false),
+        ] {
+            let (p, n) = (set(1, prev.0, prev.1), set(2, next.0, next.1));
+            assert_eq!(n.is_valid_successor_of(&p), valid, "{prev:?} -> {next:?}");
+        }
+    }
+
+    // ── seal/open round-trip + signature verifies ─────────────────────────────
 
     #[test]
     fn seal_open_roundtrip() {
@@ -354,7 +500,10 @@ mod tests {
             epoch: 0,
             key_epoch: 0,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a, writer_b], removed: vec![],
+        removed_at: Vec::new(),
         };
 
         let blob = ws.seal(&owner_sk);
@@ -376,7 +525,10 @@ mod tests {
             epoch: 4,
             key_epoch: 7,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a], removed: vec![],
+        removed_at: Vec::new(),
         };
         let blob = ws.seal(&owner_sk);
         let recovered = WriterSet::open(&blob).expect("open should succeed");
@@ -387,20 +539,20 @@ mod tests {
     #[test]
     fn seal_open_empty_writers() {
         let (owner_pk, owner_sk) = owner_keypair();
-        let ws = WriterSet { epoch: 7, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![], removed: vec![] };
+        let ws = WriterSet { epoch: 7, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![], removed: vec![], removed_at: Vec::new() };
         let blob = ws.seal(&owner_sk);
         let recovered = WriterSet::open(&blob).expect("open should succeed for empty writers");
         assert_eq!(recovered, ws);
     }
 
-    // ── T2: tampering the epoch, key_epoch or a writer byte → open() Err ──────
+    // ── tampering the epoch, key_epoch or a writer byte → open() Err ──────────
 
     #[test]
     fn tamper_writer_byte_rejected() {
         let (owner_pk, owner_sk) = owner_keypair();
         let writer_a = writer_pubkey(0x01);
         let ws =
-            WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![writer_a], removed: vec![] };
+            WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![writer_a], removed: vec![], removed_at: Vec::new() };
         let mut blob = ws.seal(&owner_sk);
 
         // First writer starts at TAG+EPOCH+KEY_EPOCH+OWNER_PK+N = 9+8+8+32+4 = 61.
@@ -416,7 +568,7 @@ mod tests {
     #[test]
     fn tamper_epoch_rejected() {
         let (owner_pk, owner_sk) = owner_keypair();
-        let ws = WriterSet { epoch: 5, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk], removed: vec![] };
+        let ws = WriterSet { epoch: 5, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk], removed: vec![], removed_at: Vec::new() };
         let mut blob = ws.seal(&owner_sk);
 
         // Flip a byte in the epoch field (starts at TAG_LEN = 9)
@@ -430,7 +582,7 @@ mod tests {
     #[test]
     fn tamper_key_epoch_rejected() {
         let (owner_pk, owner_sk) = owner_keypair();
-        let ws = WriterSet { epoch: 5, key_epoch: 9, owner_pubkey: owner_pk, writers: vec![owner_pk], removed: vec![] };
+        let ws = WriterSet { epoch: 5, key_epoch: 9, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk], removed: vec![], removed_at: Vec::new() };
         let mut blob = ws.seal(&owner_sk);
 
         // key_epoch field starts at TAG_LEN + EPOCH_LEN = 17.
@@ -439,12 +591,12 @@ mod tests {
         assert!(result.is_err(), "tampered key_epoch must be rejected");
     }
 
-    // ── T3: truncated blob and absurd n → Err, NO panic ─────────────────────
+    // ── truncated blob and absurd n → Err, NO panic ─────────────────────────
 
     #[test]
     fn truncated_blob_rejected_no_panic() {
         let (owner_pk, owner_sk) = owner_keypair();
-        let ws = WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk], removed: vec![] };
+        let ws = WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk], removed: vec![], removed_at: Vec::new() };
         let full_blob = ws.seal(&owner_sk);
 
         // Try every prefix length from 0 to full_blob.len()-1
@@ -462,7 +614,7 @@ mod tests {
     fn absurd_n_rejected_no_panic() {
         // Craft a blob with a valid header but n = 0xFFFF_FFFF
         let (owner_pk, owner_sk) = owner_keypair();
-        let ws_base = WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![], removed: vec![] };
+        let ws_base = WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![], removed: vec![], removed_at: Vec::new() };
         let mut blob = ws_base.seal(&owner_sk);
 
         // Overwrite n (at offset TAG+EPOCH+KEY_EPOCH+OWNER = 9+8+8+32 = 57) with 0xFFFF_FFFF.
@@ -472,7 +624,7 @@ mod tests {
         assert!(result.is_err(), "blob with absurd n must be rejected");
     }
 
-    // ── T4: is_valid_successor_of (Sub-2 add-only within a key_epoch) ──────────
+    // ── is_valid_successor_of (add-only within a key_epoch) ────────────────────
 
     #[test]
     fn successor_accepts_epoch_plus_one_superset() {
@@ -481,12 +633,15 @@ mod tests {
         let writer_b = writer_pubkey(0x02);
 
         let prev =
-            WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk, writer_a], removed: vec![] };
+            WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk, writer_a], removed: vec![], removed_at: Vec::new() };
         let next = WriterSet {
             epoch: 1,
             key_epoch: 0,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a, writer_b], removed: vec![],
+        removed_at: Vec::new(),
         };
 
         // Seal both to ensure they're valid, then verify successor logic
@@ -499,20 +654,20 @@ mod tests {
     #[test]
     fn successor_rejects_equal_epoch() {
         let (owner_pk, _) = owner_keypair();
-        let prev = WriterSet { epoch: 3, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk], removed: vec![] };
-        let next = WriterSet { epoch: 3, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk], removed: vec![] };
+        let prev = WriterSet { epoch: 3, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk], removed: vec![], removed_at: Vec::new() };
+        let next = WriterSet { epoch: 3, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk], removed: vec![], removed_at: Vec::new() };
         assert!(!next.is_valid_successor_of(&prev), "equal epoch must be rejected");
     }
 
     #[test]
     fn successor_rejects_lower_epoch() {
         let (owner_pk, _) = owner_keypair();
-        let prev = WriterSet { epoch: 5, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk], removed: vec![] };
-        let next = WriterSet { epoch: 4, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk], removed: vec![] };
+        let prev = WriterSet { epoch: 5, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk], removed: vec![], removed_at: Vec::new() };
+        let next = WriterSet { epoch: 4, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk], removed: vec![], removed_at: Vec::new() };
         assert!(!next.is_valid_successor_of(&prev), "lower epoch must be rejected");
     }
 
-    /// Sub-2 W3 preserved: a dropped writer at the SAME key_epoch is rejected
+    /// A dropped writer at the SAME key_epoch is rejected
     /// (no silent mid-epoch removal).
     #[test]
     fn successor_rejects_dropped_writer_same_key_epoch() {
@@ -524,18 +679,21 @@ mod tests {
             epoch: 0,
             key_epoch: 0,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a, writer_b], removed: vec![],
+        removed_at: Vec::new(),
         };
         // next drops writer_a — not a superset, same key_epoch → rejected.
         let next =
-            WriterSet { epoch: 1, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk, writer_b], removed: vec![] };
+            WriterSet { epoch: 1, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk, writer_b], removed: vec![], removed_at: Vec::new() };
         assert!(
             !next.is_valid_successor_of(&prev),
-            "dropped writer at the same key_epoch must be rejected (Sub-2 W3)"
+            "dropped writer at the same key_epoch must be rejected"
         );
     }
 
-    /// Phase 7 Sub-4: a non-superset successor (member removal) IS valid when
+    /// A non-superset successor (member removal) IS valid when
     /// the key_epoch strictly increases (a genuine re-key boundary).
     #[test]
     fn successor_accepts_dropped_writer_with_key_epoch_bump() {
@@ -547,11 +705,14 @@ mod tests {
             epoch: 0,
             key_epoch: 0,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a, writer_b], removed: vec![],
+        removed_at: Vec::new(),
         };
         // next drops writer_a — not a superset — but bumps key_epoch → accepted.
         let next =
-            WriterSet { epoch: 1, key_epoch: 1, owner_pubkey: owner_pk, writers: vec![owner_pk, writer_b], removed: vec![] };
+            WriterSet { epoch: 1, key_epoch: 1, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk, writer_b], removed: vec![], removed_at: Vec::new() };
         assert!(
             next.is_valid_successor_of(&prev),
             "non-superset successor must be accepted at a key_epoch bump"
@@ -568,13 +729,19 @@ mod tests {
             epoch: 2,
             key_epoch: 1,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a], removed: vec![],
+        removed_at: Vec::new(),
         };
         let next = WriterSet {
             epoch: 3,
             key_epoch: 2,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a], removed: vec![],
+        removed_at: Vec::new(),
         };
         assert!(next.is_valid_successor_of(&prev));
     }
@@ -589,13 +756,19 @@ mod tests {
             epoch: 2,
             key_epoch: 3,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a], removed: vec![],
+        removed_at: Vec::new(),
         };
         let next = WriterSet {
             epoch: 3,
             key_epoch: 2, // rolled back
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a], removed: vec![],
+        removed_at: Vec::new(),
         };
         assert!(
             !next.is_valid_successor_of(&prev),
@@ -608,17 +781,20 @@ mod tests {
         let (owner_pk, _) = owner_keypair();
         let (other_owner_pk, _) = keypair_from_seed(&[0x99u8; 32]);
 
-        let prev = WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk], removed: vec![] };
+        let prev = WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk], removed: vec![], removed_at: Vec::new() };
         let next = WriterSet {
             epoch: 1,
             key_epoch: 0,
             owner_pubkey: other_owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, other_owner_pk], removed: vec![],
+        removed_at: Vec::new(),
         };
         assert!(!next.is_valid_successor_of(&prev), "different owner must be rejected");
     }
 
-    // ── T5: contains ─────────────────────────────────────────────────────────
+    // ── contains ─────────────────────────────────────────────────────────────
 
     #[test]
     fn contains_present_and_absent() {
@@ -627,20 +803,20 @@ mod tests {
         let writer_b = writer_pubkey(0x02);
 
         let ws =
-            WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk, writer_a], removed: vec![] };
+            WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk, writer_a], removed: vec![], removed_at: Vec::new() };
         assert!(ws.contains(&owner_pk));
         assert!(ws.contains(&writer_a));
         assert!(!ws.contains(&writer_b));
     }
 
-    // ── T6: wrong signature but correct structure ─────────────────────────────
+    // ── wrong signature but correct structure ─────────────────────────────────
 
     #[test]
     fn wrong_owner_sig_rejected() {
         let (owner_pk, _) = owner_keypair();
         let (_, other_sk) = keypair_from_seed(&[0x77u8; 32]);
 
-        let ws = WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![owner_pk], removed: vec![] };
+        let ws = WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![owner_pk], removed: vec![], removed_at: Vec::new() };
         // Seal with a *different* key — the embedded owner_pubkey won't match
         let blob = ws.seal(&other_sk);
         let result = WriterSet::open(&blob);
@@ -650,7 +826,7 @@ mod tests {
         );
     }
 
-    // ── Phase 7 Sub-4: removed tombstone (R4 union-read) ──────────────────────
+    // ── removed tombstone (R4 union-read) ─────────────────────────────────────
 
     /// A non-empty `removed` tombstone round-trips through seal/open and is
     /// covered by the owner signature.
@@ -664,8 +840,11 @@ mod tests {
             epoch: 5,
             key_epoch: 2,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a],
             removed: vec![removed_b, removed_c],
+            removed_at: vec![1, 2],
         };
         let blob = ws.seal(&owner_sk);
         let recovered = WriterSet::open(&blob).expect("open with removed tombstone");
@@ -684,8 +863,11 @@ mod tests {
             epoch: 1,
             key_epoch: 1,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk, writer_a],
             removed: vec![removed_b],
+            removed_at: vec![1],
         };
         // contains: current writers ONLY (the write/import accept gate).
         assert!(ws.contains(&owner_pk));
@@ -708,12 +890,16 @@ mod tests {
             epoch: 1,
             key_epoch: 1,
             owner_pubkey: owner_pk,
+            container: [0xC0; 16],
+            before_v14: false,
             writers: vec![owner_pk],
             removed: vec![removed_b],
+            removed_at: vec![1],
         };
         let mut blob = ws.seal(&owner_sk);
-        // The removed pubkey occupies the last 32 bytes before the 64-byte sig.
-        let pos = blob.len() - SIG_LEN - 1;
+        // The removed pubkey occupies the 32 bytes before the 8 of its removal
+        // epoch and the 64-byte sig.
+        let pos = blob.len() - SIG_LEN - REMOVED_AT_LEN - 1;
         blob[pos] ^= 0xFF;
         assert!(WriterSet::open(&blob).is_err(), "tampered tombstone must be rejected");
     }
@@ -723,7 +909,7 @@ mod tests {
     #[test]
     fn absurd_removed_count_rejected_no_panic() {
         let (owner_pk, owner_sk) = owner_keypair();
-        let ws = WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, writers: vec![], removed: vec![] };
+        let ws = WriterSet { epoch: 0, key_epoch: 0, owner_pubkey: owner_pk, container: [0xC0; 16], before_v14: false, writers: vec![], removed: vec![], removed_at: Vec::new() };
         let mut blob = ws.seal(&owner_sk);
         // r-field sits right after n (empty writers): tag9+epoch8+key8+owner32+n4 = 61.
         let r_off = TAG_LEN + EPOCH_LEN + KEY_EPOCH_LEN + PUBKEY_LEN + N_LEN;

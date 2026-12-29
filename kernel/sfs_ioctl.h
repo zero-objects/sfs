@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 /*
- * sfs.ko user API — online maintenance ioctls (WS11).
+ * sfs.ko user API — online maintenance ioctls.
  *
  * All three commands are FS-WIDE: they may be issued on any open fd of the
  * mounted filesystem (a file or a directory, including the mount root) and
  * act on the whole container. All require CAP_SYS_ADMIN and a read-write
- * mount. They are the primary maintenance surface; WS12's systemd timer
- * drives them via kernel/tools/sfsctl.
+ * mount. They are the primary maintenance surface; the systemd timer
+ * sfs-maintain@ drives them via kernel/tools/sfsctl.
  *
  *   SFS_IOC_EVICT  — retention pass (Time-Machine thinning, D-3): WAL
  *                    checkpoint + commit of anything pending first, then
@@ -46,8 +46,9 @@ struct sfs_ioc_evict {
 	__u64 dropped;
 	__u64 pinned_kept;      /* survived SOLELY due to a commit pin */
 	__u64 bytes_reclaimed;  /* tail bytes returned to the allocator */
-	__u64 units_compacted;  /* parent chains severed (kernel extension) */
-	__u64 chain_bytes_freed;/* chain records + orphaned fragment bytes */
+	__u64 units_compacted;  /* units with less history, or removed and
+				 * without content now */
+	__u64 chain_bytes_freed;/* by that */
 	__u64 tail_low;         /* published post-eviction tail_low */
 };
 

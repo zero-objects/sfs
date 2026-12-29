@@ -65,7 +65,7 @@ label "not apples-to-apples".
 - [ ] **File vs partition** — which deployment? Label the number. Raw partition =
       native v12 kernel path; container file on ext4 = portable FUSE path.
 - [ ] **Engine vs kernel** — Rust engine bench ≠ .ko bench. Never mix.
-- [ ] **GCM = 2× slot layout** (fragsize+16 → +1 block) → more I/O than XTS, independent of the CPU.
+- [ ] **GCM slot layout:** since format v14 nonce and tag lie in the record and a full fragment takes its own size; before (fragsize+16 → +1 block) GCM did up to twice the I/O of XTS, independent of the CPU.
 - [ ] **Derived fragsize per size** (D-2b) — a 256M file has different fragments than 1M; log it for multi-GiB.
 - [ ] **Sustained sfs randwrite** needs concurrent `sfsctl evict`+`trim` (steady state), otherwise ENOSPC.
 - [ ] **FUSE large-I/O/unmount regression** → the earlier ≥256-MiB hang and
@@ -90,7 +90,7 @@ If NONE ≈ XTS → it isn't crypto (this is how my seal guess was refuted).
 
 ## 5. Presentation: how results are presented (NO wall of numbers)
 
-Sandra has said it twice: a wall of numbers as text is unreadable. Standard:
+A wall of numbers as text is unreadable. Standard:
 
 - **One small table per comparison** (Mode), max ~6 rows visible. Columns:
   `Workload | sfs | Partner | Ratio | Verdict`.
@@ -109,12 +109,10 @@ Sandra has said it twice: a wall of numbers as text is unreadable. Standard:
 
 ## 6. Reproducibility (every number traceable)
 
-- Checked in are the general drivers (`scripts/bench/vm-kernel.sh`,
-  `scripts/bench/vm-staggered.sh`) and summary generators. The current
-  result state is in
-  [`perf/perf-report-2026-07-20.html`](perf/perf-report-2026-07-20.html):
-  **N=10 valid/fault-free runs per cell, arithmetic mean**. The
-  HTML file contains aggregates, not the ten individual values.
+- The drivers for the campaigns on the bench VM are not part of this
+  repository; `sfs-bench` and the Criterion benches of `sfs-core` are. A
+  result file names its aggregate, e.g. **N=10 valid/fault-free runs per cell,
+  arithmetic mean**.
 - For every published campaign, the runner version, unmodified
   per-run raw data, and health evidence must be archived together. This includes
   the source commit, the hash of the modules/binaries actually started, `uname -r`,

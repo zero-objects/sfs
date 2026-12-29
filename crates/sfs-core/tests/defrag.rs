@@ -1,4 +1,4 @@
-//! Integration tests for Engine::defrag (Phase 4, Task 10).
+//! Integration tests for Engine::defrag.
 //!
 //! # Fragmentation model
 //!
@@ -398,12 +398,8 @@ fn defrag_frees_old_blocks_within_session() {
 /// catalog (orphans included); compaction stays key-reachable.  Mirrors the
 /// kernel fix in sfs_defrag.c (df_id_acct_cb).
 ///
-/// NOTE: `fsck::check` walks only key-reachable paths, so it does NOT observe a
-/// clobbered ORPHAN directly — the authoritative, discriminating regression
-/// guard for #78 is the cross-impl `kdefrag.sh xts/gcm` e2e (kernel defrag →
-/// Rust `sfs-fsck`, red before the fix, green after) plus the userspace
-/// `sfs_defragrun` post-defrag validation (665 → 0 bad records).  This test
-/// pins the pure-Rust remove+defrag path against panics / live-data loss.
+/// `fsck::check` walks only key-reachable paths and does not see a clobbered
+/// orphan; `layout_conflicts` reads every record the id catalog names.
 #[test]
 fn defrag_preserves_unlinked_orphan_blocks() {
     let dir = tempdir().unwrap();
@@ -413,7 +409,7 @@ fn defrag_preserves_unlinked_orphan_blocks() {
         let mut eng = Engine::create(&path).expect("create");
         // Many interleaved units of varying size, then unlink alternates to open
         // low freelist gaps between live records — the shape that made the
-        // kernel kdefrag repro clobber orphan records.
+        // kernel's defragmentation clobber orphan records.
         for i in 0..12u32 {
             let p = format!("/f_{i}");
             eng.create_unit(&p).expect("create_unit");
@@ -429,8 +425,7 @@ fn defrag_preserves_unlinked_orphan_blocks() {
     let mut eng = Engine::open(&path).expect("reopen");
     let _report: DefragReport = eng.defrag().expect("defrag");
 
-    // fsck reads records including the retained orphans — the exact check #78
-    // broke.  Must pass.
+    assert_eq!(eng.layout_conflicts().expect("every record can be read"), Vec::<String>::new());
     let report = sfs_core::fsck::check(&eng);
     assert!(
         report.ok,

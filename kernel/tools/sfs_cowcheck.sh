@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WS3/WS5 Rust re-verification of a kernel-mutated container (write-07):
+# Checks a container the kernel code changed with the Rust tools:
 #   1. `sfs-fsck` must pass on the mutated image (exit 0);
 #   2. every `cur <path> <size> <sha>` line of <image>.expect must match
 #      `sfs-cat <image> <path>` (current head content across the
@@ -9,10 +9,9 @@
 #      kernel-written parent edge still reconstructs the PRE-mutation bytes;
 #   4. every `attr <path> <expected>` line must match sfs-stat's decoded
 #      `Attr : <type> mode=<octal> uid=.. gid=.. mtime=<s>.<ns>` output —
-#      the RUST side authenticates + decodes the kernel-written meta stream
-#      (WS5 5.2);
+#      the RUST side authenticates + decodes the kernel-written meta stream;
 #   5. every `neg <path>` line must FAIL to resolve (removed/renamed-away
-#      keys, WS4).
+#      keys).
 #
 # Usage: sfs_cowcheck.sh <image.sfs> <rust-release-bin-dir>
 set -euo pipefail
@@ -71,8 +70,8 @@ while IFS=$'\t' read -r kind a b c d; do
 		fi
 		;;
 	negver)
-		# WS11: a version dropped by the retention pass (chain
-		# compacted) must NO LONGER resolve via history checkout.
+		# A version the retention pass dropped, with none below it
+		# that stayed: `--version` finds the newest at or below.
 		path=$a; dot=$b
 		if "$bins/sfs-cat" --version "$dot" "$img" "$path" >/dev/null 2>&1; then
 			echo "  FAIL negver $path@$dot: still resolves"

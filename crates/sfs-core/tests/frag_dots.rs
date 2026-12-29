@@ -1,6 +1,6 @@
-//! Tests for fragment-version dot encoding (Phase 5, Task 4a).
+//! Tests for fragment-version dot encoding.
 //!
-//! Verifies that `BlockVersion` values stored in `StreamMeta.unit_map` are
+//! Verifies that `BlockVersion` values stored in `StreamMeta.frags[i].version` are
 //! causal dots `B = (sync_id << 16) | host_alias` rather than plain
 //! monotonic counters.
 
@@ -44,11 +44,11 @@ fn write_sets_dot_coupled_to_vv() {
     eng.write("/f", 0, &[0u8; 4096]).expect("write");
 
     // After the write, the head record's content stream should have:
-    // unit_map[0] = pack_dot(1, vv.get(1))
+    // frags[0].version = pack_dot(1, vv.get(1))
     let head_addr = eng.head_record_addr("/f").unwrap();
     let rec = eng.read_record_at(head_addr).unwrap();
     let sm = rec.streams[0].as_ref().unwrap();
-    let b = sm.unit_map[0];
+    let b = sm.frags[0].version;
     let vv_val = sm.vv.get(1);
     assert_eq!(dot_host(b), 1, "host_alias must be 1");
     assert_eq!(dot_sync_id(b), vv_val, "sync_id must equal vv.get(1) after write");
@@ -76,11 +76,11 @@ fn concurrent_same_frag_distinct_dots() {
 
     let head_a = eng_a.head_record_addr("/f").unwrap();
     let rec_a = eng_a.read_record_at(head_a).unwrap();
-    let b_a = rec_a.streams[0].as_ref().unwrap().unit_map[0];
+    let b_a = rec_a.streams[0].as_ref().unwrap().frags[0].version;
 
     let head_b = eng_b.head_record_addr("/f").unwrap();
     let rec_b = eng_b.read_record_at(head_b).unwrap();
-    let b_b = rec_b.streams[0].as_ref().unwrap().unit_map[0];
+    let b_b = rec_b.streams[0].as_ref().unwrap().frags[0].version;
 
     assert_ne!(b_a, b_b, "different host aliases must produce different dots");
     assert_eq!(dot_host(b_a), 1, "A's dot must carry alias 1");
@@ -108,7 +108,7 @@ fn default_alias_zero() {
     let head = eng.head_record_addr("/g").unwrap();
     let rec = eng.read_record_at(head).unwrap();
     let sm = rec.streams[0].as_ref().unwrap();
-    let b = sm.unit_map[0];
+    let b = sm.frags[0].version;
     assert_eq!(dot_host(b), 0, "default alias is 0");
     assert_eq!(dot_sync_id(b), 1, "first write sync_id = 1");
     // Verify against vv.

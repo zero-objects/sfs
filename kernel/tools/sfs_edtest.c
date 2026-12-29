@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sfs_edtest — Ed25519 known-answer gate for kernel/sfs_ed25519.c (WS10).
+ * sfs_edtest — Ed25519 known-answer gate for kernel/sfs_ed25519.c.
  *
  * Three stages, all fail-closed:
  *   1. RFC 8032 §7.1 test vectors (all five: TEST 1/2/3/1024/SHA(abc)):

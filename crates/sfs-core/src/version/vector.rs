@@ -5,7 +5,7 @@
 //! A [`VersionVector`] stores `(HostAlias, sync_id)` pairs as a **sorted, sparse
 //! `Vec`** — sorted ascending by `HostAlias`.  Absent aliases have an implicit
 //! counter value of 0; zero-valued entries are never stored.  This makes the
-//! common Phase-1 case (one host, alias 0) hold a single entry and the
+//! common case (one host, alias 0) hold a single entry and the
 //! serialized form exactly `2 + 1*10 = 12` bytes.
 //!
 //! # Wire format (`to_bytes` / `from_bytes`)
@@ -26,22 +26,28 @@
 //! - `a.concurrent_with(b)` iff `!a.dominates(b) && !b.dominates(a)`.
 //! - Equal vectors: each dominates the other; NOT concurrent.
 //!
-//! # Phase boundaries
+//! # Hosts
 //!
-//! **Phase 1 (this task):** single host, `HostAlias = 0`.  [`PeerRegistry`]
-//! is a minimal stub that only knows the local host.
-//!
-//! **Phase 5 (sync):** full `alias → CryptoIdentity` mapping, key rotation,
-//! retirement.  The `VersionVector` and `HostAlias` types are deliberately
-//! multi-host-capable already; `PeerRegistry` is the only stub boundary.
+//! A replica counts under its [`HostAlias`].  [`PeerRegistry`] maps the
+//! aliases of a container to the signing keys of its peers.
 
+use crate::block::{dot_sync_id, pack_dot, BlockVersion};
 use crate::{Error, Result};
 
 /// A 16-bit local alias for a host/daemon within a single container.
 ///
-/// The mapping `HostAlias → full CryptoIdentity` lives in [`PeerRegistry`].
-/// Phase 1 uses only alias `0` (local host).
+/// [`PeerRegistry`] maps it to the signing key of the peer.  A container that
+/// is not synced uses alias `0` only.
 pub type HostAlias = u16;
+
+/// Counters stay below this: a version packs one into 48 bits.
+const SYNC_ID_LIMIT: u64 = 1 << 48;
+
+/// The alias no replica gets: it versions what every replica writes the same
+/// way, the directories the engine creates for a path's missing parents.
+/// Their records are equal on every replica, so creating
+/// one on two replicas is no concurrent change.
+pub const IMPLICIT_ALIAS: HostAlias = HostAlias::MAX;
 
 // ── VersionVector ──────────────────────────────────────────────────────────────
 
@@ -70,6 +76,17 @@ impl VersionVector {
         }
     }
 
+    /// Whether no host has a counter: nothing was written under this vector.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The sum of all counters: higher for every vector that dominates this one
+    /// and differs from it.
+    pub fn sum(&self) -> u128 {
+        self.entries.iter().map(|&(_, n)| u128::from(n)).sum()
+    }
+
     /// Return the current counter for `h`, or 0 if absent.
     pub fn get(&self, h: HostAlias) -> u64 {
         match self.entries.binary_search_by_key(&h, |&(a, _)| a) {
@@ -78,21 +95,38 @@ impl VersionVector {
         }
     }
 
-    /// Increment `h`'s counter and return the new value.
+    /// Raise `h`'s counter above every counter in the vector and return it.
     ///
-    /// Panics if the counter would overflow `u64::MAX` (would require
-    /// 2⁶⁴ writes on a single host — not a realistic concern).
-    pub fn bump(&mut self, h: HostAlias) -> u64 {
-        match self.entries.binary_search_by_key(&h, |&(a, _)| a) {
-            Ok(i) => {
-                self.entries[i].1 = self.entries[i].1.checked_add(1).expect("sync_id overflow");
-                self.entries[i].1
-            }
-            Err(i) => {
-                self.entries.insert(i, (h, 1));
-                1
-            }
+    /// Above every one, not only its own: a version is a packed
+    /// `(counter, alias)`, and a write has to give a higher version than the
+    /// ones it builds on, whoever wrote those.  Before, the first write of a
+    /// replica to a unit another one had written gave a lower version, and a
+    /// read at a commit made before it returned the new bytes.
+    /// [`IMPLICIT_ALIAS`] counts on its own; its records are equal on every
+    /// replica.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Integrity`] when the counter would not fit into a version
+    /// (2⁴⁸): not reached by writing, only by a vector from elsewhere.
+    pub fn bump(&mut self, h: HostAlias) -> Result<u64> {
+        let last = if h == IMPLICIT_ALIAS { self.get(h) } else { dot_sync_id(self.latest_dot()) };
+        let next = last + 1;
+        if next >= SYNC_ID_LIMIT {
+            return Err(Error::Integrity(format!("version counter {last} of the unit is exhausted")));
         }
+        match self.entries.binary_search_by_key(&h, |&(a, _)| a) {
+            Ok(i) => self.entries[i].1 = next,
+            Err(i) => self.entries.insert(i, (h, next)),
+        }
+        Ok(next)
+    }
+
+    /// The highest version `(counter, alias)` in the vector, packed; 0 for an
+    /// empty one.  [`IMPLICIT_ALIAS`] does not count.
+    pub fn latest_dot(&self) -> BlockVersion {
+        let dots = self.entries.iter().filter(|&&(a, _)| a != IMPLICIT_ALIAS);
+        dots.map(|&(a, n)| pack_dot(a, n)).max().unwrap_or(0)
     }
 
     /// Returns `true` if `self >= other` component-wise for **all** aliases
@@ -108,6 +142,20 @@ impl VersionVector {
             }
         }
         true
+    }
+
+    /// The largest dot `(counter, alias)` of `self` that `other` has not seen,
+    /// or `None` when `other` dominates `self`.
+    ///
+    /// For two concurrent vectors both sides have one, on different aliases,
+    /// so comparing `a.exclusive_dot(&b)` with `b.exclusive_dot(&a)` picks
+    /// the same side on every replica ("the larger dot wins").
+    pub fn exclusive_dot(&self, other: &Self) -> Option<(u64, HostAlias)> {
+        self.entries
+            .iter()
+            .filter(|&&(alias, val)| val > other.get(alias))
+            .map(|&(alias, val)| (val, alias))
+            .max()
     }
 
     /// Returns `true` if neither vector dominates the other
@@ -174,10 +222,10 @@ impl VersionVector {
         buf
     }
 
-    /// Deserialize from the compact wire format produced by [`to_bytes`].
+    /// Deserialize from the compact wire format produced by `to_bytes`.
     ///
-    /// Returns [`Error::Integrity`] on malformed input (wrong length, zero
-    /// sync_id entries, or unsorted aliases).
+    /// Returns [`Error::Integrity`] on malformed input (wrong length, sync_id
+    /// entries of zero or from 2⁴⁸ on, or unsorted aliases).
     pub fn from_bytes(buf: &[u8]) -> Result<Self> {
         if buf.len() < 2 {
             return Err(Error::Integrity(
@@ -216,6 +264,9 @@ impl VersionVector {
                     "version vector entry has sync_id == 0 (must be absent)".into(),
                 ));
             }
+            if sync_id >= SYNC_ID_LIMIT {
+                return Err(Error::Integrity(format!("version vector counter {sync_id} does not fit into a version")));
+            }
             entries.push((alias, sync_id));
             prev_alias = Some(alias);
         }
@@ -225,31 +276,19 @@ impl VersionVector {
 
 // ── PeerRegistry ──────────────────────────────────────────────────────────────
 
-/// Phase-1 stub: maps host aliases to (crypto) identities within a container.
-///
-/// **Phase-1 scope:** only the local host (alias `0`) is known.  No crypto
-/// identities are stored — that is a Phase-5 concern (full identity material,
-/// signing keys, key rotation, retirement).
-///
-/// # Phase boundary
-///
-/// `PeerRegistry` is the **only** stub in this module.  Everything else
-/// (`VersionVector`, `HostAlias`, wire format, dominance semantics) is
-/// multi-host-capable already and will not change in Phase 5.  What Phase 5
-/// adds:
-/// - `alias → CryptoIdentity` (public key + signing certificate)
-/// - Alias assignment protocol (first-come-first-served per container)
-/// - Key rotation and peer retirement entries
+/// The peers of a container: which signing key counts under which host alias.
+/// An alias is given to the first that asks for it and never again, also when
+/// its peer is retired.
 #[derive(Debug, Clone)]
 pub struct PeerRegistry {
-    /// Alias of the local host (Phase-1 compat: 0 until adopted, P8.4 S2).
+    /// Alias of the local host (0 until one is adopted).
     local_alias: HostAlias,
     /// All known peer entries, loaded from the container's `.sfs/peers/<alias>`
     /// registry units (empty for a registry constructed via [`PeerRegistry::local`]).
     entries: Vec<PeerEntry>,
 }
 
-/// One peer admission: `alias → signing identity` (P8.4 S2).
+/// One peer admission: `alias → signing identity`.
 ///
 /// Persisted as the content of the `.sfs/peers/<alias>` unit — the **unit key
 /// is the alias**, so a concurrent double-assignment of the same alias by two
@@ -263,7 +302,7 @@ pub struct PeerEntry {
     /// The host alias this entry assigns.
     pub alias: HostAlias,
     /// Ed25519 signing public key — the peer's stable identity (same key that
-    /// appears in Writer-Sets, record signatures, and P8.1 fingerprints).
+    /// appears in Writer-Sets, record signatures, and fingerprints).
     pub pubkey: [u8; 32],
     /// Tombstone: the peer was retired; the alias stays reserved forever.
     pub retired: bool,
@@ -289,7 +328,7 @@ impl PeerEntry {
     }
 
     /// Decode a registry-unit payload for `alias`.  Total: malformed input is
-    /// an error, never a panic (P8.8b decoder contract).
+    /// an error, never a panic.
     pub fn decode(alias: HostAlias, buf: &[u8]) -> crate::Result<Self> {
         if buf.len() < PEER_ENTRY_SIZE {
             return Err(crate::Error::Integrity(format!(
@@ -327,7 +366,7 @@ impl PeerEntry {
 
 impl PeerRegistry {
     /// Create a registry with the local host pre-assigned to alias `0`
-    /// (Phase-1 compat; no entries loaded).
+    /// (no entries loaded).
     pub fn local() -> Self {
         Self {
             local_alias: 0,
@@ -335,7 +374,7 @@ impl PeerRegistry {
         }
     }
 
-    /// Build a registry from loaded `.sfs/peers/` entries (P8.4 S2 — see
+    /// Build a registry from loaded `.sfs/peers/` entries (see
     /// `Engine::peer_registry`).
     pub fn from_entries(local_alias: HostAlias, mut entries: Vec<PeerEntry>) -> Self {
         entries.sort_by_key(|e| e.alias);
@@ -366,12 +405,14 @@ impl PeerRegistry {
 
     /// Smallest alias not yet assigned (first-come-first-served; retired
     /// aliases stay taken — never recycled).
+    ///
+    /// [`IMPLICIT_ALIAS`] when all others are taken: it is never a peer's.
     pub fn next_free_alias(&self) -> HostAlias {
         let mut candidate: HostAlias = 0;
         for e in &self.entries {
             // entries are sorted by alias
             if e.alias == candidate {
-                candidate += 1;
+                candidate = candidate.saturating_add(1);
             } else if e.alias > candidate {
                 break;
             }
@@ -404,7 +445,7 @@ mod tests {
         let mut vv = VersionVector::new();
         for &(alias, count) in entries {
             for _ in 0..count {
-                vv.bump(alias);
+                vv.bump(alias).unwrap();
             }
         }
         vv
@@ -449,9 +490,10 @@ mod tests {
             alias in any::<HostAlias>(),
         ) {
             let mut v = build_vv(&e);
-            let before = v.get(alias);
-            let after = v.bump(alias);
-            prop_assert_eq!(after, before + 1);
+            let highest = e.iter().filter(|&&(a, _)| (a == IMPLICIT_ALIAS) == (alias == IMPLICIT_ALIAS)).map(|&(a, _)| v.get(a)).max();
+            let after = v.bump(alias).unwrap();
+            prop_assert_eq!(after, highest.unwrap_or(0) + 1);
+            prop_assert!(alias == IMPLICIT_ALIAS || v.latest_dot() == pack_dot(alias, after));
             prop_assert!(v.get(alias) == after);
             // post-bump vector dominates the pre-bump vector (we need to reconstruct it)
             let pre = build_vv(&e); // same state as before the bump
@@ -467,10 +509,10 @@ mod tests {
             b_count in 1_u32..=10,
         ) {
             let mut a = VersionVector::new();
-            for _ in 0..a_count { a.bump(a_alias); }
+            for _ in 0..a_count { a.bump(a_alias).unwrap(); }
 
             let mut b = VersionVector::new();
-            for _ in 0..b_count { b.bump(b_alias); }
+            for _ in 0..b_count { b.bump(b_alias).unwrap(); }
 
             prop_assert!(a.concurrent_with(&b),
                 "a={:?} b={:?}", a, b);
@@ -501,7 +543,7 @@ mod tests {
     fn empty_dominated_by_nonempty() {
         let empty = VersionVector::new();
         let mut v = VersionVector::new();
-        v.bump(0);
+        v.bump(0).unwrap();
         // v >= empty, but empty is NOT >= v
         assert!(v.dominates(&empty));
         assert!(!empty.dominates(&v));
@@ -518,10 +560,31 @@ mod tests {
     #[test]
     fn bump_returns_correct_value() {
         let mut v = VersionVector::new();
-        assert_eq!(v.bump(0), 1);
-        assert_eq!(v.bump(0), 2);
-        assert_eq!(v.bump(0), 3);
-        assert_eq!(v.bump(1), 1);
+        assert_eq!(v.bump(0).unwrap(), 1);
+        assert_eq!(v.bump(0).unwrap(), 2);
+        assert_eq!(v.bump(0).unwrap(), 3);
+        assert_eq!(v.bump(1).unwrap(), 4, "above every counter");
+        assert_eq!(v.bump(0).unwrap(), 5);
+        assert_eq!(v.latest_dot(), pack_dot(0, 5));
+        assert_eq!(v.bump(IMPLICIT_ALIAS).unwrap(), 1, "counts on its own");
+        assert_eq!(v.latest_dot(), pack_dot(0, 5));
+    }
+
+    /// A counter from elsewhere can use up the versions of a unit: an error,
+    /// no panic and no version that wraps.
+    #[test]
+    fn an_exhausted_counter_is_an_error() {
+        let of = |n: u64| {
+            let mut buf = vec![1, 0, 7, 0];
+            buf.extend_from_slice(&n.to_le_bytes());
+            VersionVector::from_bytes(&buf)
+        };
+        assert!(of(SYNC_ID_LIMIT).is_err() && of(u64::MAX).is_err());
+        let mut v = of(SYNC_ID_LIMIT - 2).unwrap();
+        assert_eq!(v.bump(1).unwrap(), SYNC_ID_LIMIT - 1);
+        let before = v.clone();
+        assert!(v.bump(1).is_err() && v.bump(2).is_err());
+        assert_eq!(v, before);
     }
 
     #[test]
@@ -536,8 +599,8 @@ mod tests {
     #[test]
     fn roundtrip_single_entry() {
         let mut v = VersionVector::new();
-        v.bump(0);
-        v.bump(0); // sync_id=2
+        v.bump(0).unwrap();
+        v.bump(0).unwrap(); // sync_id=2
         let bytes = v.to_bytes();
         // count=1 (u16 LE) + alias=0 (u16 LE) + sync_id=2 (u64 LE)
         assert_eq!(bytes.len(), 12);
@@ -597,10 +660,10 @@ mod tests {
     #[test]
     fn dominance_disjoint_alias_sets() {
         let mut a = VersionVector::new();
-        a.bump(0); // a = {0→1}
+        a.bump(0).unwrap(); // a = {0→1}
 
         let mut b = VersionVector::new();
-        b.bump(1); // b = {1→1}
+        b.bump(1).unwrap(); // b = {1→1}
 
         // Neither dominates the other
         assert!(!a.dominates(&b)); // a.get(1)=0 < b.get(1)=1
@@ -613,11 +676,11 @@ mod tests {
     #[test]
     fn dominance_superset_aliases() {
         let mut big = VersionVector::new();
-        big.bump(0); // {0→1}
-        big.bump(1); // {0→1, 1→1}
+        big.bump(0).unwrap(); // {0→1}
+        big.bump(1).unwrap(); // {0→1, 1→1}
 
         let mut small = VersionVector::new();
-        small.bump(0); // {0→1}
+        small.bump(0).unwrap(); // {0→1}
 
         assert!(big.dominates(&small));
         assert!(!small.dominates(&big)); // small.get(1)=0 < big.get(1)=1

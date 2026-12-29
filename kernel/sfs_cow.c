@@ -1,101 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sfs CoW commit core (WS3). See sfs_cow.h for the model and the two
- * documented deviations from the Rust reference; every other step is a
- * byte-exact port of store.rs stage_write (:6956) / truncate (:3194) /
- * extend (:3315) / evict_block (:7600) and unit.rs encode (:544).
- *
- * Pure format code — no VFS, no libc-specific types. Allocation and time are
- * abstracted exactly like sfs_tail.c.
+ * sfs copy-on-write core. See sfs_cow.h for the model.
  */
 #include "sfs_cow.h"
 #include "sfs_encode.h"
-#include "sfs_sign.h"   /* WS10: Fresh/Preserve record signatures */
-#include "sfs_tail.h"   /* EvictedBlock wire constants */
+#include "sfs_falloc.h"
+#include "sfs_meta.h"
+#include "sfs_port.h"
+#include "sfs_sign.h"
+#include "sfs_tail.h"
 
-#ifndef __KERNEL__
-#include <stdlib.h>
-#include <string.h>
-#include <errno.h>
-#define sfs_alloc(n) malloc(n)
-#define sfs_zalloc(n) calloc(1, n)
-#define sfs_free(p)  free(p)
-#else
-#include <linux/slab.h>
-#include <linux/string.h>
-#include <linux/errno.h>
-#include <linux/mm.h>
-#define sfs_alloc(n) kvmalloc(n, GFP_NOFS)
-#define sfs_zalloc(n) kvzalloc(n, GFP_NOFS)
-#define sfs_free(p)  kvfree(p)
-#endif
-
-void sfs_cow_buf_free(void *p)
-{
-	sfs_free(p);
-}
-
-/* Bulk CONTENT write: the fast device-direct bio path when the platform wired
- * io->write_content, else the BASE_BLOCK-granular io->write. Byte-identical —
- * same bytes, same address, same trailing zero-pad (see sfs_cow.h). */
-static inline int cow_write_content(const struct sfs_cow_io *io, u64 addr,
-				    const u8 *data, u64 len)
-{
-	if (io->write_content)
-		return io->write_content(io->dev, addr, data, len);
-	return io->write(io->dev, addr, data, len);
-}
-
-/* v11 (D-17) in-place overwrite batching cap (store.rs INPLACE_BATCH_BYTES).
- * sfs_cow_commit_unit defers every in-place slot overwrite behind ONE io->flush
- * barrier (all undo copies durable before any live slot is destroyed), so a
- * 256-fragment 1 MiB overwrite pays one undo fsync instead of 256.  The deferred
- * new-ciphertext blocks drain — one flush + the buffered applies — whenever they
- * reach this many bytes, bounding memory on a huge single write.  Only WHEN the
- * flush fires changes; the on-disk bytes are identical to the per-fragment path
- * (byte-parity), and crash recovery (sfs_tail undo) is unaffected. */
-#define SFS_INPLACE_BATCH_BYTES  (64u * 1024u * 1024u)
-
-/* One deferred in-place slot overwrite: destination live-slot address + a
- * private copy of the new ciphertext (sealbuf is reused across fragments). */
-struct cow_pending_ip {
-	u64 addr;
-	u8 *buf;
-	u32 len;
-};
-
-/* Flush once (make all undo copies written so far durable), then apply every
- * buffered in-place slot overwrite and free its copy.  Resets the buffer.
- * Mirrors store.rs stage_write's coalesced barrier. */
-static int cow_flush_apply_inplace(const struct sfs_cow_io *io,
-				   struct cow_pending_ip *pend, u32 *pn,
-				   u64 *pbytes)
-{
-	u32 j;
-	int err = 0;
-
-	if (*pn == 0)
-		return 0;
-	if (io->flush) {
-		err = io->flush(io->dev);
-		if (err)
-			goto drop;
-	}
-	for (j = 0; j < *pn; j++) {
-		err = cow_write_content(io, pend[j].addr, pend[j].buf,
-					pend[j].len);
-		if (err)
-			goto drop;
-	}
-drop:
-	for (j = 0; j < *pn; j++)
-		sfs_free(pend[j].buf);
-	*pn = 0;
-	*pbytes = 0;
-	return err;
-}
-
-/* ── Written-extent tracking (WS3 3.4) — see sfs_cow.h ─────────────────── */
+/* ── Written-extent tracking, see sfs_cow.h ─────────────────── */
 
 /* First index whose extent could overlap-or-follow `start`
  * (binary search on v[i].end >= start... linear tail fast path first). */
@@ -196,20 +111,23 @@ static u64 cow_round_up(u64 n)
 	return (n + SFS_BASE_BLOCK - 1) & ~((u64)SFS_BASE_BLOCK - 1);
 }
 
-/* Read `len` bytes at block-aligned `addr`. `buf` must hold cow_round_up(len)
- * bytes. Uses the platform's one-shot bulk bio reader when present (RMW load /
- * eviction copy-out over a whole multi-MiB fragment in ONE run instead of a
- * serial per-block loop), else the BASE_BLOCK reader. Byte-identical: both fill
- * round_up_block(len) bytes from the same device addresses. */
-static int cow_read_bytes(const struct sfs_cow_io *io, u64 addr, u8 *buf,
+/* ── Transfers ──────────────────────────────────────────────────────────── */
+
+int sfs_cow_write_content(const struct sfs_cow_io *io, u64 addr, const u8 *data,
 			  u64 len)
+{
+	if (io->write_content)
+		return io->write_content(io->dev, addr, data, len);
+	return io->write(io->dev, addr, data, len);
+}
+
+int sfs_cow_read_content(const struct sfs_cow_io *io, u64 addr, u8 *buf, u64 len)
 {
 	u64 off;
 	int err;
 
 	if (io->read_bulk)
 		return io->read_bulk(io->dev, addr, buf, len);
-
 	for (off = 0; off < len; off += SFS_BASE_BLOCK) {
 		err = io->read(io->dev, addr + off, buf + off);
 		if (err)
@@ -218,1459 +136,1171 @@ static int cow_read_bytes(const struct sfs_cow_io *io, u64 addr, u8 *buf,
 	return 0;
 }
 
-/*
- * Place one sealed CONTENT fragment's ciphertext in LiveMid and return its
- * stored addr (D-2/D-15, item E) — the single shared "packed-or-aligned place
- * fragment" helper for every content write site, mirroring the core
- * place_content_fragment for byte-parity.
- *
- *  - Sub-block packing when 0 < ct_len < BASE_BLOCK and the pack callbacks are
- *    present: bump-allocate a sub-slot in the open pack block and write exactly
- *    ct_len bytes there (no padding, no clobber of co-resident fragments).
- *  - Whole-block otherwise (ct_len == 0 or >= BASE_BLOCK, or packing disabled):
- *    allocate an aligned block and write the ciphertext padded to the footprint
- *    — byte-identical to the pre-packing behaviour, so interior / pad_blocks
- *    fragments and large files are unaffected.
- *
- * The caller must NEVER overwrite a packed slot in place (relocate-on-write): a
- * packed overwrite routes here to a FRESH sub-slot, leaving the old block valid
- * until the atomic header flip — the D-20 crash-safety of a normal relocate.
- */
-static int cow_place_content_fragment(const struct sfs_cow_io *io,
-				      const u8 *cipher, u32 ct_len,
-				      u64 *addr_out)
+int sfs_cow_read_stored(const struct sfs_cow_io *io, u64 addr, u32 len,
+			u8 **buf, const u8 **data)
+{
+	u64 base = addr & ~((u64)SFS_BASE_BLOCK - 1);
+	u32 off = (u32)(addr - base);
+	int err;
+
+	*buf = sfs_alloc(cow_round_up((u64)off + len));
+	if (!*buf)
+		return -ENOMEM;
+	err = sfs_cow_read_content(io, base, *buf, (u64)off + len);
+	if (err) {
+		sfs_free(*buf);
+		*buf = NULL;
+		return err;
+	}
+	*data = *buf + off;
+	return 0;
+}
+
+int sfs_cow_place(const struct sfs_cow_io *io, const u8 *data, u32 len,
+		  u64 *addr)
 {
 	u64 a;
 	int err;
 
-	if (ct_len > 0 && ct_len < (u32)SFS_BASE_BLOCK &&
-	    io->alloc_packed && io->write_packed) {
-		a = io->alloc_packed(io->dev, ct_len);
+	if (len > 0 && len < SFS_BASE_BLOCK && io->alloc_packed &&
+	    io->write_packed) {
+		a = io->alloc_packed(io->dev, len, SFS_PACK_CONTENT);
 		if (a == 0)
 			return -ENOSPC;
-		err = io->write_packed(io->dev, a, cipher, ct_len);
-		if (err)
-			return err;
-		*addr_out = a;
-		return 0;
+		err = io->write_packed(io->dev, a, data, len);
+	} else {
+		a = io->alloc(io->dev, len);
+		if (a == 0)
+			return -ENOSPC;
+		err = sfs_cow_write_content(io, a, data, len);
 	}
-	a = io->alloc(io->dev, ct_len);
-	if (a == 0)
-		return -ENOSPC;
-	err = cow_write_content(io, a, cipher, ct_len);
-	if (err)
-		return err;
-	*addr_out = a;
-	return 0;
+	if (!err)
+		*addr = a;
+	return err;
 }
 
-int sfs_cow_load_record(const struct sfs_cow_io *io, u64 rec_addr,
-			struct sfs_record *out, u8 **raw_out, u8 **plain_out)
+/* Give a replaced block, or part of a shared one, back with the commit. */
+static void cow_retire(const struct sfs_cow_io *io, u64 addr, u32 len)
 {
-	struct sfs_crypto *c = io->crypto;
-	u8 *first;
-	u8 *raw = NULL, *plain = NULL;
-	u32 reclen, needed, nblocks, plain_cap = 0;
+	if (io->retire_block && len)
+		io->retire_block(io->dev, addr, len);
+}
+
+/* ── Records ────────────────────────────────────────────────────────────── */
+
+int sfs_cow_load_record(const struct sfs_cow_io *io, u64 addr,
+			struct sfs_record *out)
+{
+	return sfs_record_load(io->crypto, io->read, io->dev, addr, 1, out,
+			       NULL);
+}
+
+int sfs_cow_put_record(const struct sfs_cow_io *io, struct sfs_record *rec,
+		       int fresh, u64 *addr)
+{
+	u8 sig[SFS_REC_SIG_LEN];
+	u8 *enc = NULL, *blk = NULL;
+	u32 len = 0, total = 0;
+	u64 a;
 	int err;
 
-	*raw_out = NULL;
-	*plain_out = NULL;
-
-	/* Heap, not stack: 4 KiB would blow the kernel frame budget. */
-	first = sfs_alloc(SFS_BASE_BLOCK);
-	if (!first)
-		return -ENOMEM;
-	err = io->read(io->dev, rec_addr, first);
-	if (err)
-		goto fail_first;
-	reclen = sfs_le32(first);
-	if (reclen == 0 || reclen > SFS_REC_MAX_LEN) {
-		err = -EUCLEAN;
-		goto fail_first;
+	*addr = 0;
+	if (fresh) {
+		err = sfs_record_sign(io->crypto, rec, sig);
+		if (err)
+			return err;
 	}
-	/* Envelope size per metadata cipher (docs 03 §2.1/§2.2). */
-	needed = (c->meta_cipher == SFS_CIPHER_GCM ? 16 : 4) + reclen;
-	nblocks = (needed + SFS_BASE_BLOCK - 1) / SFS_BASE_BLOCK;
-
-	raw = sfs_alloc((size_t)nblocks * SFS_BASE_BLOCK);
-	if (!raw) {
+	if (io->written->commit < io->commit_seq + 1) {
+		io->written->commit = io->commit_seq + 1;
+		io->written->number = 0;
+	}
+	rec->written_commit = io->commit_seq + 1;
+	rec->written_number = ++io->written->number;
+	err = sfs_record_encode(rec, &enc, &len);
+	if (fresh)
+		rec->sig = NULL;	/* it was in `sig` */
+	if (err)
+		return err;
+	a = io->alloc(io->dev, (u64)len + SFS_REC_ENV_OVERHEAD);
+	if (a == 0) {
+		err = -ENOSPC;
+		goto out;
+	}
+	blk = sfs_alloc((u64)len + SFS_REC_ENV_OVERHEAD);
+	if (!blk) {
 		err = -ENOMEM;
-		goto fail_first;
+		goto out;
 	}
-	memcpy(raw, first, SFS_BASE_BLOCK);
-	sfs_free(first);
-	first = NULL;
-	err = cow_read_bytes(io, rec_addr + SFS_BASE_BLOCK,
-			     raw + SFS_BASE_BLOCK,
-			     (u64)(nblocks - 1) * SFS_BASE_BLOCK);
+	err = sfs_enc_record_seal(io->crypto, blk, a, enc, len, &total);
+	if (!err)
+		err = io->write(io->dev, a, blk, total);
+	if (!err)
+		*addr = a;
+out:
+	sfs_free(blk);
+	sfs_free(enc);
+	return err;
+}
+
+int sfs_cow_retire_record(const struct sfs_cow_io *io, u64 addr)
+{
+	u8 *blk;
+	u64 len;
+	int err;
+
+	if (!io->retire_block)
+		return 0;
+	blk = sfs_alloc(SFS_BASE_BLOCK);
+	if (!blk)
+		return -ENOMEM;
+	err = io->read(io->dev, addr, blk);
+	len = err ? 0 : sfs_record_env_len(blk);
+	sfs_free(blk);
 	if (err)
-		goto fail;
-
-	if (c->meta_cipher == SFS_CIPHER_GCM) {
-		plain_cap = reclen;
-		plain = sfs_alloc(plain_cap);
-		if (!plain) {
-			err = -ENOMEM;
-			goto fail;
-		}
-	}
-
-	err = sfs_record_parse(c, raw, nblocks * SFS_BASE_BLOCK, rec_addr,
-			       plain, plain_cap, out);
-	if (err)
-		goto fail;
-
-	*raw_out = raw;
-	*plain_out = plain;
+		return err;
+	if (len == 0)
+		return -EUCLEAN;
+	io->retire_block(io->dev, addr, cow_round_up(len));
 	return 0;
-fail:
-	sfs_free(plain);
-	sfs_free(raw);
-	return err;
-fail_first:
-	sfs_free(first);
-	return err;
-}
-
-/* Logical byte length of a content stream (store.rs stream_byte_len). */
-static u64 cow_stream_size(const struct sfs_stream *s)
-{
-	if (!s->present || s->nfrags == 0)
-		return 0;
-	return ((u64)s->nfrags - 1) * (1ULL << s->fragsize_exp) +
-	       s->last_frag_len;
-}
-
-/* last_frag_length(unit_size, exp) — block.rs:162. */
-static u32 cow_last_frag_len(u64 size, u8 exp)
-{
-	u64 fragsize = 1ULL << exp;
-	u64 rem;
-
-	if (size == 0)
-		return 0;
-	rem = size & (fragsize - 1);
-	return rem ? (u32)rem : (u32)fragsize;
 }
 
 int sfs_cow_read_frag(const struct sfs_cow_io *io, const struct sfs_record *rec,
 		      u32 frag, u8 *plain, u32 *plain_len)
 {
 	const struct sfs_stream *s = &rec->content;
-	u64 fragsize;
-	u32 logical;
-	struct sfs_bloc loc;
+	const struct sfs_frag *f;
+	const u8 *data;
+	u32 fragsize, logical, got = 0;
+	u8 *buf, *pt;
 	int err;
 
 	if (!s->present || frag >= s->nfrags)
 		return -EINVAL;
-	fragsize = 1ULL << s->fragsize_exp;
-	logical = (frag == s->nfrags - 1) ? s->last_frag_len : (u32)fragsize;
-	/* `plain` is caller-sized to `fragsize`; the on-disk last_frag_len must
-	 * not exceed it (Rust invariant last_frag_length <= fragsize). A
-	 * corrupt/geometry-mismatched record would otherwise overrun `plain`
-	 * in the memcpy/memset below (fail-closed, defence-in-depth). */
-	if (logical > (u32)fragsize)
-		return -EUCLEAN;
+	f = &s->frags[frag];
+	fragsize = 1u << s->fragsize_exp;
+	logical = frag == s->nfrags - 1 ? s->last_frag_len : fragsize;
 	*plain_len = logical;
-
-	err = sfs_stream_loc(s, frag, &loc);
-	if (err)
-		return err;
-	if (loc.addr == 0 && loc.len == 0) {
-		/* Hole sentinel: logical zeros (store.rs is_hole guard). */
+	if (sfs_frag_is_hole(f)) {
+		if (sfs_frag_is_missing(f))
+			return -EIO;
 		memset(plain, 0, logical);
 		return 0;
 	}
-	if (loc.len == 0 || loc.len > (u32)fragsize + SFS_GCM_TAG_LEN)
+	if (f->len == 0 || f->len > fragsize + SFS_GCM_TAG_LEN)
 		return -EUCLEAN;
-
-	{
-		/* Sub-block packing (D-2/D-15): a packed fragment's ciphertext
-		 * lives at an arbitrary sub-block offset inside a shared block.
-		 * Read the CONTAINING aligned block(s) and decrypt from the
-		 * in-block offset. For an unpacked fragment off == 0 and this is
-		 * byte-identical to the old whole-block read. The packer keeps
-		 * off + loc.len <= BASE_BLOCK for a packed slot. */
-		u64 base = loc.addr & ~((u64)SFS_BASE_BLOCK - 1);
-		u32 off = (u32)(loc.addr - base);
-		u8 *ct = sfs_alloc(cow_round_up((u64)off + loc.len));
-		u8 *pt = sfs_alloc(fragsize + SFS_GCM_TAG_LEN);
-		struct sfs_blockctx ctx;
-		u32 out_len = 0;
-
-		if (!ct || !pt) {
-			sfs_free(ct);
-			sfs_free(pt);
-			return -ENOMEM;
-		}
-		err = cow_read_bytes(io, base, ct, (u64)off + loc.len);
-		if (!err) {
-			/* OLD ctx: {uuid, frag, old dot, key_epoch} under the
-			 * fragment's OWN suite (store.rs:7032-7043). */
-			memcpy(ctx.uuid, rec->uuid, SFS_UUID_LEN);
-			ctx.frag = frag;
-			ctx.version = sfs_le64(s->unit_map + (u64)frag * 8);
-			ctx.key_epoch = io->crypto->key_epoch;
-			err = sfs_decrypt_fragment(io->crypto,
-					sfs_record_frag_suite(io->crypto, rec, frag),
-					&ctx, ct + off, loc.len, pt, &out_len);
-		}
-		if (!err) {
-			/* Short stored plaintext (write-then-extend) zero-fills
-			 * to the logical length — read-path parity. */
-			u32 copy = out_len < logical ? out_len : logical;
-
-			memcpy(plain, pt, copy);
-			if (logical > copy)
-				memset(plain + copy, 0, logical - copy);
-		}
-		sfs_free(ct);
-		sfs_free(pt);
+	pt = sfs_alloc((size_t)fragsize + SFS_GCM_TAG_LEN);
+	if (!pt)
+		return -ENOMEM;
+	err = sfs_cow_read_stored(io, f->addr, f->len, &buf, &data);
+	if (!err)
+		err = sfs_open_frag(io->crypto, rec->uuid, frag, f, data, pt,
+				    &got);
+	if (!err) {
+		if (got > logical)
+			got = logical;
+		memcpy(plain, pt, got);
+		memset(plain + got, 0, logical - got);
 	}
+	sfs_free(buf);
+	sfs_free(pt);
 	return err;
 }
 
-/* ── VersionVector bump (vector.rs:85, wire :165) ─────────────────────────
- * Parse the old VV wire bytes, bump `alias` (insert sorted if absent) and
- * emit the new wire bytes into `out` (capacity >= vv_len + 10). Returns the
- * new wire length, sets *sync_out, or negative on malformed input. Zero
- * entries are never stored (bump only ever writes >= 1). */
-int cow_vv_bump(const u8 *vv, u32 vv_len, u16 alias, u8 *out,
-		u64 *sync_out)
+/* ── Records from before v14 ────────────────────────────────────────────── */
+
+static int lift_content(const struct sfs_cow_io *io, struct sfs_record *rec)
 {
-	u32 count, i, pos;
-	u64 sync_id = 1;
-	int found = 0;
+	struct sfs_stream *s = &rec->content;
+	u8 *plain;
+	u32 i, len;
+	int err = 0;
 
-	if (vv_len < 2)
-		return -EUCLEAN;
-	count = sfs_le16(vv);
-	if ((u64)2 + (u64)count * 10 != vv_len)
-		return -EUCLEAN;
-
-	pos = count;   /* insertion index if absent (aliases sorted asc) */
-	for (i = 0; i < count; i++) {
-		u16 a = sfs_le16(vv + 2 + (size_t)i * 10);
-
-		if (a == alias) {
-			sync_id = sfs_le64(vv + 2 + (size_t)i * 10 + 2) + 1;
-			found = 1;
-			pos = i;
-			break;
-		}
-		if (a > alias) {
-			pos = i;
-			break;
-		}
-	}
-
-	if (found) {
-		memcpy(out, vv, vv_len);
-		sfs_put64(out + 2 + (size_t)pos * 10 + 2, sync_id);
-		*sync_out = sync_id;
-		return (int)vv_len;
-	}
-
-	sfs_put16(out, (u16)(count + 1));
-	memcpy(out + 2, vv + 2, (size_t)pos * 10);
-	sfs_put16(out + 2 + (size_t)pos * 10, alias);
-	sfs_put64(out + 2 + (size_t)pos * 10 + 2, sync_id);
-	memcpy(out + 2 + (size_t)(pos + 1) * 10, vv + 2 + (size_t)pos * 10,
-	       (size_t)(count - pos) * 10);
-	*sync_out = sync_id;
-	return (int)(vv_len + 10);
-}
-
-/* ── Pin bitmaps (unit.rs CommitBitmap, big-endian: frag 0 = bit 7 of
- * byte 0) ─────────────────────────────────────────────────────────────── */
-
-static int cow_bit_get(const u8 *bits, u32 bits_len, u32 frag)
-{
-	if (frag / 8 >= bits_len)
+	if (!s->present || s->nfrags == 0)
 		return 0;
-	return (bits[frag / 8] >> (7 - (frag % 8))) & 1;
+	plain = sfs_alloc((size_t)1 << s->fragsize_exp);
+	if (!plain)
+		return -ENOMEM;
+	for (i = 0; i < s->nfrags && !err; i++) {
+		struct sfs_frag *f = &s->frags[i];
+
+		if (f->version == 0) {
+			memset(f->mac, 0, sizeof(f->mac));
+			continue;
+		}
+		err = sfs_cow_read_frag(io, rec, i, plain, &len);
+		if (!err)
+			err = sfs_frag_mac(io->crypto, rec->uuid,
+					   SFS_STREAM_CONTENT, i, f->version,
+					   plain, len, f->mac);
+	}
+	sfs_free(plain);
+	return err;
 }
 
-static void cow_bit_clear(u8 *bits, u32 bits_len, u32 frag)
+static int lift_meta(const struct sfs_cow_io *io, struct sfs_record *rec)
 {
-	if (frag / 8 >= bits_len)
-		return;
-	bits[frag / 8] &= (u8)~(1u << (7 - (frag % 8)));
-}
-
-/* One decoded (mutable) pin over the new pins blob. */
-struct cow_pin {
-	u8 *uuid;      /* 16 bytes, aliases into the new blob */
-	u8 *bits;
-	u32 bits_len;
-};
-
-/* ── EvictedBlock copy-out (store.rs evict_block:7600, encode:325) ──────── */
-
-static int cow_evict_block(const struct sfs_cow_io *io, const u8 uuid[16],
-			   u32 frag, u64 old_version, u64 old_addr,
-			   u32 old_len, const u8 (*commits)[16], u32 ncommits,
-			   s64 ts, u64 inplace_addr, u64 target_commit_seq)
-{
-	u64 total = (u64)SFS_EVICT_HEADER_SIZE + (u64)ncommits * 16 +
-		    old_len + 4;
-	u8 *buf;
-	u64 addr;
-	u32 i;
+	struct sfs_stream *s = &rec->meta;
+	u8 *blob;
+	u32 len;
 	int err;
 
-	buf = sfs_zalloc(cow_round_up(total));
-	if (!buf)
-		return -ENOMEM;
-
-	/* Old ciphertext VERBATIM — never re-sealed (write-07 3.2). Sub-block
-	 * packing (D-2/D-15): a packed old fragment lives at an arbitrary
-	 * sub-block offset, so read the CONTAINING aligned block(s) and slice
-	 * out its old_len bytes. For an unpacked fragment off == 0 and this is
-	 * byte-identical to the old whole-block read. */
-	{
-		u64 base = old_addr & ~((u64)SFS_BASE_BLOCK - 1);
-		u32 off = (u32)(old_addr - base);
-		u8 *ct = sfs_alloc(cow_round_up((u64)off + old_len));
-
-		if (!ct) {
-			sfs_free(buf);
-			return -ENOMEM;
-		}
-		err = cow_read_bytes(io, base, ct, (u64)off + old_len);
-		if (err) {
-			sfs_free(ct);
-			sfs_free(buf);
-			return err;
-		}
-		memcpy(buf + SFS_EVICT_HEADER_SIZE + (size_t)ncommits * 16,
-		       ct + off, old_len);
-		sfs_free(ct);
-	}
-
-	/* v11 EvictedBlock header (68 B): magic|uuid|frag|length|old_version|
-	 * commits_count|timestamp|inplace_addr|target_commit_seq. inplace_addr!=0
-	 * marks the crash-recovery undo image of an in-place overwrite (D-17). */
-	memcpy(buf, SFS_EVICT_MAGIC, SFS_MAGIC_LEN);
-	memcpy(buf + 8, uuid, 16);
-	sfs_put32(buf + 24, frag);
-	sfs_put32(buf + 28, old_len);
-	sfs_put64(buf + 32, old_version);
-	sfs_put32(buf + 40, ncommits);
-	sfs_put64(buf + SFS_EVICT_TIMESTAMP_OFF, (u64)ts);
-	sfs_put64(buf + SFS_EVICT_INPLACE_OFF, inplace_addr);
-	sfs_put64(buf + SFS_EVICT_TARGET_SEQ_OFF, target_commit_seq);
-	for (i = 0; i < ncommits; i++)
-		memcpy(buf + SFS_EVICT_HEADER_SIZE + (size_t)i * 16,
-		       commits[i], 16);
-	sfs_put32(buf + total - 4, sfs_crc32(buf, (u32)(total - 4)));
-
-	/* Tail grows DOWNWARD: tail_low -= round_up(total). */
-	addr = io->alloc_tail(io->dev, total);
-	if (addr == 0) {
-		sfs_free(buf);
-		return -ENOSPC;
-	}
-	err = cow_write_content(io, addr, buf, total);
-	sfs_free(buf);
-	/* v11 (D-17): NO fsync here.  An in-place undo image MUST be durable
-	 * before the caller overwrites the live slot at inplace_addr — but the
-	 * caller (sfs_cow_commit_unit) now COALESCES that barrier: it writes every
-	 * touched fragment's undo copy first, issues ONE io->flush, then applies
-	 * the in-place slot overwrites (cow_flush_apply_inplace).  A whole-file
-	 * overwrite therefore pays a single undo fsync instead of one per fragment
-	 * (mirrors Rust evict_block; write-18 lever 1).  Crash-safety is unchanged:
-	 * after the single barrier all undo copies are durable, so a crash during
-	 * any in-place apply is rolled back from the tail exactly as before.  A pure
-	 * history copy (inplace_addr==0) never needed a barrier. */
+	if (!s->present || s->nfrags == 0 || s->frags[0].version == 0)
+		return 0;
+	err = sfs_meta_open_stream(io->crypto, io->read, io->dev, rec, &blob,
+				   &len);
+	if (err)
+		return err;
+	err = sfs_frag_mac(io->crypto, rec->uuid, SFS_STREAM_META, 0,
+			   s->frags[0].version, blob, len, s->frags[0].mac);
+	sfs_free(blob);
 	return err;
+}
+
+int sfs_cow_lift(const struct sfs_cow_io *io, struct sfs_record *rec,
+		 int content)
+{
+	u8 *binding = NULL;
+	u32 binding_len = 0;
+	int err;
+
+	if (rec->form == SFS_REC_FORM_V14)
+		return 0;
+	err = content ? lift_content(io, rec) : 0;
+	if (!err)
+		err = lift_meta(io, rec);
+	if (!err && io->names) {
+		struct sfs_names names = { 0 };
+
+		/* The names are not changed: an empty version vector. */
+		err = io->names(io->dev, rec->uuid, &names);
+		if (!err && names.n)
+			err = sfs_binding_encode_as(&names, NULL, 0, &binding,
+						    &binding_len);
+		sfs_names_free(&names);
+	}
+	if (err)
+		return err;
+	rec->form = SFS_REC_FORM_V14;
+	rec->write_epoch = io->crypto->key_epoch;
+	rec->sig = NULL;
+	rec->alt_payload = NULL;
+	rec->alt_payload_len = 0;
+	/* The slot of the old signed part holds the binding now. */
+	sfs_free(rec->own[SFS_REC_OWN_ALT]);
+	rec->own[SFS_REC_OWN_ALT] = binding;
+	rec->binding = binding;
+	rec->binding_len = binding_len;
+	return 0;
+}
+
+/* ── One change of a unit ───────────────────────────────────────────────── */
+
+/* A slot that is overwritten once its undo image is durable. */
+struct cow_slot {
+	u64 addr;
+	u8 *buf;
+	u32 len;
+};
+
+/* Sealed bytes that wait for that (store/write.rs INPLACE_BATCH_BYTES). */
+#define COW_SLOT_BYTES (64u * 1024 * 1024)
+/* Plaintext that is sealed in one go, and the most fragments of it. */
+#define COW_QUEUE_BYTES (16u * 1024 * 1024)
+#define COW_QUEUE_FRAGS 64
+
+struct cow_run {
+	const struct sfs_cow_io *io;
+	const struct sfs_cow_change *ch;
+	struct sfs_record old;	/* the head; zeros for a new unit */
+	struct sfs_stream meta;	/* sealed anew, if ch->attr */
+	u8 *vv;			/* of the content, bumped */
+	u32 vv_len;
+	u64 ver;		/* the dot of this change */
+	u8 *pins;		/* copy of the pins; bits are cleared here */
+	struct sfs_frag *frags;	/* new content */
+	struct cow_slot *slots;
+	u32 nslots;
+	u64 slot_bytes;
+	/* New fragments on their way from plaintext to their place. */
+	struct sfs_cow_seal *queue;
+	s64 *queue_ts;
+	u32 nqueue, queue_max;
+	u8 exp;			/* of the new cut */
+	int recut;		/* it is not the old one */
+};
+
+static void run_free(struct cow_run *r)
+{
+	u32 i;
+
+	for (i = 0; i < r->nslots; i++)
+		sfs_free(r->slots[i].buf);
+	sfs_free(r->slots);
+	for (i = 0; r->queue && i < r->queue_max; i++) {
+		sfs_free(r->queue[i].plain);
+		sfs_free(r->queue[i].sealed);
+	}
+	sfs_free(r->queue);
+	sfs_free(r->queue_ts);
+	sfs_free(r->frags);
+	sfs_free(r->pins);
+	sfs_free(r->vv);
+	sfs_meta_stream_free(&r->meta);
+	sfs_record_free(&r->old);
+}
+
+static int run_open(struct cow_run *r, const struct sfs_cow_io *io,
+		    const struct sfs_cow_change *ch, int content)
+{
+	int err;
+
+	memset(r, 0, sizeof(*r));
+	r->io = io;
+	r->ch = ch;
+	if (ch->head) {
+		err = sfs_cow_load_record(io, ch->head, &r->old);
+		if (err)
+			return err;
+		if (memcmp(r->old.uuid, ch->uuid, SFS_UUID_LEN) != 0) {
+			sfs_record_free(&r->old);
+			return -EUCLEAN;
+		}
+		err = sfs_cow_lift(io, &r->old, content);
+		if (err)
+			sfs_record_free(&r->old);
+		return err;
+	}
+	if (!ch->binding)
+		return -EINVAL;
+	r->old.form = SFS_REC_FORM_V14;
+	memcpy(r->old.uuid, ch->uuid, SFS_UUID_LEN);
+	return 0;
+}
+
+/* Bump the version vector of `s` for this change. */
+static int run_bump(struct cow_run *r, const struct sfs_stream *s)
+{
+	const u8 *vv = s->present ? s->vv : NULL;
+	u32 len = vv ? s->vv_len : 0;
+	u64 sync = 0;
+	int n;
+
+	r->vv = sfs_alloc((size_t)len + 12);
+	if (!r->vv)
+		return -ENOMEM;
+	n = sfs_vv_bump(vv, len, r->ch->alias, r->vv, &sync);
+	if (n < 0)
+		return n;
+	r->vv_len = (u32)n;
+	r->ver = sfs_pack_dot(r->ch->alias, sync);
+	return 0;
+}
+
+static int run_meta(struct cow_run *r)
+{
+	if (!r->ch->attr)
+		return 0;
+	return sfs_meta_stage(r->io, r->ch->uuid, r->ch->alias,
+			      r->old.meta.present ? &r->old.meta : NULL,
+			      r->ch->attr, r->ch->attr_len, &r->meta);
 }
 
 /*
- * Write an encoded UnitRecord's on-disk envelope (docs 03 §2.1/§2.2):
- * GCM meta ⇒ reclen(u32) ‖ nonce(12) ‖ ct‖tag with a FRESH RANDOM stored
- * nonce (WS8 8.2a — Rust write_unit_record parity; address nonces are unsound
- * once the allocator reuses addresses); NONE/XTS meta ⇒ reclen(u32) ‖
- * plaintext record. Allocates via io->alloc; returns the record address in
- * *rec_addr_out.
+ * Write the record: the old one with the new streams, `content` (NULL: none).
+ * `replaces`: in the place of the head, whose predecessor becomes its own.
  */
-int sfs_cow_write_record_env(const struct sfs_cow_io *io, const u8 *rec,
-			     u32 rec_len, u64 *rec_addr_out)
+static int run_put(struct cow_run *r, const struct sfs_stream *content,
+		   int replaces, u64 *rec_addr)
 {
-	struct sfs_crypto *c = io->crypto;
-	int err;
+	const struct sfs_cow_change *ch = r->ch;
+	struct sfs_record rec = r->old;
 
-	*rec_addr_out = 0;
-	if (c->meta_cipher == SFS_CIPHER_GCM) {
-		u64 env = (u64)16 + rec_len + SFS_GCM_TAG_LEN;
-		u8 nonce[12];
-		u8 *blk;
-		u32 total = 0;
-		u64 addr = io->alloc(io->dev, env);
+	memset(&rec.content, 0, sizeof(rec.content));
+	if (content)
+		rec.content = *content;
+	if (ch->attr)
+		rec.meta = r->meta;
+	if (ch->has_ec && !content) {
+		rec.has_entries_changed = 1;
+		rec.ec_secs = ch->ec_secs;
+		rec.ec_nsec = ch->ec_nsec;
+	}
+	if (ch->binding) {
+		rec.binding = ch->binding;
+		rec.binding_len = ch->binding_len;
+		if (sfs_binding_count(ch->binding) == 0) {
+			rec.has_entries_changed = 1;
+			rec.ec_secs = r->io->now(r->io->dev);
+			rec.ec_nsec = 0;
+		}
+	}
+	if (ch->head && !replaces) {
+		rec.has_parent = 1;
+		rec.parent = ch->head;
+	}
+	rec.superseded = NULL;
+	rec.superseded_count = 0;
+	return sfs_cow_put_record(r->io, &rec, SFS_COW_FRESH, rec_addr);
+}
 
-		if (addr == 0)
-			return -ENOSPC;
-		blk = sfs_zalloc(cow_round_up(env));
-		if (!blk)
-			return -ENOMEM;
-		err = sfs_rand_bytes(nonce, sizeof(nonce));
-		if (!err)
-			err = sfs_enc_record_seal_gcm(c, blk, addr, nonce, rec,
-						      rec_len, &total);
-		if (!err)
-			err = io->write(io->dev, addr, blk, total);
-		sfs_free(blk);
-		if (err)
-			return err;
-		*rec_addr_out = addr;
-	} else {
-		u64 total = (u64)4 + rec_len;
-		u8 *blk;
-		u64 addr = io->alloc(io->dev, total);
+/* The new record took the place of the head: free that one, and its metadata
+ * block if the change made another; not when the record below names it too. */
+static int run_retire_head(struct cow_run *r, u64 below)
+{
+	const struct sfs_stream *meta = &r->old.meta;
 
-		if (addr == 0)
-			return -ENOSPC;
-		blk = sfs_zalloc(cow_round_up(total));
-		if (!blk)
-			return -ENOMEM;
-		sfs_put32(blk, rec_len);
-		memcpy(blk + 4, rec, rec_len);
-		err = io->write(io->dev, addr, blk, total);
-		sfs_free(blk);
-		if (err)
-			return err;
-		*rec_addr_out = addr;
+	if (r->ch->attr && meta->present && meta->nfrags &&
+	    !sfs_frag_is_hole(&meta->frags[0]) && meta->frags[0].addr != below)
+		cow_retire(r->io, meta->frags[0].addr, meta->frags[0].len);
+	return sfs_cow_retire_record(r->io, r->ch->head);
+}
+
+/* ── Pins (unit.rs CommitBitmap: fragment 0 is bit 7 of byte 0) ─────────── */
+
+struct pin_it {
+	u8 *p;
+	u32 left;
+};
+
+/* Next pin: its commit id, bits_len and bits. The parser checked the lengths. */
+static u8 *pin_next(struct pin_it *it, u32 *bits_len, u8 **bits)
+{
+	u8 *p = it->p;
+
+	if (it->left == 0)
+		return NULL;
+	*bits_len = sfs_le32(p + 16);
+	*bits = p + 20;
+	it->p = p + 20 + *bits_len;
+	it->left--;
+	return p;
+}
+
+/*
+ * Clear fragment `frag` in every pin of r->pins. *commits is a fresh array of
+ * the ids that had it, NULL for none.
+ */
+static int run_unpin(struct cow_run *r, u32 frag, u8 **commits, u32 *n)
+{
+	struct pin_it it = { r->pins, r->old.content.pins_count };
+	u8 mask = (u8)(0x80 >> (frag % 8));
+	u32 bits_len;
+	u8 *id, *bits;
+
+	*commits = NULL;
+	*n = 0;
+	if (!r->pins)
+		return 0;
+	while ((id = pin_next(&it, &bits_len, &bits))) {
+		if (frag / 8 >= bits_len || !(bits[frag / 8] & mask))
+			continue;
+		if (!*commits) {
+			*commits = sfs_alloc((size_t)r->old.content.pins_count
+					     * 16);
+			if (!*commits)
+				return -ENOMEM;
+		}
+		memcpy(*commits + (size_t)*n * 16, id, 16);
+		(*n)++;
+		bits[frag / 8] &= (u8)~mask;
 	}
 	return 0;
 }
 
-/* WS11 maintenance rewrite — see sfs_cow.h for the contract and the Rust
- * provenance (defrag successor-record shape, store.rs:8296-8319). */
-int sfs_cow_rewrite_record(const struct sfs_cow_io *io,
-			   const struct sfs_record *rec,
-			   const u64 *new_laddr, u64 *rec_addr_out)
+/* Cut every bitmap to `max_bits_len` bytes; returns the new length. */
+static u32 pins_cut(u8 *pins, u32 count, u32 max_bits_len)
 {
-	const struct sfs_stream *s = &rec->content;
-	u64 *umap = NULL, *laddr = NULL;
-	u32 *llen = NULL;
-	u8 *sm = NULL, *out = NULL;
-	u32 n, i, sm_len, rec_len;
-	u64 sm_cap;
+	struct pin_it it = { pins, count };
+	u32 bits_len, out = 0;
+	u8 *id, *bits;
+
+	while ((id = pin_next(&it, &bits_len, &bits))) {
+		if (bits_len > max_bits_len)
+			bits_len = max_bits_len;
+		memmove(pins + out, id, 16);
+		sfs_put32(pins + out + 16, bits_len);
+		memmove(pins + out + 20, bits, bits_len);
+		out += 20 + bits_len;
+	}
+	return out;
+}
+
+static int run_copy_pins(struct cow_run *r)
+{
+	const struct sfs_stream *s = &r->old.content;
+
+	if (!s->pins_count)
+		return 0;
+	r->pins = sfs_alloc(s->pins_len);
+	if (!r->pins)
+		return -ENOMEM;
+	memcpy(r->pins, s->pins, s->pins_len);
+	return 0;
+}
+
+/* ── Fragments ──────────────────────────────────────────────────────────── */
+
+/*
+ * Copy old fragment `frag` to the tail as it is stored. inplace_addr != 0 makes
+ * the copy the undo image of the slot there. The bytes are not durable yet.
+ */
+static int run_to_tail(struct cow_run *r, u32 frag, const u8 *commits,
+		       u32 ncommits, s64 ts, u64 inplace_addr)
+{
+	const struct sfs_cow_io *io = r->io;
+	const struct sfs_frag *f = &r->old.content.frags[frag];
+	struct sfs_tail_hdr h;
+	const u8 *data;
+	u8 *stored, *blk;
+	u64 size, addr;
 	int err;
 
-	*rec_addr_out = 0;
-	/* Strained records stay excluded fail-closed: this encoder emits
-	 * strains EMPTY, so rewriting one would drop replica-local strain
-	 * pointers. SIGNED records are eligible (WS10): the signature is
-	 * carried VERBATIM below (Preserve intent) because signing_payload
-	 * excludes locations/parent/pins — exactly Rust defrag
-	 * (store.rs:8321 RecordSignIntent::Preserve). */
-	if (!s->present || !rec->has_content_suite || rec->strains_count)
-		return -EINVAL;
-	if (rec->has_sig && !rec->sig)
-		return -EINVAL;
+	memset(&h, 0, sizeof(h));
+	memcpy(h.uuid, r->old.uuid, SFS_UUID_LEN);
+	h.frag = frag;
+	h.length = f->len;
+	h.old_version = f->version;
+	h.ncommits = ncommits;
+	h.ts = ts ? ts : io->now(io->dev);
+	h.inplace_addr = inplace_addr;
+	h.target_commit_seq = io->commit_seq + 1;
+	h.suite = f->suite;
+	memcpy(h.tag, f->tag, f->tag_len);
 
-	n = s->nfrags;
-	if (n) {
-		umap = sfs_alloc((size_t)n * 8);
-		laddr = sfs_alloc((size_t)n * 8);
-		llen = sfs_alloc((size_t)n * 4);
-		if (!umap || !laddr || !llen) {
-			err = -ENOMEM;
-			goto out;
-		}
-		for (i = 0; i < n; i++) {
-			const u8 *lp = s->locations + (size_t)i * 12;
-
-			umap[i] = sfs_le64(s->unit_map + (size_t)i * 8);
-			laddr[i] = new_laddr ? new_laddr[i] : sfs_le64(lp);
-			llen[i] = sfs_le32(lp + 8);
-		}
-	}
-
-	sm_cap = 4 + (u64)n * 8 + 4 + (u64)n * 12 + 4 + s->vv_len + 1 + 4 +
-		 4 + s->pins_len;
-	sm = sfs_alloc(sm_cap);
-	if (!sm) {
+	size = sfs_tail_size(&h);
+	if (size > 0xffffffffu)
+		return -EFBIG;
+	err = sfs_cow_read_stored(io, f->addr, f->len, &stored, &data);
+	if (err)
+		return err;
+	blk = sfs_alloc(size);
+	if (!blk) {
 		err = -ENOMEM;
 		goto out;
 	}
-	sm_len = sfs_enc_stream_meta_raw(sm, n, umap, laddr, llen,
-					 s->vv, s->vv_len, s->fragsize_exp,
-					 s->last_frag_len,
-					 s->pins, s->pins_len, s->pins_count);
-
-	{
-		struct sfs_enc_rec er = {
-			.uuid = rec->uuid,
-			.has_parent = 0,
-			.parent = 0,
-			.content_sm = sm,
-			.content_sm_len = sm_len,
-			.meta_sm = rec->meta.present ? rec->meta.enc : NULL,
-			.meta_sm_len = rec->meta.present ? rec->meta.enc_len : 0,
-			.content_suite = rec->content_suite,
-			.frag_suites = rec->frag_suites_count ?
-				       rec->frag_suites : NULL,
-			.frag_suites_count = rec->frag_suites_count,
-			.db = rec->has_db ? rec->db : NULL,
-			/* Preserve the ORIGINAL author's signature VERBATIM
-			 * (store.rs:8321): only at-rest fields (locations /
-			 * parent) change, all of which signing_payload
-			 * excludes — the carried signature still verifies and
-			 * record attribution stays with the true author. The
-			 * source record was signature-verified when loaded
-			 * (verifying parse), the Rust-parity equivalent of
-			 * write_unit_record's defensive Preserve re-verify. */
-			.sig = rec->has_sig ? rec->sig : NULL,
-		};
-
-		/* +160: fixed fields + sig(65) + db(34) headroom (WS10). */
-		out = sfs_alloc(64 + (u64)sm_len + er.meta_sm_len +
-				(u64)er.frag_suites_count * 2 + 160);
-		if (!out) {
-			err = -ENOMEM;
-			goto out;
-		}
-		rec_len = sfs_enc_unit_record_cow(out, &er);
-	}
-
-	if ((u64)rec_len + SFS_GCM_TAG_LEN > SFS_REC_MAX_LEN) {
-		err = -EFBIG;
-		goto out;
-	}
-	err = sfs_cow_write_record_env(io, out, rec_len, rec_addr_out);
+	sfs_tail_encode_head(blk, &h, commits);
+	memcpy(blk + sfs_tail_data_off(&h), data, f->len);
+	sfs_tail_seal(blk, &h);
+	addr = io->alloc_tail(io->dev, size);
+	err = addr ? sfs_cow_write_content(io, addr, blk, size) : -ENOSPC;
 out:
-	sfs_free(out);
-	sfs_free(sm);
-	sfs_free(llen);
-	sfs_free(laddr);
-	sfs_free(umap);
+	sfs_free(blk);
+	sfs_free(stored);
 	return err;
 }
 
-/* Effective suite of old-record content fragment i for the carry-forward
- * (content_frag_suite_id, store.rs:7720: frag_suites[i] if present, else the
- * record default content_suite, else the legacy header.cipher fallback). */
-static u16 cow_old_suite(const struct sfs_cow_io *io,
-			 const struct sfs_record *rec, u32 i)
+/* Keep old fragment `frag` in the tail (see drop_old); its block goes back with
+ * the commit unless it is about to be overwritten in place. */
+static int run_evict(struct cow_run *r, u32 frag, s64 ts, u64 inplace_addr)
 {
-	return sfs_record_frag_suite(io->crypto, rec, i);
+	const struct sfs_frag *f = &r->old.content.frags[frag];
+	u8 *commits;
+	u32 n;
+	int err = run_unpin(r, frag, &commits, &n);
+
+	if (!err && !sfs_frag_is_hole(f)) {
+		if (n || inplace_addr || !r->io->drop_old)
+			err = run_to_tail(r, frag, commits, n, ts,
+					  inplace_addr);
+		if (!err && !inplace_addr)
+			cow_retire(r->io, f->addr, f->len);
+	}
+	sfs_free(commits);
+	return err;
+}
+
+/* Make the undo images durable, then overwrite the slots that wait. */
+static int run_apply_slots(struct cow_run *r)
+{
+	const struct sfs_cow_io *io = r->io;
+	u32 i;
+	int err = 0;
+
+	if (r->nslots && io->flush)
+		err = io->flush(io->dev);
+	for (i = 0; i < r->nslots; i++) {
+		if (!err)
+			err = sfs_cow_write_content(io, r->slots[i].addr,
+						r->slots[i].buf,
+						r->slots[i].len);
+		sfs_free(r->slots[i].buf);
+	}
+	r->nslots = 0;
+	r->slot_bytes = 0;
+	return err;
+}
+
+/* Store sealed fragment `q`, in the slot of the old one if it fits. */
+static int run_store(struct cow_run *r, const struct sfs_cow_seal *q, s64 ts)
+{
+	const struct sfs_stream *os = &r->old.content;
+	const struct sfs_frag *old = !r->recut && q->frag < os->nfrags
+				     ? &os->frags[q->frag] : NULL;
+	struct sfs_frag *f = &r->frags[q->frag];
+	struct cow_slot *slot;
+	int err;
+
+	*f = q->f;
+	/* Whole blocks only: a packed block has other fragments in it. And the
+	 * undo image goes to the tail as well, whose room may be what is
+	 * missing (drop_old). */
+	if (!old || sfs_frag_is_hole(old) || r->io->drop_old ||
+	    f->len < SFS_BASE_BLOCK ||
+	    old->len < SFS_BASE_BLOCK ||
+	    cow_round_up(old->len) != cow_round_up(f->len)) {
+		err = old ? run_evict(r, q->frag, ts, 0) : 0;
+		return err ? err : sfs_cow_place(r->io, q->sealed, f->len,
+						 &f->addr);
+	}
+
+	err = run_evict(r, q->frag, ts, old->addr);
+	if (err)
+		return err;
+	f->addr = old->addr;
+	slot = &r->slots[r->nslots];
+	slot->buf = sfs_alloc(f->len);
+	if (!slot->buf)
+		return -ENOMEM;
+	memcpy(slot->buf, q->sealed, f->len);
+	slot->addr = f->addr;
+	slot->len = f->len;
+	r->nslots++;
+	r->slot_bytes += f->len;
+	return r->slot_bytes >= COW_SLOT_BYTES ? run_apply_slots(r) : 0;
+}
+
+int sfs_cow_seal_one(struct sfs_crypto *c, const u8 uuid[16], u64 version,
+		     struct sfs_cow_seal *q)
+{
+	q->f.addr = 0;
+	return sfs_seal_frag(c, sfs_write_suite(c->content_cipher), uuid,
+			     q->frag, version, q->plain, q->len, q->sealed,
+			     &q->f);
+}
+
+/* Seal and store what waits. */
+static int run_flush_queue(struct cow_run *r)
+{
+	const struct sfs_cow_io *io = r->io;
+	u32 i;
+	int err = 0;
+
+	if (r->nqueue > 1 && io->seal_many)
+		err = io->seal_many(io->dev, r->old.uuid, r->ver, r->queue,
+				    r->nqueue);
+	else
+		for (i = 0; i < r->nqueue && !err; i++)
+			err = sfs_cow_seal_one(io->crypto, r->old.uuid, r->ver,
+					       &r->queue[i]);
+	for (i = 0; i < r->nqueue && !err; i++)
+		err = run_store(r, &r->queue[i], r->queue_ts[i]);
+	r->nqueue = 0;
+	return err;
+}
+
+/* Prepare for `want` (1 at least) new fragments of 1 << exp bytes. */
+static int run_open_queue(struct cow_run *r, u8 exp, int recut, u32 want)
+{
+	u32 max = COW_QUEUE_BYTES >> exp;
+
+	max = max < 1 ? 1 : max > COW_QUEUE_FRAGS ? COW_QUEUE_FRAGS : max;
+	r->exp = exp;
+	r->recut = recut;
+	r->queue_max = want < max ? want : max;
+	r->queue = sfs_zalloc(r->queue_max * sizeof(*r->queue));
+	r->queue_ts = sfs_alloc(r->queue_max * sizeof(*r->queue_ts));
+	return r->queue && r->queue_ts ? 0 : -ENOMEM;
+}
+
+/* Room for the plaintext of the next fragment, which run_queue() then adds. */
+static int run_next(struct cow_run *r, u8 **plain)
+{
+	struct sfs_cow_seal *q;
+	int err = r->nqueue == r->queue_max ? run_flush_queue(r) : 0;
+
+	if (err)
+		return err;
+	q = &r->queue[r->nqueue];
+	if (!q->plain)
+		q->plain = sfs_alloc((size_t)1 << r->exp);
+	if (!q->sealed)
+		q->sealed = sfs_alloc((size_t)1 << r->exp);
+	*plain = q->plain;
+	return q->plain && q->sealed ? 0 : -ENOMEM;
+}
+
+static void run_queue(struct cow_run *r, u32 frag, u32 len, s64 ts)
+{
+	u32 min = sfs_min_plaintext(sfs_write_suite(
+						r->io->crypto->content_cipher));
+	struct sfs_cow_seal *q = &r->queue[r->nqueue];
+
+	q->frag = frag;
+	q->len = r->io->pad_blocks ? 1u << r->exp : len < min ? min : len;
+	memset(q->plain + len, 0, q->len - len);
+	r->queue_ts[r->nqueue++] = ts;
+}
+
+/* The first `len` bytes of the written fragment `d`. */
+static int run_written(struct cow_run *r, const struct sfs_cow_frag *d, u8 *out,
+		       u32 len)
+{
+	if (!d->plain)
+		return r->ch->plain(r->ch->plain_ud, d->frag, out, len);
+	memcpy(out, d->plain, len);
+	return 0;
+}
+
+/* The bytes [at, at + len) of the old content into `out`, cut at `limit`;
+ * zeros where there is nothing, and in fragments that are written: `d` is the first
+ * of those in here. `frag` is room for an old fragment. */
+static int run_old_bytes(struct cow_run *r, u64 at, u32 len, u64 limit,
+			 u32 d, u8 *frag, u8 *out)
+{
+	const struct sfs_cow_change *ch = r->ch;
+	const struct sfs_stream *s = &r->old.content;
+	u64 end = at + len < limit ? at + len : limit;
+	u32 i;
+
+	memset(out, 0, len);
+	if (at >= end)
+		return 0;
+	for (i = (u32)(at >> s->fragsize_exp); i < s->nfrags; i++) {
+		u64 start = (u64)i << s->fragsize_exp, lo, hi;
+		u32 got;
+		int err;
+
+		if (start >= end)
+			break;
+		if (d < ch->ndirty && ch->dirty[d].frag == i) {
+			d++;
+			continue;
+		}
+		err = sfs_cow_read_frag(r->io, &r->old, i, frag, &got);
+		if (err)
+			return err;
+		lo = start > at ? start : at;
+		hi = start + got < end ? start + got : end;
+		if (lo < hi)
+			memcpy(out + (lo - at), frag + (lo - start),
+			       (size_t)(hi - lo));
+	}
+	return 0;
+}
+
+static u32 last_frag_len(u64 size, u8 exp)
+{
+	u32 rem = (u32)(size & ((1ULL << exp) - 1));
+
+	return size == 0 ? 0 : rem ? rem : 1u << exp;
+}
+
+static u32 frag_count(u64 size, u8 exp)
+{
+	return (u32)((size + (1ULL << exp) - 1) >> exp);
 }
 
 /*
- * D-2b re-chunk on power-of-two boundary crossing (store.rs stage_rechunk).
+ * The content outgrew its fragment size (stage_rechunk): cut the whole stream
+ * anew. Every fragment gets the one new dot. An old fragment a commit pins goes
+ * to the tail, the blocks of the others back with the commit; they are the same
+ * version in another cut.
  *
- * When a committed stream grows over a power-of-two band the derived fragsize
- * changes → the WHOLE stream is re-chunked at the new fragsize under a SINGLE
- * fresh causal dot; the old fragments become tail history. Cold, rare path
- * (band crossing only).
- *
- * Crypto safety: every re-chunked fragment is sealed under new_ver =
- * (sync_id<<16)|alias with a freshly bumped, strictly-monotone sync_id, so
- * (uuid, frag, version, key_epoch) is never reused — even for a fragment index
- * that also existed under the old geometry (its old blocks carry strictly
- * smaller sync_ids). The old ciphertext travels VERBATIM to the tail (never
- * re-sealed), so no old (key, nonce) pair is reused either.
- *
- * In-place-model interaction (D-17): a re-chunk changes the fragment COUNT and
- * footprint → the new fragments allocate fresh at the frontier (normal growth)
- * and every old fragment is copied to the self-describing tail as PURE history
- * (inplace_addr = 0, never a rollback source). The old record stays reachable as
- * the new record's parent, so a time-machine checkout of the pre-re-chunk
- * version resolves the old geometry via the parent chain and reads each old
- * fragment back from the tail keyed by (uuid, OLD frag, OLD version).
- *
- * `old` is the already-loaded head record; `dirty[d].plain` holds each touched
- * fragment's FULL new plaintext at the OLD (caller/frozen) exponent — the
- * materialisation reads every old fragment then overlays the dirty set on top.
- * Byte-parity with core stage_rechunk: uniform record (empty frag_suites), pins
- * carried with EMPTY bits, db + meta carried verbatim.
+ * A new fragment nobody ever wrote to stays a hole, so that one byte into a
+ * file that was made 100 GiB long costs one fragment. If all are holes, the last
+ * one is sealed: the content needs a version of its own.
  */
-static int cow_rechunk(const struct sfs_cow_io *io, u16 alias,
-		       const u8 uuid[16], u64 head_addr,
-		       const struct sfs_record *old, u64 final_size,
-		       u64 min_size, const struct sfs_cow_frag *dirty, u32 ndirty,
-		       const u8 *meta_sm, u32 meta_sm_len,
-		       u64 *rec_addr_out)
+static int run_rechunk(struct cow_run *r, struct sfs_stream *out)
 {
-	struct sfs_crypto *c = io->crypto;
-	u16 cc = c->content_cipher;
-	u8 oexp = old->content.fragsize_exp;
-	u64 ofragsize = 1ULL << oexp;
-	u32 old_n = old->content.nfrags;
-	u8 nexp = sfs_derive_fragsize_exp(final_size);
-	u64 nfragsize = 1ULL << nexp;
-	u32 new_n = (u32)((final_size + nfragsize - 1) >> nexp);
-	u64 min_bound = min_size < final_size ? min_size : final_size;
-	u8 *fbuf = NULL, *nfbuf = NULL, *sealbuf = NULL;
-	u64 *umap = NULL, *laddr = NULL;
-	u32 *llen = NULL;
-	u8 *vv_new = NULL, *pins_new = NULL, *sm = NULL, *rec = NULL;
-	u32 vv_new_len = 0, pins_new_len = 0, pins_count = 0;
-	u64 sync_id = 0, new_ver = 0;
-	u32 sm_len, rec_len, d, i, f;
-	u64 sm_cap;
+	const struct sfs_cow_change *ch = r->ch;
+	const struct sfs_cow_io *io = r->io;
+	const struct sfs_stream *os = &r->old.content;
+	u16 suite = sfs_write_suite(io->crypto->content_cipher);
+	u8 oexp = os->fragsize_exp;
+	u8 exp = sfs_cow_fragsize_exp(io, ch->final_size);
+	u32 n = frag_count(ch->final_size, exp), i, d = 0, o = 0, sealed = 0;
+	u8 *part, *work;
 	int err;
 
-	*rec_addr_out = 0;
+	r->frags = sfs_zalloc((size_t)n * sizeof(*r->frags));
+	part = sfs_alloc((size_t)1 << oexp);
+	err = r->frags && part ? run_open_queue(r, exp, 1, n) : -ENOMEM;
+	if (err)
+		goto out;
+	for (i = 0; i < os->nfrags; i++) {
+		const struct sfs_frag *f = &os->frags[i];
+		u8 *commits;
+		u32 k;
 
-	/* The new content is materialised one fragment at a time in step 4 (never
-	 * a file-sized buffer — see there), so step 1's full-file allocation is
-	 * gone. Only the causal dot, the D-17 eviction and the streamed re-split
-	 * remain. */
-
-	/* ── 2. One fresh causal dot for the whole re-chunk ──────────────── */
-	{
-		static const u8 empty_vv[2] = { 0, 0 };
-		const u8 *ovv = empty_vv;
-		u32 ovv_len = 2;
-		int n;
-
-		if (old->content.vv) {
-			ovv = old->content.vv;
-			ovv_len = old->content.vv_len;
-		}
-		vv_new = sfs_alloc(ovv_len + 10);
-		if (!vv_new) {
-			err = -ENOMEM;
+		err = run_unpin(r, i, &commits, &k);
+		if (!err && k && !sfs_frag_is_hole(f))
+			err = run_to_tail(r, i, commits, k, 0, 0);
+		sfs_free(commits);
+		if (err)
 			goto out;
-		}
-		n = cow_vv_bump(ovv, ovv_len, alias, vv_new, &sync_id);
-		if (n < 0) {
-			err = n;
-			goto out;
-		}
-		vv_new_len = (u32)n;
-		new_ver = (sync_id << 16) | alias;   /* pack_dot (block.rs:34) */
 	}
+	for (i = 0; i < n; i++) {
+		u64 at = (u64)i << exp;
+		u32 len = i == n - 1 ? last_frag_len(ch->final_size, exp)
+				     : 1u << exp;
+		int any = d < ch->ndirty &&
+			  ((u64)ch->dirty[d].frag << oexp) < at + len;
 
-	/* ── 3. Evict every old non-hole fragment as PURE history (D-17) ─── */
-	for (f = 0; f < old_n; f++) {
-		const u8 *lp = old->content.locations + (size_t)f * 12;
-		u64 oaddr = sfs_le64(lp);
-		u32 olen = sfs_le32(lp + 8);
-		u64 over;
-		u8 commits[16][16];
-		u8 *commits_dyn = NULL;
-		u32 ncommits = 0;
-		const u8 *pin_src;
-		s64 ts;
-
-		if (oaddr == 0 && olen == 0)
-			continue;   /* hole */
-		over = sfs_le64(old->content.unit_map + (size_t)f * 8);
-
-		/* Collect the commits pinning this fragment (parse old pins blob;
-		 * new record carries the pins with EMPTY bits — see step 5). */
-		if (old->content.pins_count) {
-			const u8 *p = old->content.pins;
-			const u8 *pend = old->content.pins + old->content.pins_len;
-
-			if (old->content.pins_count > 16) {
-				commits_dyn = sfs_alloc((size_t)old->content.pins_count * 16);
-				if (!commits_dyn) {
-					err = -ENOMEM;
-					goto out;
-				}
-			}
-			for (i = 0; i < old->content.pins_count; i++) {
-				u32 blen;
-
-				if (p + 20 > pend) {
-					sfs_free(commits_dyn);
-					err = -EUCLEAN;
-					goto out;
-				}
-				blen = sfs_le32(p + 16);
-				if (p + 20 + blen > pend) {
-					sfs_free(commits_dyn);
-					err = -EUCLEAN;
-					goto out;
-				}
-				if (cow_bit_get(p + 20, blen, f)) {
-					if (commits_dyn)
-						memcpy(commits_dyn + (size_t)ncommits * 16, p, 16);
-					else
-						memcpy(commits[ncommits], p, 16);
-					ncommits++;
-				}
-				p += 20 + blen;
-			}
-		}
-		if (ncommits == 0) {
-			/* D-2b Option B (#65): a NON-pinned old fragment is a
-			 * re-fragmentation of the SAME logical version, not an
-			 * independent lineage point — FREE it (deferred until the
-			 * header flip) instead of copying it to the eviction tail.
-			 * That copy was the ~3.2× multi-band-streaming write-amp
-			 * (8.2 GiB physical for 2.56 GiB logical → ENOSPC on a
-			 * tight container); dropping it brings the append to ~1×.
-			 * retire_block PARKS the block (deferred_live) — it is not
-			 * returned to the LIVE freelist until sfs_falloc_publish,
-			 * so the new geometry still lands at the same frontier
-			 * addresses and a crash/ENOSPC before the flip leaves the
-			 * old version (which still references it) fully intact.
-			 * Whole-block slots only (olen >= BASE_BLOCK); a packed
-			 * sub-slot shares its block with co-resident fragments and
-			 * cannot be returned individually, so it stays allocated
-			 * (reclaimed on the next reopen) — still NOT tailed. */
-			sfs_free(commits_dyn);
-			if (io->retire_block && olen >= SFS_BASE_BLOCK)
-				io->retire_block(io->dev, oaddr, olen);
+		/* Old fragments in here that still count. */
+		for (; o < os->nfrags && ((u64)o << oexp) < at + len; o++)
+			any |= (!sfs_frag_is_hole(&os->frags[o]) ||
+				sfs_frag_is_missing(&os->frags[o])) &&
+			       ((u64)o << oexp) < ch->min_size;
+		if (!any && (i < n - 1 || sealed)) {
+			r->frags[i].suite = suite;
 			continue;
 		}
-		/* Commit-pinned (named scope, D-3): preserve as PURE history. */
-		pin_src = commits_dyn ? commits_dyn : (const u8 *)commits;
-		ts = io->now(io->dev);
-		err = cow_evict_block(io, uuid, f, over, oaddr, olen,
-				      (const u8 (*)[16])pin_src, ncommits,
-				      ts, 0, 0);
-		sfs_free(commits_dyn);
-		if (err)
-			goto out;
-	}
+		sealed++;
+		err = run_next(r, &work);
+		if (!err)
+			err = run_old_bytes(r, at, len, ch->min_size, d, part,
+					    work);
+		/* An old fragment lies in one new one: the size only grows. */
+		for (; d < ch->ndirty && !err; d++) {
+			u64 start = (u64)ch->dirty[d].frag << oexp;
+			u64 end = start + (1ULL << oexp);
 
-	/* ── 4. Re-split into the new geometry, materialising each new fragment
-	 *      ON THE FLY (never a file-sized buffer). New fragment f's plaintext
-	 *      is the overlay of every overlapping old fragment's below-min bytes
-	 *      and the dirty set, windowed to [f<<nexp, +nfragsize). Bounded to
-	 *      one old-fragment (fbuf) + one new-fragment (nfbuf) buffer, so a
-	 *      multi-GiB stream re-chunks without a >INT_MAX kvmalloc. Re-chunk
-	 *      only fires on a cross-band GROW (nexp > oexp), so each old fragment
-	 *      falls wholly inside exactly one new fragment and is read at most
-	 *      once. Byte-identical to the former full-materialise + re-split. */
-	if (new_n) {
-		umap = sfs_alloc((size_t)new_n * 8);
-		laddr = sfs_alloc((size_t)new_n * 8);
-		llen = sfs_alloc((size_t)new_n * 4);
-		sealbuf = sfs_alloc(nfragsize + SFS_GCM_TAG_LEN);
-		nfbuf = sfs_alloc(nfragsize);
-		fbuf = sfs_alloc(ofragsize);
-		if (!umap || !laddr || !llen || !sealbuf || !nfbuf || !fbuf) {
-			err = -ENOMEM;
-			goto out;
-		}
-	}
-	for (f = 0; f < new_n; f++) {
-		u64 fs = (u64)f << nexp;
-		u64 wend;
-		u32 plen = (u32)((final_size - fs) < nfragsize ?
-				 (final_size - fs) : nfragsize);
-		const u8 *pin = nfbuf;
-		u32 seal_in_len = plen, ct_len = 0;
-		u64 a;
-		struct sfs_blockctx ctx;
-		u32 o;
-
-		wend = fs + plen;
-
-		/* Baseline zeros: holes and gaps read back as zero (store.rs). */
-		memset(nfbuf, 0, plen);
-
-		/* Carry each overlapping old fragment's bytes below the fold's
-		 * minimum (a truncate leg, min_size < old_size, drops the rest —
-		 * the fold's keep_n cut; stage_write has min_size == old_size so
-		 * this carries everything). o starts at fs>>oexp — exact since
-		 * nexp > oexp. */
-		for (o = (u32)(fs >> oexp); o < old_n; o++) {
-			u64 off_o = (u64)o << oexp;
-			u64 s_end, lo, hi, avail, slen;
-			u32 plen_o = 0;
-
-			if (off_o >= min_bound || off_o >= wend)
+			if (start >= at + len)
 				break;
-			err = sfs_cow_read_frag(io, old, o, fbuf, &plen_o);
-			if (err)
-				goto out;
-			avail = min_bound - off_o;
-			slen = avail < plen_o ? avail : plen_o;
-			s_end = off_o + slen;
-			lo = off_o > fs ? off_o : fs;
-			hi = s_end < wend ? s_end : wend;
-			if (lo < hi)
-				memcpy(nfbuf + (lo - fs),
-				       fbuf + (lo - off_o), (size_t)(hi - lo));
+			if (end > at + len)
+				end = at + len;
+			err = run_written(r, &ch->dirty[d], work + (start - at),
+					  (u32)(end - start));
 		}
-
-		/* Overlay the touched fragments (full RMW plaintext at OLD-exp
-		 * offsets); dirty wins over carried old data. */
-		for (d = 0; d < ndirty; d++) {
-			u64 off_d = (u64)dirty[d].frag << oexp;
-			u64 s_end, lo, hi, plen_d;
-
-			if (off_d >= final_size || off_d >= wend)
-				continue;
-			plen_d = (final_size - off_d) < ofragsize ?
-				 (final_size - off_d) : ofragsize;
-			s_end = off_d + plen_d;
-			if (s_end <= fs)
-				continue;
-			lo = off_d > fs ? off_d : fs;
-			hi = s_end < wend ? s_end : wend;
-			if (lo < hi)
-				memcpy(nfbuf + (lo - fs),
-				       dirty[d].plain + (lo - off_d),
-				       (size_t)(hi - lo));
-		}
-
-		/* Padding: D-11 pad_blocks to the full fragment; else the XTS
-		 * suite minimum of 16 for a short tail (last_frag_len stays
-		 * logical) — mirrors stage_rechunk / the main fold loop. nfbuf's
-		 * tail beyond plen is stale from the prior iteration, so zero it
-		 * for the padded seal input. */
-		if (io->pad_blocks && plen < nfragsize) {
-			memset(nfbuf + plen, 0, (size_t)(nfragsize - plen));
-			seal_in_len = (u32)nfragsize;
-		} else if (cc == SFS_CIPHER_XTS && plen < 16) {
-			memset(nfbuf + plen, 0, 16 - plen);
-			seal_in_len = 16;
-		}
-		memcpy(ctx.uuid, uuid, SFS_UUID_LEN);
-		ctx.frag = f;
-		ctx.version = new_ver;
-		ctx.key_epoch = c->key_epoch;
-		err = sfs_seal_fragment(c, cc, &ctx, pin, seal_in_len,
-					sealbuf, &ct_len);
 		if (err)
 			goto out;
-		/* Packed-or-aligned placement (D-2/D-15, item E). */
-		err = cow_place_content_fragment(io, sealbuf, ct_len, &a);
-		if (err)
-			goto out;
-		umap[f] = new_ver;
-		laddr[f] = a;
-		llen[f] = ct_len;
+		run_queue(r, i, len, 0);
+		sfs_cond_resched();
 	}
-
-	/* ── 5. Carry pins with EMPTY bits (every fragment ID changed) ────── */
-	if (old->content.pins_count) {
-		const u8 *p = old->content.pins;
-		const u8 *pend = old->content.pins + old->content.pins_len;
-		u8 *q;
-
-		pins_count = old->content.pins_count;
-		pins_new = sfs_alloc((size_t)pins_count * 20);
-		if (!pins_new) {
-			err = -ENOMEM;
-			goto out;
-		}
-		q = pins_new;
-		for (i = 0; i < pins_count; i++) {
-			if (p + 20 > pend) {
-				err = -EUCLEAN;
-				goto out;
-			}
-			memcpy(q, p, 16);   /* commit uuid */
-			sfs_put32(q + 16, 0);   /* bits_len = 0 (Vec::new()) */
-			q += 20;
-			p += 20 + sfs_le32(p + 16);
-		}
-		pins_new_len = (u32)(q - pins_new);
-	}
-
-	/* ── 6. Encode StreamMeta + UnitRecord (uniform, parent = old head) ─ */
-	sm_cap = 4 + (u64)new_n * 8 + 4 + (u64)new_n * 12 + 4 +
-		 vv_new_len + 1 + 4 + 4 + pins_new_len;
-	sm = sfs_alloc(sm_cap);
-	if (!sm) {
-		err = -ENOMEM;
+	err = run_flush_queue(r);
+	if (err)
 		goto out;
-	}
-	sm_len = sfs_enc_stream_meta_raw(sm, new_n, umap, laddr, llen,
-					 vv_new, vv_new_len, nexp,
-					 cow_last_frag_len(final_size, nexp),
-					 pins_new, pins_new_len, pins_count);
-	{
-		u8 sigbuf[64];
-		struct sfs_enc_rec er = {
-			.uuid = uuid,
-			.has_parent = 1,
-			.parent = head_addr,
-			.content_sm = sm,
-			.content_sm_len = sm_len,
-			.meta_sm = meta_sm ? meta_sm :
-				   (old->meta.present ? old->meta.enc : NULL),
-			.meta_sm_len = meta_sm ? meta_sm_len :
-				   (old->meta.present ? old->meta.enc_len : 0),
-			/* Uniform record: every fragment freshly sealed under
-			 * the current write suite (stage_rechunk). */
-			.content_suite = cc,
-			.frag_suites = NULL,
-			.frag_suites_count = 0,
-			/* db carried across a content write (store.rs:8039). */
-			.db = old->has_db ? old->db : NULL,
-		};
-
-		err = sfs_enc_rec_sign(c, &er, sigbuf);
-		if (err)
-			goto out;
-		rec = sfs_alloc(64 + (u64)sm_len + er.meta_sm_len + 160);
-		if (!rec) {
-			err = -ENOMEM;
-			goto out;
-		}
-		rec_len = sfs_enc_unit_record_cow(rec, &er);
-	}
-
-	if ((u64)rec_len + SFS_GCM_TAG_LEN > SFS_REC_MAX_LEN) {
-		err = -EFBIG;
-		goto out;
-	}
-	err = sfs_cow_write_record_env(io, rec, rec_len, rec_addr_out);
+	for (i = 0; i < os->nfrags; i++)
+		if (!sfs_frag_is_hole(&os->frags[i]))
+			cow_retire(io, os->frags[i].addr, os->frags[i].len);
+	out->fragsize_exp = exp;
+	out->nfrags = n;
+	/* No fragment is what a commit has at its index. */
+	out->pins_count = os->pins_count;
+	out->pins_len = pins_cut(r->pins, os->pins_count, 0);
 out:
-	sfs_free(rec);
-	sfs_free(sm);
-	sfs_free(pins_new);
-	sfs_free(nfbuf);
-	sfs_free(sealbuf);
-	sfs_free(llen);
-	sfs_free(laddr);
-	sfs_free(umap);
-	sfs_free(vv_new);
-	sfs_free(fbuf);
+	sfs_free(part);
 	return err;
 }
 
-int sfs_cow_commit_unit(const struct sfs_cow_io *io, u16 alias,
-			const u8 uuid[16], u64 head_addr,
-			u64 final_size, u64 min_size,
-			const struct sfs_cow_frag *dirty, u32 ndirty,
-			const u8 *meta_sm, u32 meta_sm_len,
-			u64 commit_seq, u64 *rec_addr_out)
+/* Change the content in the cut it has. */
+static int run_fold(struct cow_run *r, struct sfs_stream *out)
 {
-	struct sfs_crypto *c = io->crypto;
-	u16 cc = c->content_cipher;
-	/* v11 (D-17): the seq this batch's publish() will produce — stamped into
-	 * every in-place undo image so mount can tell committed history from an
-	 * uncommitted overwrite that must be rolled back. */
-	u64 target_commit_seq = commit_seq + 1;
-	struct sfs_record old;
-	u8 *raw = NULL, *plain = NULL;
-	u8 exp;
-	u64 fragsize, old_size;
-	u32 old_n, new_n, keep_n;
-	u64 *umap = NULL, *laddr = NULL;
-	u32 *llen = NULL;
-	u8 *vv_new = NULL, *pins_new = NULL, *suites = NULL;
-	struct cow_pin *pins = NULL;
-	u8 *sealbuf = NULL, *padbuf = NULL;
-	/* v11 (D-17) coalesced in-place barrier: deferred slot overwrites. */
-	struct cow_pending_ip *pend_ip = NULL;
-	u32 pend_ip_n = 0;
-	u64 pend_ip_bytes = 0;
-	u8 *sm = NULL, *rec = NULL;
-	u32 vv_new_len = 0, pins_new_len = 0, pins_count = 0;
-	u32 suites_count = 0;
-	u64 sync_id = 0, new_ver = 0;
-	u32 sm_len, rec_len, d, i;
-	u64 sm_cap;
+	const struct sfs_cow_change *ch = r->ch;
+	const struct sfs_stream *os = &r->old.content;
+	u16 suite = sfs_write_suite(r->io->crypto->content_cipher);
+	u64 old_size = sfs_stream_size(os);
+	u8 exp = os->nfrags ? os->fragsize_exp
+			    : sfs_cow_fragsize_exp(r->io, ch->final_size);
+	u32 n = frag_count(ch->final_size, exp);
+	u32 keep = frag_count(ch->min_size, exp), i, d;
+	int resized = ch->final_size != old_size || ch->min_size != old_size;
+	u8 *part = NULL, *work;
 	int err;
 
-	*rec_addr_out = 0;
-	if (final_size == 0 && ndirty)
-		return -EINVAL;
-
-	err = sfs_cow_load_record(io, head_addr, &old, &raw, &plain);
+	if (keep > os->nfrags)
+		keep = os->nfrags;
+	r->frags = sfs_zalloc((size_t)n * sizeof(*r->frags));
+	r->slots = sfs_alloc((size_t)(ch->ndirty + 2) * sizeof(*r->slots));
+	part = sfs_alloc((size_t)1 << exp);
+	err = r->frags && r->slots && part
+	      ? run_open_queue(r, exp, 0, ch->ndirty + 2) : -ENOMEM;
 	if (err)
-		return err;
-
-	old_size = cow_stream_size(&old.content);
-	if (min_size > old_size)
-		min_size = old_size;
-	if (min_size > final_size)
-		min_size = final_size;
-
-	/* D-2b: growth across a power-of-two band raises the derived fragsize
-	 * exponent above the frozen one → re-chunk the whole stream (all chunk
-	 * IDs new, fresh dots) instead of a frozen-exp in-place fold. Cold path;
-	 * `dirty` carries the touched fragments' full plaintext at the OLD exp. */
-	if (final_size && old.content.present && old.content.nfrags &&
-	    sfs_derive_fragsize_exp(final_size) > old.content.fragsize_exp) {
-		err = cow_rechunk(io, alias, uuid, head_addr, &old, final_size,
-				  min_size, dirty, ndirty, meta_sm, meta_sm_len,
-				  rec_addr_out);
 		goto out;
+	for (i = 0; i < n; i++) {
+		if (i < keep)
+			r->frags[i] = os->frags[i];
+		else
+			r->frags[i].suite = suite;	/* a hole */
 	}
 
-	/* fragsize_exp: frozen once the stream has fragments; derived from the
-	 * batch's final size otherwise (stage_write:6979 / extend:3337 — the
-	 * fold's final_size IS the mount's coalesced extend(max_end)). */
-	if (old.content.present && old.content.nfrags)
-		exp = old.content.fragsize_exp;
-	else
-		exp = sfs_derive_fragsize_exp(final_size);
-	fragsize = 1ULL << exp;
+	for (i = 0, d = 0; i < n; i++) {
+		u32 len = i == n - 1 ? last_frag_len(ch->final_size, exp)
+				     : 1u << exp;
+		u64 at = (u64)i << exp;
 
-	old_n = old.content.present ? old.content.nfrags : 0;
-	new_n = final_size ? (u32)((final_size + fragsize - 1) >> exp) : 0;
-	keep_n = min_size ? (u32)((min_size + fragsize - 1) >> exp) : 0;
-	if (keep_n > old_n)
-		keep_n = old_n;
+		if (d < ch->ndirty && ch->dirty[d].frag == i) {
+			err = run_next(r, &work);
+			if (!err)
+				err = run_written(r, &ch->dirty[d], work, len);
+			if (!err)
+				run_queue(r, i, len, ch->dirty[d].ts);
+			d++;
+		} else if (resized &&
+			   (i == n - 1 ||
+			    (i == keep - 1 && ch->min_size < old_size &&
+			     at + len > ch->min_size &&
+			     !sfs_frag_is_hole(&r->frags[i])))) {
+			/* The last fragment, and the one the truncate cut: what
+			 * it stores behind the cut must not come back. */
+			err = run_next(r, &work);
+			if (!err)
+				err = run_old_bytes(r, at, len, ch->min_size,
+						    ch->ndirty, part, work);
+			if (!err)
+				run_queue(r, i, len, 0);
+		} else if (i >= keep && i < os->nfrags) {
+			err = run_evict(r, i, 0, 0);
+		} else {
+			continue;
+		}
+		if (err)
+			goto out;
+		sfs_cond_resched();
+	}
+	err = run_flush_queue(r);
+	for (; i < os->nfrags && !err; i++) {
+		err = run_evict(r, i, 0, 0);
+		sfs_cond_resched();
+	}
+	if (!err)
+		err = run_apply_slots(r);
+	if (err)
+		goto out;
+	out->fragsize_exp = n ? exp : SFS_FRAGSIZE_FLOOR_EXP;
+	out->nfrags = n;
+	if (n && os->pins_count) {
+		out->pins_count = os->pins_count;
+		out->pins_len = pins_cut(r->pins, os->pins_count,
+					 keep < os->nfrags ? (keep + 7) / 8
+							   : 0xffffffffu);
+	}
+out:
+	sfs_free(part);
+	return err;
+}
 
-	/* Validate the dirty set: sorted, unique, inside the new geometry. */
-	for (d = 0; d < ndirty; d++) {
-		if (dirty[d].frag >= new_n ||
-		    (d && dirty[d].frag <= dirty[d - 1].frag)) {
+/* Whether two records hold the same content (gc.rs same_content). */
+static int same_content(const struct sfs_stream *a, const struct sfs_stream *b)
+{
+	u32 i;
+
+	if (a->fragsize_exp != b->fragsize_exp || a->nfrags != b->nfrags ||
+	    a->last_frag_len != b->last_frag_len)
+		return 0;
+	for (i = 0; i < a->nfrags; i++)
+		if (a->frags[i].version != b->frags[i].version)
+			return 0;
+	return 1;
+}
+
+/*
+ * Whether a record with other attributes, or with the first content, may take
+ * the place of `rec` instead of following it (write_meta, parent_for): older
+ * attributes are read through a commit only, and nothing else needs the record
+ * unless it is the only one with this content. If so, *below is the metadata
+ * block of the predecessor, which may be the same one.
+ */
+static int may_replace(const struct sfs_cow_io *io,
+		       const struct sfs_record *rec, u64 *below)
+{
+	struct sfs_record prev;
+	int yes, err;
+
+	*below = 0;
+	if (!io->retire_block || io->has_commits || rec->strains_count)
+		return 0;
+	if (!rec->has_parent)
+		return !rec->content.present || rec->content.nfrags == 0;
+	err = sfs_cow_load_record(io, rec->parent, &prev);
+	if (err)
+		return err;
+	yes = !rec->content.present || rec->content.nfrags == 0 ||
+	      (prev.content.present && same_content(&prev.content,
+						    &rec->content));
+	if (prev.meta.present && prev.meta.nfrags)
+		*below = prev.meta.frags[0].addr;
+	sfs_record_free(&prev);
+	return yes;
+}
+
+int sfs_cow_commit_unit(const struct sfs_cow_io *io,
+			const struct sfs_cow_change *in, u64 *rec_addr)
+{
+	struct sfs_cow_change ch = *in;
+	struct sfs_stream content;
+	struct cow_run r;
+	u64 old_size, kept = 0, kept_len = 0, below = 0;
+	u32 i;
+	u8 exp;
+	int err, replaces = 0;
+
+	*rec_addr = 0;
+	if (ch.final_size > SFS_MAX_UNIT_SIZE)
+		return -EFBIG;
+	/* Cut to nothing, the old fragments are only moved to the tail. */
+	err = run_open(&r, io, &ch, ch.min_size != 0);
+	if (err)
+		return err;
+	old_size = sfs_stream_size(&r.old.content);
+	if (ch.min_size > old_size)
+		ch.min_size = old_size;
+	if (ch.min_size > ch.final_size)
+		ch.min_size = ch.final_size;
+	/* A head without content, as a file is created, is read through a
+	 * commit only (Rust parent_for). */
+	if (ch.head && !ch.binding && !r.old.content.nfrags) {
+		replaces = may_replace(io, &r.old, &below);
+		if (replaces < 0) {
+			err = replaces;
+			goto out;
+		}
+	}
+	exp = r.old.content.nfrags ? r.old.content.fragsize_exp
+				   : sfs_cow_fragsize_exp(io, ch.final_size);
+	for (i = 0; i < ch.ndirty; i++) {
+		if (ch.dirty[i].frag >= frag_count(ch.final_size, exp) ||
+		    (i && ch.dirty[i].frag <= ch.dirty[i - 1].frag)) {
 			err = -EINVAL;
 			goto out;
 		}
 	}
 
-	/* ── ONE VV bump for the whole batch (store.rs:7014) ─────────────── */
-	{
-		static const u8 empty_vv[2] = { 0, 0 };
-		const u8 *ovv = empty_vv;
-		u32 ovv_len = 2;
-		int n;
-
-		if (old.content.present && old.content.vv) {
-			ovv = old.content.vv;
-			ovv_len = old.content.vv_len;
-		}
-		vv_new = sfs_alloc(ovv_len + 10);
-		if (!vv_new) {
-			err = -ENOMEM;
+	memset(&content, 0, sizeof(content));
+	content.present = 1;
+	if (ch.head || ch.final_size) {
+		err = run_bump(&r, &r.old.content);
+		if (err)
 			goto out;
-		}
-		n = cow_vv_bump(ovv, ovv_len, alias, vv_new, &sync_id);
-		if (n < 0) {
-			err = n;
-			goto out;
-		}
-		vv_new_len = (u32)n;
-		new_ver = (sync_id << 16) | alias;   /* pack_dot (block.rs:34) */
+		content.vv = r.vv;
+		content.vv_len = r.vv_len;
+	} else {
+		content.vv = (const u8 *)"\0";	/* a new, empty file */
+		content.vv_len = 2;
 	}
-
-	/* ── Pins: byte-truncate to the fold's minimum, then clear touched
-	 * bits per fragment while collecting the pinned commit UUIDs
-	 * (truncate:3260 + stage_write:7065-7071) ────────────────────────── */
-	if (final_size && old.content.present && old.content.pins_count) {
-		const u8 *p = old.content.pins;
-		const u8 *pend = old.content.pins + old.content.pins_len;
-		u8 *q;
-
-		pins_count = old.content.pins_count;
-		pins = sfs_alloc((size_t)pins_count * sizeof(*pins));
-		pins_new = sfs_alloc(old.content.pins_len ?
-				     old.content.pins_len : 1);
-		if (!pins || !pins_new) {
-			err = -ENOMEM;
-			goto out;
-		}
-		q = pins_new;
-		for (i = 0; i < pins_count; i++) {
-			u32 blen;
-
-			if (p + 20 > pend) {
-				err = -EUCLEAN;
-				goto out;
-			}
-			blen = sfs_le32(p + 16);
-			if (p + 20 + blen > pend) {
-				err = -EUCLEAN;
-				goto out;
-			}
-			/* Rust truncate: bits.truncate(ceil(keep_n/8)) — byte
-			 * granularity, only when actually shrinking. */
-			if (keep_n < old_n && blen > (keep_n + 7) / 8)
-				blen = (keep_n + 7) / 8;
-			memcpy(q, p, 16);
-			sfs_put32(q + 16, blen);
-			memcpy(q + 20, p + 20, blen);
-			pins[i].uuid = q;
-			pins[i].bits = q + 20;
-			pins[i].bits_len = blen;
-			q += 20 + blen;
-			p += 20 + sfs_le32(p + 16);
-		}
-		pins_new_len = (u32)(q - pins_new);
-	}
-
-	/* ── Fragment tables: kept prefix + holes + fresh dirty blocks ───── */
-	if (new_n) {
-		umap = sfs_alloc((size_t)new_n * 8);
-		laddr = sfs_alloc((size_t)new_n * 8);
-		llen = sfs_alloc((size_t)new_n * 4);
-		suites = sfs_alloc((size_t)new_n * 2);
-		if (!umap || !laddr || !llen || !suites) {
-			err = -ENOMEM;
-			goto out;
-		}
-		for (i = 0; i < new_n; i++) {
-			if (i < keep_n) {
-				const u8 *lp = old.content.locations +
-					       (size_t)i * 12;
-
-				umap[i] = sfs_le64(old.content.unit_map +
-						   (size_t)i * 8);
-				laddr[i] = sfs_le64(lp);
-				llen[i] = sfs_le32(lp + 8);
-				sfs_put16(suites + (size_t)i * 2,
-					  cow_old_suite(io, &old, i));
-			} else {
-				/* grow_stream hole sentinel {0, 0, 0}. New
-				 * holes take the current suite placeholder
-				 * (frag_suites_carryover, store.rs:7823). */
-				umap[i] = 0;
-				laddr[i] = 0;
-				llen[i] = 0;
-				sfs_put16(suites + (size_t)i * 2, cc);
-			}
-		}
-	}
-
-	sealbuf = new_n ? sfs_alloc(fragsize + SFS_GCM_TAG_LEN) : NULL;
-	padbuf = new_n ? sfs_alloc(fragsize) : NULL;
-	if (new_n && (!sealbuf || !padbuf)) {
-		err = -ENOMEM;
-		goto out;
-	}
-	/* At most one deferred in-place apply per dirty fragment. */
-	pend_ip = ndirty ? sfs_alloc((size_t)ndirty * sizeof(*pend_ip)) : NULL;
-	if (ndirty && !pend_ip) {
-		err = -ENOMEM;
-		goto out;
-	}
-
-	for (d = 0; d < ndirty; d++) {
-		u32 f = dirty[d].frag;
-		u64 frag_start = (u64)f << exp;
-		u32 plen = (u32)((final_size - frag_start) < fragsize ?
-				 (final_size - frag_start) : fragsize);
-		u8 commits[16][16];   /* pins per record are few (D-19) */
-		u8 *commits_dyn = NULL;
-		u32 ncommits = 0;
-		const u8 *pin_src;
-		u32 seal_in_len = plen;
-		u32 ct_len = 0;
-		u64 a;
-
-		/* Collect + clear pin bits for this fragment
-		 * (stage_write:7065). */
-		if (pins_count > 16) {
-			commits_dyn = sfs_alloc((size_t)pins_count * 16);
-			if (!commits_dyn) {
-				err = -ENOMEM;
-				goto out;
-			}
-		}
-		for (i = 0; i < pins_count; i++) {
-			if (cow_bit_get(pins[i].bits, pins[i].bits_len, f)) {
-				cow_bit_clear(pins[i].bits, pins[i].bits_len, f);
-				if (commits_dyn)
-					memcpy(commits_dyn + (size_t)ncommits * 16,
-					       pins[i].uuid, 16);
-				else
-					memcpy(commits[ncommits],
-					       pins[i].uuid, 16);
-				ncommits++;
-			}
-		}
-		pin_src = commits_dyn ? commits_dyn : (const u8 *)commits;
-
-		/* Seal the new plaintext under the batch dot FIRST — the sealed
-		 * length decides the in-place-reuse footprint (D-17). Padding:
-		 * D-11 pad_blocks to the full fragment; else the XTS suite
-		 * minimum of 16 for a short tail (stage_write:7102-7119) —
-		 * last_frag_length stays logical. */
-		{
-			const u8 *pin = dirty[d].plain;
-
-			if (io->pad_blocks && plen < fragsize) {
-				memset(padbuf, 0, fragsize);
-				memcpy(padbuf, dirty[d].plain, plen);
-				pin = padbuf;
-				seal_in_len = (u32)fragsize;
-			} else if (cc == SFS_CIPHER_XTS && plen < 16) {
-				memset(padbuf, 0, 16);
-				memcpy(padbuf, dirty[d].plain, plen);
-				pin = padbuf;
-				seal_in_len = 16;
-			}
-			{
-				struct sfs_blockctx ctx;
-
-				memcpy(ctx.uuid, uuid, SFS_UUID_LEN);
-				ctx.frag = f;
-				ctx.version = new_ver;
-				ctx.key_epoch = c->key_epoch;
-				err = sfs_seal_fragment(c, cc, &ctx, pin,
-							seal_in_len, sealbuf,
-							&ct_len);
-				if (err) {
-					sfs_free(commits_dyn);
-					goto out;
-				}
-			}
-		}
-
-		/* ── v11 in-place overwrite model (D-17) ─────────────────────
-		 * The committed live block for this fragment (skip holes and
-		 * truncated-away entries: a fragment at or beyond the fold's
-		 * minimum was dropped by the truncate leg, and Rust truncate
-		 * never evicts). When it exists AND occupies the SAME block
-		 * footprint as the new ciphertext, REUSE its slot in place (the
-		 * tail copy carries inplace_addr + target_commit_seq and is
-		 * fsync'd, doubling as the crash-recovery undo image); the head
-		 * stays contiguous, no fresh alloc. Otherwise (footprint change /
-		 * new / appended fragment) copy any old block to the tail as PURE
-		 * history (inplace_addr=0) and allocate fresh at the frontier —
-		 * normal growth. Each dirty fragment appears once per batch, so
-		 * no per-fragment undo-journal set is needed (store.rs
-		 * inplace_undo_journaled).
-		 *
-		 * Sub-block packing relocate-on-write (D-2/D-15, item E): a
-		 * PACKED slot shares its block with co-resident fragments, so it
-		 * must NEVER be overwritten in place — a full-footprint in-place
-		 * write would corrupt a neighbour. In-place reuse is therefore
-		 * restricted to a whole-block committed slot (olen >= BASE_BLOCK)
-		 * whose NEW ciphertext is also whole-block (!new_is_packed) and
-		 * of the SAME footprint. A packed overwrite (or an overwrite of a
-		 * formerly packed slot) falls through: the old block is evicted
-		 * as PURE history and a FRESH sub-slot is placed, leaving the old
-		 * bytes untouched until the atomic header flip. */
-		{
-			u64 oaddr = 0, new_footprint = cow_round_up(ct_len);
-			u32 olen = 0;
-			int existing = 0;
-			int new_is_packed = (ct_len > 0 &&
-					     ct_len < (u32)SFS_BASE_BLOCK);
-
-			if (f < keep_n) {
-				const u8 *lp =
-					old.content.locations + (size_t)f * 12;
-
-				oaddr = sfs_le64(lp);
-				olen = sfs_le32(lp + 8);
-				existing = !(oaddr == 0 && olen == 0);
-			}
-
-			if (existing && !new_is_packed &&
-			    olen >= (u32)SFS_BASE_BLOCK &&
-			    cow_round_up(olen) == new_footprint) {
-				/* In-place (D-17): write the undo copy to the
-				 * tail — NO fsync (the barrier is coalesced for
-				 * the whole write) — and DEFER the slot overwrite
-				 * so no live slot is destroyed until every undo
-				 * copy is durable.  Whole-block only, so the
-				 * padded write never touches a co-resident
-				 * fragment. */
-				s64 ts = dirty[d].ts ? dirty[d].ts
-						     : io->now(io->dev);
-				u8 *ipbuf;
-
-				err = cow_evict_block(io, uuid, f,
-					sfs_le64(old.content.unit_map +
-						 (size_t)f * 8),
-					oaddr, olen,
-					(const u8 (*)[16])pin_src, ncommits,
-					ts, oaddr, target_commit_seq);
-				if (err) {
-					sfs_free(commits_dyn);
-					goto out;
-				}
-				a = oaddr;
-				ipbuf = sfs_alloc(ct_len);
-				if (!ipbuf) {
-					sfs_free(commits_dyn);
-					err = -ENOMEM;
-					goto out;
-				}
-				memcpy(ipbuf, sealbuf, ct_len);
-				pend_ip[pend_ip_n].addr = a;
-				pend_ip[pend_ip_n].buf = ipbuf;
-				pend_ip[pend_ip_n].len = ct_len;
-				pend_ip_n++;
-				pend_ip_bytes += ct_len;
-				/* Bounded staging: drain (one flush + apply the
-				 * buffered slot writes) when the deferred blocks
-				 * reach the cap, so memory stays bounded on a huge
-				 * single write.  A 1 MiB overwrite never reaches
-				 * it → exactly one undo barrier. */
-				if (pend_ip_bytes >= SFS_INPLACE_BATCH_BYTES) {
-					err = cow_flush_apply_inplace(io,
-						pend_ip, &pend_ip_n,
-						&pend_ip_bytes);
-					if (err) {
-						sfs_free(commits_dyn);
-						goto out;
-					}
-				}
-			} else {
-				if (existing) {
-					/* Pure history copy (never a rollback
-					 * source): inplace_addr = 0. A packed old
-					 * slot is copied verbatim to the tail but
-					 * its live block is left intact for the
-					 * co-resident fragments. */
-					s64 ts = dirty[d].ts ? dirty[d].ts
-							     : io->now(io->dev);
-
-					err = cow_evict_block(io, uuid, f,
-						sfs_le64(old.content.unit_map +
-							 (size_t)f * 8),
-						oaddr, olen,
-						(const u8 (*)[16])pin_src,
-						ncommits, ts, 0, 0);
-					if (err) {
-						sfs_free(commits_dyn);
-						goto out;
-					}
-				}
-				/* Fresh placement — packed sub-slot or aligned
-				 * whole block (item E). A relocated packed
-				 * fragment never touches the old slot, so a
-				 * co-resident fragment is never corrupted. */
-				err = cow_place_content_fragment(io, sealbuf,
-								 ct_len, &a);
-			}
-			if (err) {
-				sfs_free(commits_dyn);
-				goto out;
-			}
-		}
-		sfs_free(commits_dyn);
-
-		umap[f] = new_ver;
-		laddr[f] = a;
-		llen[f] = ct_len;
-		sfs_put16(suites + (size_t)f * 2, cc);
-	}
-
-	/* ── v11 (D-17) coalesced in-place barrier ────────────────────────
-	 * Every touched fragment's undo copy is now written to the tail.  ONE
-	 * io->flush makes them ALL durable, THEN every deferred in-place slot
-	 * overwrite is applied.  A crash anywhere in the apply loop is rolled
-	 * back by the mount undo pass (each tail block: inplace_addr != 0,
-	 * target_commit_seq > active), so this is byte- and crash-equivalent to
-	 * the per-fragment path, just one barrier instead of N.  The applies are
-	 * made durable before the header commit by the caller's publish flush. */
-	err = cow_flush_apply_inplace(io, pend_ip, &pend_ip_n, &pend_ip_bytes);
+	err = run_copy_pins(&r);
 	if (err)
 		goto out;
+	/* Where only gaps are left, the content would take those that are long
+	 * enough for the record. */
+	if (io->give_back && io->max_exp && io->max_exp < SFS_MAX_FRAGSIZE_EXP) {
+		kept_len = SFS_COW_RECORD_COST((ch.final_size >> (exp <
+				io->max_exp ? exp : io->max_exp)) + 1);
+		kept = io->alloc(io->dev, kept_len);
+	}
+	if (r.old.content.nfrags && ch.final_size &&
+	    sfs_cow_fragsize_exp(io, ch.final_size) >
+	    r.old.content.fragsize_exp)
+		err = run_rechunk(&r, &content);
+	else
+		err = run_fold(&r, &content);
+	if (!err)
+		err = run_meta(&r);
+	if (kept)
+		io->give_back(io->dev, kept, kept_len);
+	if (err)
+		goto out;
+	content.frags = r.frags;
+	content.last_frag_len = last_frag_len(ch.final_size,
+					      content.fragsize_exp);
+	content.pins = content.pins_count ? r.pins : NULL;
+	/* A removed file that is still open: the record keeps since when. */
+	if (!r.old.binding || sfs_binding_count(r.old.binding))
+		r.old.has_entries_changed = 0;
+	err = run_put(&r, &content, replaces, rec_addr);
+	if (!err && replaces)
+		err = run_retire_head(&r, below);
+out:
+	run_free(&r);
+	return err;
+}
 
-	/* ── Per-fragment suites: collapse when uniform ───────────────────
-	 * stage_write (:7167) collapses only when every entry equals the
-	 * CURRENT write suite; the pure geometry ops (truncate/extend
-	 * carryover, :7832) collapse on any uniform value. */
-	{
-		u16 rec_cs = cc;
-		int uniform = 1;
-		u16 first = new_n ? sfs_le16(suites) : cc;
+/* ── Attributes and names ───────────────────────────────────────────────── */
 
-		for (i = 0; i < new_n; i++) {
-			u16 s = sfs_le16(suites + (size_t)i * 2);
+int sfs_cow_commit_local(const struct sfs_cow_io *io,
+			 const struct sfs_cow_change *ch, u64 *rec_addr)
+{
+	struct sfs_stream *content, *meta;
+	struct cow_run r;
+	u64 below = 0;
+	int err, replaces = 0;
 
-			if (ndirty ? (s != cc) : (s != first)) {
-				uniform = 0;
-				break;
+	*rec_addr = 0;
+	if (!ch->attr && !ch->binding)
+		return -EINVAL;
+	err = run_open(&r, io, ch, 1);
+	if (err)
+		return err;
+	content = &r.old.content;
+	meta = &r.old.meta;
+	if (ch->head) {
+		/* The sync compares the vector of the content if there is one:
+		 * without a dot there it would not see the change. */
+		struct sfs_stream *s = content->present ? content : meta;
+
+		if (ch->attr && !ch->binding) {
+			replaces = may_replace(io, &r.old, &below);
+			if (replaces < 0) {
+				err = replaces;
+				goto out;
 			}
 		}
-		if (uniform) {
-			suites_count = 0;
-			rec_cs = ndirty ? cc : first;
-		} else {
-			suites_count = new_n;
-			rec_cs = cc;
-		}
-
-		/* ── Encode StreamMeta + UnitRecord ──────────────────────── */
-		sm_cap = 4 + (u64)new_n * 8 + 4 + (u64)new_n * 12 + 4 +
-			 vv_new_len + 1 + 4 + 4 + pins_new_len;
-		sm = sfs_alloc(sm_cap);
-		if (!sm) {
-			err = -ENOMEM;
-			goto out;
-		}
-		/* Truncate to 0 (store.rs:3216): empty stream — but the VV is
-		 * CARRIED+bumped (deviation 1, sfs_cow.h) and the empty
-		 * stream's exp is the Rust floor. Pins/db/suites drop. */
-		if (final_size == 0) {
-			sm_len = sfs_enc_stream_meta_raw(sm, 0, NULL, NULL,
-					NULL, vv_new, vv_new_len,
-					SFS_FRAGSIZE_FLOOR_EXP, 0,
-					NULL, 0, 0);
-			rec_cs = cc;
-			suites_count = 0;
-		} else {
-			sm_len = sfs_enc_stream_meta_raw(sm, new_n, umap,
-					laddr, llen, vv_new, vv_new_len, exp,
-					cow_last_frag_len(final_size, exp),
-					pins_new, pins_new_len, pins_count);
-		}
-
-		{
-			u8 sigbuf[64];
-			struct sfs_enc_rec er = {
-				.uuid = uuid,
-				.has_parent = 1,
-				.parent = head_addr,
-				.content_sm = sm,
-				.content_sm_len = sm_len,
-				/* Meta stream: caller-staged replacement (a
-				 * folded setattr, WS5 5.2) or the old head's
-				 * cloned VERBATIM (:7173). */
-				.meta_sm = meta_sm ? meta_sm :
-					   (old.meta.present ? old.meta.enc : NULL),
-				.meta_sm_len = meta_sm ? meta_sm_len :
-					   (old.meta.present ? old.meta.enc_len : 0),
-				.content_suite = rec_cs,
-				.frag_suites = suites_count ? suites : NULL,
-				.frag_suites_count = suites_count,
-				/* db carried across WRITES (:7183), dropped
-				 * by pure truncate/extend (:3230/:3378). */
-				.db = (ndirty && old.has_db) ? old.db : NULL,
-			};
-
-			/* WS10 10.2: a NEW logical write gets a FRESH
-			 * signature (RecordSignIntent::Fresh, store.rs:859);
-			 * fail-closed -EKEYREJECTED without a signing key. */
-			err = sfs_enc_rec_sign(c, &er, sigbuf);
+		if (s == content || (s->present && !ch->attr)) {
+			err = run_bump(&r, s);
 			if (err)
 				goto out;
-
-			/* +160 headroom: fixed record fields (~51 B) + sig
-			 * flag/bytes (65) + db flag/bytes (34). */
-			rec = sfs_alloc(64 + (u64)sm_len + er.meta_sm_len +
-					(u64)suites_count * 2 + 160);
-			if (!rec) {
-				err = -ENOMEM;
+			s->vv = r.vv;
+			s->vv_len = r.vv_len;
+		}
+	} else if (!ch->attr) {
+		/* A directory without attributes: an empty stream. One nobody
+		 * created is the same on every replica and carries a dot, so
+		 * that the sync sends it. */
+		meta->present = 1;
+		meta->fragsize_exp = SFS_FRAGSIZE_FLOOR_EXP;
+		meta->vv = (const u8 *)"\0";
+		meta->vv_len = 2;
+		if (ch->alias == SFS_IMPLICIT_ALIAS) {
+			err = run_bump(&r, meta);
+			if (err)
 				goto out;
-			}
-			rec_len = sfs_enc_unit_record_cow(rec, &er);
+			meta->vv = r.vv;
+			meta->vv_len = r.vv_len;
 		}
 	}
-
-	/* Writer-side reader-cap guard (WS1 1.6). */
-	if ((u64)rec_len + SFS_GCM_TAG_LEN > SFS_REC_MAX_LEN) {
-		err = -EFBIG;
-		goto out;
-	}
-
-	err = sfs_cow_write_record_env(io, rec, rec_len, rec_addr_out);
+	err = run_meta(&r);
+	if (!err)
+		err = run_put(&r, content->present ? content : NULL, replaces,
+			      rec_addr);
+	if (!err && replaces)
+		err = run_retire_head(&r, below);
 out:
-	/* Free any deferred in-place copies not yet drained (error paths). */
-	if (pend_ip) {
-		u32 j;
+	run_free(&r);
+	return err;
+}
 
-		for (j = 0; j < pend_ip_n; j++)
-			sfs_free(pend_ip[j].buf);
-		sfs_free(pend_ip);
-	}
-	sfs_free(rec);
-	sfs_free(sm);
-	sfs_free(padbuf);
-	sfs_free(sealbuf);
-	sfs_free(suites);
-	sfs_free(llen);
-	sfs_free(laddr);
-	sfs_free(umap);
-	sfs_free(pins_new);
-	sfs_free(pins);
-	sfs_free(vv_new);
-	sfs_free(plain);
-	sfs_free(raw);
+int sfs_cow_set_entries_changed(const struct sfs_cow_io *io, u64 head,
+				s64 secs, u32 nsec, u64 *rec_addr)
+{
+	struct sfs_record rec;
+	int err;
+
+	*rec_addr = head;
+	err = sfs_cow_load_record(io, head, &rec);
+	if (err)
+		return err;
+	if (rec.content.present ||
+	    (rec.has_entries_changed &&
+	     (rec.ec_secs > secs ||
+	      (rec.ec_secs == secs && rec.ec_nsec >= nsec))))
+		goto out;
+	rec.has_entries_changed = 1;
+	rec.ec_secs = secs;
+	rec.ec_nsec = nsec;
+	err = sfs_cow_put_record(io, &rec, SFS_COW_PRESERVE, rec_addr);
+	if (!err)
+		err = sfs_cow_retire_record(io, head);
+out:
+	sfs_record_free(&rec);
 	return err;
 }

@@ -42,10 +42,11 @@
 //! the "confidentiality without the AEAD tag overhead" option, and a per-fragment
 //! MAC is deliberately NOT added (it would defeat the reason to pick XTS).
 //!
-//! The tweak uniqueness invariant is the same as for GCM nonces: because
-//! `(uuid, frag, version, key_epoch)` tuples are written exactly once (D-7/D-15
-//! plus Security-Fix #4's monotonic `key_epoch`), the same tweak is never reused
-//! with the same key even if a `sync_id` rolls back under the same `root_key`.
+//! A tweak can repeat: after a crash, a failed operation or in two copies of a
+//! container the same `(uuid, frag, version, key_epoch)` is assigned to other
+//! content ([`BlockCtx`]).  XTS is made for that, a disk sector keeps its tweak
+//! over every rewrite: whoever holds both images sees which 16-byte blocks at
+//! the same place are equal, and learns nothing about the others.
 //!
 //! # Minimum plaintext size
 //!
@@ -53,7 +54,7 @@
 //! size is **16 bytes**. `seal` returns `Err(Error::Crypto(_))` for inputs
 //! shorter than 16 bytes — this guard is present in release builds (no panic).
 //!
-//! **Write path (Task 9) obligation:** the write path MUST pad sub-16-byte
+//! **Write path obligation:** the write path MUST pad sub-16-byte
 //! final chunks up to 16 bytes before passing them to `seal`, and MUST store
 //! the true length in `last_frag_length` so the read path can truncate on
 //! `open`. XTS callers are responsible for satisfying the ≥ 16-byte
@@ -64,9 +65,7 @@
 //! `seal` returns the XTS ciphertext (same length as plaintext). The tweak is
 //! not stored — it is re-derived from `BlockCtx` on `open`.
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::inout::InOutBuf;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, InOutBuf, KeyInit};
 use aes::Aes256;
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -126,25 +125,22 @@ fn derive_tweak(key: &[u8; 32], ctx: &BlockCtx) -> [u8; 16] {
 /// property test below — production seal/open use [`xts_sector_batched`].
 #[cfg(test)]
 fn build_xts(xts_key: &[u8; 64]) -> Xts128<Aes256> {
-    let key1: &GenericArray<u8, _> = GenericArray::from_slice(&xts_key[..32]);
-    let key2: &GenericArray<u8, _> = GenericArray::from_slice(&xts_key[32..]);
-    let cipher_1 = Aes256::new(key1);
-    let cipher_2 = Aes256::new(key2);
+    let (cipher_1, cipher_2) = build_ciphers(xts_key);
     Xts128::new(cipher_1, cipher_2)
 }
 
 /// Build the two AES-256 instances (data cipher, tweak cipher) from a 64-byte
 /// expanded key.
 fn build_ciphers(xts_key: &[u8; 64]) -> (Aes256, Aes256) {
-    let key1: &GenericArray<u8, _> = GenericArray::from_slice(&xts_key[..32]);
-    let key2: &GenericArray<u8, _> = GenericArray::from_slice(&xts_key[32..]);
-    (Aes256::new(key1), Aes256::new(key2))
+    let (key1, key2) = xts_key.split_at(32);
+    let cipher = |key: &[u8]| Aes256::new_from_slice(key).expect("half of the 64 bytes");
+    (cipher(key1), cipher(key2))
 }
 
 // ── Batched XTS core ──────────────────────────────────────────────────────────
 //
 // Byte-identical re-implementation of `xts_mode::Xts128::{en,de}crypt_sector`
-// (v0.5.1) with ONE crucial difference: the full blocks are pushed through the
+// (v0.5.1, 0.6.0) with ONE crucial difference: the full blocks are pushed through the
 // AES backend in large batches (`encrypt_blocks_inout`) instead of one
 // `encrypt_block` call per 16 bytes.  The hardware backends (AES-NI / VAES /
 // ARMv8-AES) pipeline many independent blocks per call, so batching raises the
@@ -167,6 +163,22 @@ fn gf128_mul_alpha_le(t: [u8; 16]) -> [u8; 16] {
     out[0..8].copy_from_slice(&new_lo.to_le_bytes());
     out[8..16].copy_from_slice(&new_hi.to_le_bytes());
     out
+}
+
+/// `n` steps of [`gf128_mul_alpha_le`] at once: the tweak `n` blocks further.
+///
+/// Shifting by `k` pushes `k` bits out at the top; x^128 = x^7 + x^2 + x + 1
+/// brings them back in at the bottom.  With `k <= 120` their product with that
+/// polynomial still fits into 128 bits.
+fn gf128_mul_alpha_pow_le(t: [u8; 16], mut n: usize) -> [u8; 16] {
+    let mut v = u128::from_le_bytes(t);
+    while n > 0 {
+        let k = n.min(120);
+        let over = v >> (128 - k);
+        v = (v << k) ^ over ^ (over << 1) ^ (over << 2) ^ (over << 7);
+        n -= k;
+    }
+    v.to_le_bytes()
 }
 
 /// XOR a 16-byte tweak into a 16-byte block.
@@ -193,12 +205,17 @@ fn xts_sector_batched(
     mut tweak: [u8; 16],
     decrypt: bool,
 ) {
+    // Encrypt the tweak (E_K2) — same first step as xts-mode.
+    tweak_cipher.encrypt_block((&mut tweak).into());
+    xts_blocks_batched(data, sector, tweak, decrypt);
+}
+
+/// [`xts_sector_batched`] from the encrypted `tweak` of the first block of
+/// `sector` on: the whole sector or its end, or whole blocks from its middle.
+fn xts_blocks_batched(data: &Aes256, sector: &mut [u8], mut tweak: [u8; 16], decrypt: bool) {
     debug_assert!(sector.len() >= 16);
     let block_count = sector.len() / 16;
     let need_stealing = !sector.len().is_multiple_of(16);
-
-    // Encrypt the tweak (E_K2) — same first step as xts-mode.
-    tweak_cipher.encrypt_block(GenericArray::from_mut_slice(&mut tweak));
 
     let nosteal_block_count = if need_stealing { block_count - 1 } else { block_count };
 
@@ -247,9 +264,9 @@ fn xts_sector_batched(
 
         xor16(&mut block, first_tweak);
         if decrypt {
-            data.decrypt_block(GenericArray::from_mut_slice(&mut block));
+            data.decrypt_block((&mut block).into());
         } else {
-            data.encrypt_block(GenericArray::from_mut_slice(&mut block));
+            data.encrypt_block((&mut block).into());
         }
         xor16(&mut block, first_tweak);
 
@@ -259,9 +276,9 @@ fn xts_sector_batched(
 
         xor16(&mut last_block, second_tweak);
         if decrypt {
-            data.decrypt_block(GenericArray::from_mut_slice(&mut last_block));
+            data.decrypt_block((&mut last_block).into());
         } else {
-            data.encrypt_block(GenericArray::from_mut_slice(&mut last_block));
+            data.encrypt_block((&mut last_block).into());
         }
         xor16(&mut last_block, second_tweak);
 
@@ -293,7 +310,7 @@ impl CipherSuite for XtsAes256 {
     /// Returns `Err(Error::Crypto(_))` if `plaintext.len() < 16`. This check
     /// is present in **release builds** — no panic, no `debug_assert`.
     ///
-    /// # Write path obligation (Task 9)
+    /// # Write path obligation
     ///
     /// The write path must pad sub-16-byte final chunks to 16 bytes and store
     /// the true length in `last_frag_length`. `seal` will reject shorter
@@ -345,6 +362,41 @@ impl CipherSuite for XtsAes256 {
         let tweak = derive_tweak(key, ctx);
         let (data, tweak_cipher) = build_ciphers(&xts_key);
         xts_sector_batched(&data, &tweak_cipher, buf, tweak, true);
+        Ok(())
+    }
+
+    /// Whole AES blocks.  A length that is no multiple of 16 swaps the last two
+    /// (ciphertext stealing): they open together.
+    fn part(&self, sealed_len: usize, want: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        if sealed_len < 16 {
+            return None;
+        }
+        if want.is_empty() {
+            return Some(0..0);
+        }
+        if want.end > sealed_len {
+            return None;
+        }
+        let blocks_end = if sealed_len.is_multiple_of(16) { sealed_len } else { (sealed_len / 16 - 1) * 16 };
+        if want.end <= blocks_end {
+            Some(want.start / 16 * 16..want.end.next_multiple_of(16))
+        } else {
+            Some((want.start / 16 * 16).min(blocks_end)..sealed_len)
+        }
+    }
+
+    fn open_part(&self, key: &[u8; 32], ctx: &BlockCtx, sealed_len: usize, at: usize, buf: &mut [u8]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = at + buf.len();
+        if buf.len() < 16 || self.part(sealed_len, at..end) != Some(at..end) {
+            return Err(Error::Crypto(format!("XTS cannot open bytes {at}..{end} of {sealed_len} alone")));
+        }
+        let (data, tweak_cipher) = build_ciphers(&expand_xts_key(key));
+        let mut tweak = derive_tweak(key, ctx);
+        tweak_cipher.encrypt_block((&mut tweak).into());
+        xts_blocks_batched(&data, buf, gf128_mul_alpha_pow_le(tweak, at / 16), true);
         Ok(())
     }
 }
@@ -442,7 +494,7 @@ mod tests {
             // Reference: xts-mode crate.
             let reference = build_xts(&xts_key);
             let mut ct_ref = plain.clone();
-            reference.encrypt_sector(&mut ct_ref, tweak);
+            reference.encrypt_sector(&mut ct_ref, tweak.into());
 
             // Batched implementation.
             let (data, tweak_cipher) = build_ciphers(&xts_key);
@@ -452,12 +504,50 @@ mod tests {
 
             // Decrypt equality (reference decrypts what we encrypted and vice versa).
             let mut pt_ref = ct_new.clone();
-            reference.decrypt_sector(&mut pt_ref, tweak);
+            reference.decrypt_sector(&mut pt_ref, tweak.into());
             assert_eq!(pt_ref, plain, "reference cannot decrypt batched ct at len={len}");
 
             let mut pt_new = ct_ref.clone();
             xts_sector_batched(&data, &tweak_cipher, &mut pt_new, tweak, true);
             assert_eq!(pt_new, plain, "batched cannot decrypt reference ct at len={len}");
+        }
+    }
+
+    #[test]
+    fn alpha_power_is_repeated_multiplication() {
+        for start in [[0x80u8; 16], [0xff; 16], derive_tweak(KEY, &ctx(1, 2))] {
+            let mut t = start;
+            for n in 0..1000 {
+                assert_eq!(gf128_mul_alpha_pow_le(start, n), t, "{n} steps");
+                t = gf128_mul_alpha_le(t);
+            }
+        }
+    }
+
+    /// Every part of a sector opens to the bytes the whole one has there, also
+    /// at a stolen end.
+    #[test]
+    fn parts_open_like_the_whole() {
+        let c = ctx(3, 8);
+        for len in [16usize, 17, 31, 32, 33, 47, 48, 100, 4096, 4097, 3 * 4096 + 5] {
+            let plain: Vec<u8> = (0..len).map(|i| (i * 131 % 253) as u8).collect();
+            let sealed = XtsAes256.seal(KEY, &c, &plain).unwrap();
+            let step = if len <= 100 { 1 } else { 61 };
+            for from in (0..len).step_by(step) {
+                for to in (from + 1..=len).step_by(step).chain([len]) {
+                    let part = XtsAes256.part(len, from..to).unwrap();
+                    assert!(part.start <= from && to <= part.end && part.end <= len);
+                    assert!(part.len() <= to - from + 47, "{part:?} for {from}..{to} of {len}");
+                    let mut buf = sealed[part.clone()].to_vec();
+                    XtsAes256.open_part(KEY, &c, len, part.start, &mut buf).unwrap();
+                    assert_eq!(buf[from - part.start..to - part.start], plain[from..to], "{from}..{to} of {len}");
+                }
+            }
+        }
+        assert_eq!(XtsAes256.part(64, 5..5), Some(0..0));
+        assert!(XtsAes256.open_part(KEY, &c, 64, 0, &mut []).is_ok());
+        for (sealed_len, at, len) in [(64, 8, 16), (64, 0, 8), (64, 0, 24), (64, 48, 32), (70, 48, 16), (70, 64, 6)] {
+            assert!(XtsAes256.open_part(KEY, &c, sealed_len, at, &mut vec![0; len]).is_err(), "{at}+{len} of {sealed_len}");
         }
     }
 

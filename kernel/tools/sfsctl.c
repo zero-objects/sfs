@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sfsctl — drive the sfs.ko online-maintenance ioctls (WS11) on a MOUNTED
- * filesystem. Linux-only (ioctl ABI); becomes WS12's timer tool.
+ * sfsctl — drive the sfs.ko online-maintenance ioctls on a MOUNTED
+ * filesystem. Linux-only (ioctl ABI); sfs-maintain calls it.
  *
  *   sfsctl evict  [--now SECS] <path-inside-mount>
  *   sfsctl defrag <path-inside-mount>

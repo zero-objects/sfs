@@ -1,47 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sfs online eviction core (WS11 11.1). See sfs_evict.h for the model, the
- * Rust provenance (retention.rs scan_eviction_tail:435 / apply_strategy:344 /
- * evict_with_strategy, store.rs:6882) and the two documented kernel
- * extensions (durable drops via slot zeroing; parent-chain compaction).
- *
- * Pure portable code — builds in the kernel and in the userspace harness.
+ * sfs eviction. See sfs_evict.h.
  */
 #include "sfs_evict.h"
-#include "sfs_record.h"
+#include "sfs_binding.h"
 #include "sfs_encode.h"
-
-#ifndef __KERNEL__
-#include <stdlib.h>
-#include <string.h>
-#include <errno.h>
-#define ev_alloc(n)  malloc(n)
-#define ev_free(p)   free(p)
-#define ev_resched() do {} while (0)
-static void ev_sort(void *base, size_t n, size_t size,
-		    int (*cmp)(const void *, const void *))
-{
-	qsort(base, n, size, cmp);
-}
-#else
-#include <linux/slab.h>
-#include <linux/string.h>
-#include <linux/errno.h>
-#include <linux/sched.h>
-#include <linux/sort.h>
-#include <linux/mm.h>
-#define ev_alloc(n)  kvmalloc(n, GFP_NOFS)
-#define ev_free(p)   kvfree(p)
-#define ev_resched() cond_resched()
-static void ev_sort(void *base, size_t n, size_t size,
-		    int (*cmp)(const void *, const void *))
-{
-	sort(base, n, size, cmp, NULL);
-}
-#endif
-
-#define SFS_S64_MAX ((s64)0x7fffffffffffffffLL)
-#define SFS_S64_MIN ((s64)(-SFS_S64_MAX - 1))
+#include "sfs_port.h"
+#include "sfs_record.h"
 
 static u64 ev_round_up(u64 n)
 {
@@ -50,148 +15,33 @@ static u64 ev_round_up(u64 n)
 	return (n + SFS_BASE_BLOCK - 1) & ~((u64)SFS_BASE_BLOCK - 1);
 }
 
-/* i64::saturating_sub — apply_strategy computes age = now -| ts. */
+/* i64 saturating_sub. */
 static s64 ev_sat_sub(s64 a, s64 b)
 {
-	if (b > 0 && a < SFS_S64_MIN + b)
-		return SFS_S64_MIN;
-	if (b < 0 && a > SFS_S64_MAX + b)
-		return SFS_S64_MAX;
-	return a - b;
+	s64 r;
+
+	if (!__builtin_sub_overflow(a, b, &r))
+		return r;
+	return a < 0 ? (s64)(~0ULL ^ (~0ULL >> 1)) : (s64)(~0ULL >> 1);
 }
 
-/* ── Scan ─────────────────────────────────────────────────────────────────── */
+/* ── Strategy (retention.rs apply_strategy) ─────────────────────────────── */
 
-static int evl_push(struct sfs_evlist *l, const struct sfs_evb *b)
+/* Seconds a removed unit keeps its content (Engine::gc), or -1 for good. That
+ * strategy also keeps every old version, whatever the need for space. */
+static s64 ev_keep_removed(u8 eviction_code)
 {
-	if (l->n == l->cap) {
-		u32 ncap = l->cap ? l->cap * 2 : 64;
-		struct sfs_evb *nv = ev_alloc((size_t)ncap * sizeof(*nv));
-
-		if (!nv)
-			return -ENOMEM;
-		if (l->v) {
-			memcpy(nv, l->v, (size_t)l->n * sizeof(*nv));
-			ev_free(l->v);
-		}
-		l->v = nv;
-		l->cap = ncap;
+	switch (eviction_code) {
+	case SFS_EVICT_TIME_MACHINE:
+		return SFS_SECS_PER_MONTH;
+	case SFS_EVICT_HORIZON_24H:
+		return SFS_SECS_PER_DAY;
+	default:
+		return -1;
 	}
-	l->v[l->n++] = *b;
-	return 0;
 }
 
-void sfs_evlist_free(struct sfs_evlist *l)
-{
-	ev_free(l->v);
-	l->v = NULL;
-	l->n = l->cap = 0;
-}
-
-/* CRC over the candidate at addr (identical to sfs_tail.c evict_crc_ok). */
-static int ev_crc_ok(void *dev, sfs_block_read_fn read, u64 addr, u64 total,
-		     const u8 *first, u8 *blk)
-{
-	u64 covered = total - 4;
-	u8 stored[4];
-	u32 crc = SFS_CRC32_INIT;
-	u64 off;
-
-	for (off = 0; off < total; off += SFS_BASE_BLOCK) {
-		const u8 *b;
-		u64 i, lo, hi;
-
-		if (off == 0) {
-			b = first;
-		} else {
-			if (read(dev, addr + off, blk))
-				return 0;
-			b = blk;
-		}
-		if (off < covered) {
-			u32 n = (u32)(covered - off < SFS_BASE_BLOCK
-					      ? covered - off : SFS_BASE_BLOCK);
-			crc = sfs_crc32_update(crc, b, n);
-		}
-		lo = off > covered ? off : covered;
-		hi = off + SFS_BASE_BLOCK < total ? off + SFS_BASE_BLOCK : total;
-		for (i = lo; i < hi; i++)
-			stored[i - covered] = b[i - off];
-		ev_resched();
-	}
-	crc ^= SFS_CRC32_XOROUT;
-	return crc == sfs_le32(stored);
-}
-
-int sfs_evict_scan(void *dev, sfs_block_read_fn read, u64 frontier, u64 cap,
-		   struct sfs_evlist *l,
-		   int (*should_stop)(void *ud), void *stop_ud)
-{
-	u8 *first, *blk;
-	u64 addr;
-	int err = 0;
-
-	if (frontier >= cap)
-		return 0;
-
-	first = ev_alloc(SFS_BASE_BLOCK);
-	blk = ev_alloc(SFS_BASE_BLOCK);
-	if (!first || !blk) {
-		ev_free(first);
-		ev_free(blk);
-		return -ENOMEM;
-	}
-
-	/* Rust parity: EVERY block-aligned slot, one BASE_BLOCK step. */
-	for (addr = frontier; addr + SFS_BASE_BLOCK <= cap; addr += SFS_BASE_BLOCK) {
-		struct sfs_evb b;
-		u32 length, commits;
-		u64 total;
-
-		ev_resched();
-		if (should_stop) {
-			err = should_stop(stop_ud);
-			if (err)
-				break;   /* #59: concurrent commit — abort */
-		}
-		if (read(dev, addr, first))
-			continue;   /* unreadable slot: skip (Rust parity) */
-		if (memcmp(first, SFS_EVICT_MAGIC, SFS_MAGIC_LEN) != 0)
-			continue;
-
-		length = sfs_le32(first + SFS_EVICT_LENGTH_OFF);
-		commits = sfs_le32(first + SFS_EVICT_COMMITS_OFF);
-		total = (u64)SFS_EVICT_HEADER_SIZE +
-			(u64)commits * 16 + (u64)length + 4;
-		if (addr + total > cap)
-			continue;
-		if (!ev_crc_ok(dev, read, addr, total, first, blk))
-			continue;
-
-		memset(&b, 0, sizeof(b));
-		b.addr = addr;
-		b.total = total;
-		memcpy(b.uuid, first + 8, SFS_UUID_LEN);
-		b.frag = sfs_le32(first + 24);
-		b.length = length;
-		b.old_version = sfs_le64(first + 32);
-		b.ncommits = commits;
-		b.ts = (s64)sfs_le64(first + SFS_EVICT_TIMESTAMP_OFF);
-		b.inplace_addr = sfs_le64(first + SFS_EVICT_INPLACE_OFF);
-		b.target_commit_seq = sfs_le64(first + SFS_EVICT_TARGET_SEQ_OFF);
-		err = evl_push(l, &b);
-		if (err)
-			break;
-	}
-
-	ev_free(first);
-	ev_free(blk);
-	return err;
-}
-
-/* ── Strategy (apply_strategy parity) ─────────────────────────────────────── */
-
-/* Schedule::DEFAULT bucket (retention.rs:151-168). band 0 = FullRes (slot =
+/* Schedule::DEFAULT bucket. band 0 = FullRes (slot =
  * exact timestamp), 1 = Hour, 2 = Day, 3 = Month, 4 = Year. */
 static void ev_bucket(s64 age, s64 ts, u8 *band, s64 *slot)
 {
@@ -219,12 +69,13 @@ struct ev_key {
 	u8  band;
 	s64 slot;
 	s64 ts;
+	u64 version;
 	u32 idx;    /* scan index (ascending address) */
 };
 
 /* Group by (uuid, frag, band, slot); within a group the WINNER first:
- * largest ts, tie broken by earliest scan index (HashMap or_insert +
- * strictly-greater replacement, retention.rs:386-394). */
+ * largest ts, within a second the largest version. Where a copy lies says
+ * nothing about its age: new ones fill the gaps of dropped ones. */
 static int ev_key_cmp(const void *pa, const void *pb)
 {
 	const struct ev_key *a = pa, *b = pb;
@@ -240,6 +91,8 @@ static int ev_key_cmp(const void *pa, const void *pb)
 		return a->slot < b->slot ? -1 : 1;
 	if (a->ts != b->ts)
 		return a->ts > b->ts ? -1 : 1;   /* newest first */
+	if (a->version != b->version)
+		return a->version > b->version ? -1 : 1;
 	if (a->idx != b->idx)
 		return a->idx < b->idx ? -1 : 1; /* earliest scan index first */
 	return 0;
@@ -248,8 +101,8 @@ static int ev_key_cmp(const void *pa, const void *pb)
 /*
  * TimeMachine drop pass over the blocks with idx in [0, n) whose pin state
  * says they participate. `use_pins != 0` ⇒ pinned blocks are exempt (real
- * pass); `use_pins == 0` ⇒ everyone competes (the pinned_kept shadow pass,
- * apply_strategy_ignoring_pins:324). Sets drop[i] = 1 for losers.
+ * pass); `use_pins == 0` ⇒ everyone competes (what only a pin keeps). Sets
+ * drop[i] = 1 for losers.
  */
 static int ev_time_machine(const struct sfs_evlist *l, s64 now, int use_pins,
 			   u8 *drop)
@@ -260,7 +113,7 @@ static int ev_time_machine(const struct sfs_evlist *l, s64 now, int use_pins,
 	memset(drop, 0, l->n);
 	if (l->n == 0)
 		return 0;
-	k = ev_alloc((size_t)l->n * sizeof(*k));
+	k = sfs_alloc((size_t)l->n * sizeof(*k));
 	if (!k)
 		return -ENOMEM;
 
@@ -275,11 +128,12 @@ static int ev_time_machine(const struct sfs_evlist *l, s64 now, int use_pins,
 		k[m].frag = b->frag;
 		ev_bucket(age, b->ts, &k[m].band, &k[m].slot);
 		k[m].ts = b->ts;
+		k[m].version = b->old_version;
 		k[m].idx = i;
 		m++;
 	}
 
-	ev_sort(k, m, sizeof(*k), ev_key_cmp);
+	sfs_sort(k, m, sizeof(*k), ev_key_cmp);
 
 	for (i = 0; i < m; i++) {
 		int winner = (i == 0) ||
@@ -292,7 +146,7 @@ static int ev_time_machine(const struct sfs_evlist *l, s64 now, int use_pins,
 			drop[k[i].idx] = 1;
 	}
 
-	ev_free(k);
+	sfs_free(k);
 	return 0;
 }
 
@@ -314,11 +168,11 @@ int sfs_evict_decide(struct sfs_evlist *l, u8 eviction_code, s64 now,
 
 		if (l->n == 0)
 			break;
-		drop = ev_alloc(l->n);
-		shadow = ev_alloc(l->n);
+		drop = sfs_alloc(l->n);
+		shadow = sfs_alloc(l->n);
 		if (!drop || !shadow) {
-			ev_free(drop);
-			ev_free(shadow);
+			sfs_free(drop);
+			sfs_free(shadow);
 			return -ENOMEM;
 		}
 		err = ev_time_machine(l, now, 1, drop);
@@ -331,8 +185,8 @@ int sfs_evict_decide(struct sfs_evlist *l, u8 eviction_code, s64 now,
 					rep->pinned_kept++;
 			}
 		}
-		ev_free(drop);
-		ev_free(shadow);
+		sfs_free(drop);
+		sfs_free(shadow);
 		if (err)
 			return err;
 		break;
@@ -350,7 +204,7 @@ int sfs_evict_decide(struct sfs_evlist *l, u8 eviction_code, s64 now,
 		}
 		break;
 	default:
-		/* KeepAll + unknown codes: drop nothing (retention.rs:240). */
+		/* KeepAll + unknown codes: drop nothing. */
 		break;
 	}
 
@@ -364,337 +218,685 @@ int sfs_evict_decide(struct sfs_evlist *l, u8 eviction_code, s64 now,
 	return 0;
 }
 
-/*
- * D2 pressure drop: after the age-based decide, drop ADDITIONAL oldest,
- * unpinned, not-yet-dropped blocks (ascending timestamp) until the total
- * reclaimed reaches `reclaim_target` bytes. Commit-pinned blocks (ncommits >
- * 0) are never dropped — checkout of a tagged commit survives. This lets a
- * sustained overwrite recover free space instead of ENOSPCing (A-14: the live
- * frontier bumps up while superseded fragment versions pile in the tail; the
- * age policy alone keeps every recent version and cannot free enough). No-op
- * if reclaim_target == 0 or already met. O(n²) worst case; block count small,
- * eviction infrequent.
- */
-void sfs_evict_pressure_cap(struct sfs_evlist *l, struct sfs_evict_report *rep,
-			    u64 reclaim_target)
-{
-	while (rep->bytes_reclaimed < reclaim_target) {
-		u32 best = l->n, i;
-		s64 best_ts = 0;
-
-		for (i = 0; i < l->n; i++) {
-			if (l->v[i].drop || l->v[i].ncommits)
-				continue;   /* already dropped or pinned */
-			if (best == l->n || l->v[i].ts < best_ts) {
-				best = i;
-				best_ts = l->v[i].ts;
-			}
-		}
-		if (best == l->n)
-			break;   /* nothing droppable left (all pinned/dropped) */
-
-		l->v[best].drop = 1;
-		rep->dropped++;
-		rep->bytes_reclaimed += ev_round_up(l->v[best].total);
-	}
-	rep->kept = rep->scanned - rep->dropped;
-}
-
-u64 sfs_evict_tail_low(const struct sfs_evlist *l, u64 cap)
-{
-	u64 low = cap;
+/* Oldest first. */
+struct ev_age {
+	s64 ts;
+	u64 version;
 	u32 i;
-
-	for (i = 0; i < l->n; i++)
-		if (!l->v[i].drop && l->v[i].addr < low)
-			low = l->v[i].addr;
-	return low;
-}
-
-/* ── Parent-chain compaction (kernel extension, see sfs_evict.h) ──────────── */
-
-struct ev_extlist {
-	struct sfs_fext_pair {
-		u64 addr, len;
-	} *v;
-	u32 n, cap;
 };
 
-static int extl_push(struct ev_extlist *l, u64 addr, u64 len)
+static int ev_age_cmp(const void *pa, const void *pb)
 {
-	if (l->n == l->cap) {
-		u32 ncap = l->cap ? l->cap * 2 : 64;
-		struct sfs_fext_pair *nv =
-			ev_alloc((size_t)ncap * sizeof(*nv));
+	const struct ev_age *a = pa, *b = pb;
 
-		if (!nv)
-			return -ENOMEM;
-		if (l->v) {
-			memcpy(nv, l->v, (size_t)l->n * sizeof(*nv));
-			ev_free(l->v);
-		}
-		l->v = nv;
-		l->cap = ncap;
+	if (a->ts != b->ts)
+		return a->ts < b->ts ? -1 : 1;
+	if (a->version != b->version)
+		return a->version < b->version ? -1 : 1;
+	return a->i < b->i ? -1 : a->i > b->i;
+}
+
+int sfs_evict_pressure_cap(struct sfs_evlist *l, u8 eviction_code,
+			   struct sfs_evict_report *rep, u64 reclaim_target)
+{
+	struct ev_age *v;
+	u32 i, n = 0;
+
+	if (rep->bytes_reclaimed >= reclaim_target || l->n == 0 ||
+	    ev_keep_removed(eviction_code) < 0)
+		return 0;
+	v = sfs_alloc((size_t)l->n * sizeof(*v));
+	if (!v)
+		return -ENOMEM;
+	for (i = 0; i < l->n; i++)
+		if (!l->v[i].drop && !l->v[i].ncommits)
+			v[n++] = (struct ev_age){ l->v[i].ts,
+						  l->v[i].old_version, i };
+	sfs_sort(v, n, sizeof(*v), ev_age_cmp);
+	for (i = 0; i < n && rep->bytes_reclaimed < reclaim_target; i++) {
+		l->v[v[i].i].drop = 1;
+		rep->dropped++;
+		rep->bytes_reclaimed += ev_round_up(l->v[v[i].i].total);
 	}
-	l->v[l->n].addr = addr;
-	l->v[l->n].len = len;
-	l->n++;
+	rep->kept = rep->scanned - rep->dropped;
+	sfs_free(v);
 	return 0;
 }
 
-static int ext_cmp(const void *pa, const void *pb)
-{
-	const struct sfs_fext_pair *a = pa, *b = pb;
+/* ── The content of removed units ───────────────────────────────────────── */
 
-	if (a->addr != b->addr)
-		return a->addr < b->addr ? -1 : 1;
+/* Whether a commit pins fragment `frag`, which is bit 7 of byte 0 for the first
+ * one. */
+static int ev_pinned(const struct sfs_stream *s, u32 frag)
+{
+	const u8 *p = s->pins;
+	u32 i;
+
+	for (i = 0; i < s->pins_count; i++) {
+		u32 len = sfs_le32(p + 16);
+
+		if (frag / 8 < len && (p[20 + frag / 8] & (0x80 >> (frag % 8))))
+			return 1;
+		p += 20 + (size_t)len;
+	}
 	return 0;
 }
 
-static int u64_cmp(const void *pa, const void *pb)
-{
-	u64 a = *(const u64 *)pa, b = *(const u64 *)pb;
+struct ev_removed_scan {
+	const struct sfs_evict_chain_io *io;
+	u64 id_root;
+	s64 now;
+	struct sfs_evremoved *r;
+};
 
-	if (a != b)
-		return a < b ? -1 : 1;
+static int ev_removed_cb(void *ud, const u8 *key, u32 klen, const u8 *val,
+			 u32 vlen)
+{
+	struct ev_removed_scan *s = ud;
+	const struct sfs_catcow_io *cat = s->io->cat;
+	struct sfs_evremoved *r = s->r;
+	struct sfs_evunit u = { .ts = s->now };
+	struct sfs_record rec;
+	u8 addr[SFS_TRIE_MAX_VAL_LEN];
+	u32 alen, i;
+	int err;
+
+	(void)key;
+	(void)klen;
+	if (vlen != SFS_UUID_LEN)
+		return -EUCLEAN;
+	r->seen++;
+	memcpy(u.uuid, val, SFS_UUID_LEN);
+	err = sfs_trie_lookup(cat->dev, cat->read, cat->crypto, s->id_root,
+			      val, SFS_UUID_LEN, addr, &alen);
+	if (err == -ENOENT)
+		return 0;
+	if (err)
+		return err;
+	if (alen != 8)
+		return -EUCLEAN;
+	err = sfs_cow_load_record(s->io->cow, sfs_le64(addr), &rec);
+	if (err)
+		return err;
+	/* A key without its tombstone, or a conflict nobody has settled. */
+	if (!rec.binding || sfs_binding_count(rec.binding) != 0 ||
+	    rec.strains_count)
+		goto out;
+	if (rec.has_entries_changed)
+		u.ts = rec.ec_secs;
+	for (i = 0; i < rec.content.nfrags; i++) {
+		const struct sfs_frag *f = &rec.content.frags[i];
+
+		if (sfs_frag_is_hole(f) || ev_pinned(&rec.content, i))
+			continue;
+		u.bytes += f->len < SFS_BASE_BLOCK ? f->len :
+						     ev_round_up(f->len);
+	}
+	/* What it was before is in a record of its own. */
+	if (rec.has_parent && !s->io->cow->has_commits)
+		u.bytes += SFS_BASE_BLOCK;
+	if (!u.bytes)
+		goto out;	/* released already */
+	if (r->n == r->cap) {
+		u32 cap = r->cap ? 2 * r->cap : 64;
+		struct sfs_evunit *v = sfs_alloc((size_t)cap * sizeof(*v));
+
+		if (!v) {
+			err = -ENOMEM;
+			goto out;
+		}
+		if (r->n)
+			memcpy(v, r->v, (size_t)r->n * sizeof(*v));
+		sfs_free(r->v);
+		r->v = v;
+		r->cap = cap;
+	}
+	r->v[r->n++] = u;
+out:
+	sfs_record_free(&rec);
+	sfs_cond_resched();
+	return err;
+}
+
+static int evunit_cmp(const void *pa, const void *pb)
+{
+	const struct sfs_evunit *a = pa, *b = pb;
+
+	if (a->ts != b->ts)
+		return a->ts < b->ts ? -1 : 1;
+	return memcmp(a->uuid, b->uuid, SFS_UUID_LEN);
+}
+
+int sfs_evict_removed(const struct sfs_evict_chain_io *io, u64 key_root,
+		      u64 id_root, s64 now, struct sfs_evremoved *r)
+{
+	struct ev_removed_scan s = { io, id_root, now, r };
+	int err = sfs_trie_scan(io->cat->dev, io->cat->read, io->cat->crypto,
+				key_root, (const u8 *)SFS_REMOVED_PREFIX,
+				sizeof(SFS_REMOVED_PREFIX) - 1, ev_removed_cb,
+				&s);
+
+	if (!err)
+		sfs_sort(r->v, r->n, sizeof(*r->v), evunit_cmp);
+	return err;
+}
+
+u32 sfs_evict_removed_choose(const struct sfs_evremoved *r, u8 eviction_code,
+			     s64 now, u64 target)
+{
+	s64 keep = ev_keep_removed(eviction_code);
+	u64 bytes = 0;
+	u32 n;
+
+	if (keep < 0)
+		return 0;
+	for (n = 0; n < r->n; n++) {
+		if (ev_sat_sub(now, r->v[n].ts) < keep && bytes >= target)
+			break;
+		bytes += r->v[n].bytes;
+	}
+	return n;
+}
+
+/* ── Older records of a unit ────────────────────────────────────────────── */
+
+struct sfs_evkey {
+	u8  uuid[SFS_UUID_LEN];
+	u32 frag;
+	u64 version;
+};
+
+static int evkey_cmp(const void *pa, const void *pb)
+{
+	const struct sfs_evkey *a = pa, *b = pb;
+	int c = memcmp(a->uuid, b->uuid, SFS_UUID_LEN);
+
+	if (c)
+		return c;
+	if (a->frag != b->frag)
+		return a->frag < b->frag ? -1 : 1;
+	return a->version < b->version ? -1 : a->version > b->version;
+}
+
+static int evindex_build(const struct sfs_evlist *l, struct sfs_evindex *x)
+{
+	u32 i;
+
+	x->n = 0;
+	x->v = sfs_alloc((size_t)l->n * sizeof(*x->v));
+	if (!x->v)
+		return -ENOMEM;
+	for (i = 0; i < l->n; i++) {
+		struct sfs_evkey *k = &x->v[x->n];
+
+		if (l->v[i].drop)
+			continue;
+		memset(k, 0, sizeof(*k));
+		memcpy(k->uuid, l->v[i].uuid, SFS_UUID_LEN);
+		k->frag = l->v[i].frag;
+		k->version = l->v[i].old_version;
+		x->n++;
+	}
+	sfs_sort(x->v, x->n, sizeof(*x->v), evkey_cmp);
 	return 0;
 }
 
-static int u64_in(const u64 *v, u32 n, u64 x)
+static int evindex_has(const struct sfs_evindex *x, const u8 uuid[16],
+		       u32 frag, u64 version)
 {
-	u32 lo = 0, hi = n;
+	struct sfs_evkey k;
+	u32 lo = 0, hi = x->n;
 
+	memset(&k, 0, sizeof(k));
+	memcpy(k.uuid, uuid, SFS_UUID_LEN);
+	k.frag = frag;
+	k.version = version;
 	while (lo < hi) {
 		u32 mid = lo + (hi - lo) / 2;
+		int c = evkey_cmp(&x->v[mid], &k);
 
-		if (v[mid] < x)
+		if (c == 0)
+			return 1;
+		if (c < 0)
 			lo = mid + 1;
 		else
 			hi = mid;
 	}
-	return lo < n && v[lo] == x;
-}
-
-/* Any pin bitmap with a set bit? (Rust defrag has_pins, store.rs:8208). */
-static int ev_has_live_pins(const struct sfs_stream *s)
-{
-	const u8 *p = s->pins;
-	u32 i, j;
-
-	for (i = 0; i < s->pins_count; i++) {
-		u32 blen = sfs_le32(p + 16);
-
-		for (j = 0; j < blen; j++)
-			if (p[20 + j])
-				return 1;
-		p += 20 + blen;
-	}
 	return 0;
 }
 
-/* Envelope byte footprint of the record at `addr` (round_up(reclen prefix +
- * body), the fr_account_record arithmetic). */
-static int ev_rec_extent(const struct sfs_cow_io *io, u64 addr, u64 *len_out)
+/* A record of the chain, newest first. */
+struct ch_rec {
+	u64 addr;
+	u64 env;		/* length on disk */
+	u64 state;		/* version of its content (state_version) */
+	u8  id[32];		/* hash of the geometry and versions */
+	u64 meta_addr;
+	u32 meta_len;
+	u8  has_content;	/* at least one fragment */
+	u8  readable;
+	u8  keep;
+};
+
+/* StreamMeta::state_version: the highest fragment version, or the latest dot of
+ * the version vector when a merge made a later one. */
+static u64 state_version(const struct sfs_stream *s)
 {
-	u8 *first = ev_alloc(SFS_BASE_BLOCK);
-	u32 reclen, needed;
+	u64 best = 0, dot = 0;
+	u32 i, n;
+
+	for (i = 0; i < s->nfrags; i++)
+		if (s->frags[i].version > best)
+			best = s->frags[i].version;
+	n = s->vv_len >= 2 ? sfs_le16(s->vv) : 0;
+	for (i = 0; i < n; i++) {
+		u16 alias = sfs_le16(s->vv + 2 + (size_t)i * 10);
+		u64 sync = sfs_le64(s->vv + 4 + (size_t)i * 10);
+
+		if (alias != SFS_IMPLICIT_ALIAS &&
+		    sfs_pack_dot(alias, sync) > dot)
+			dot = sfs_pack_dot(alias, sync);
+	}
+	return dot >> 16 > best >> 16 ? dot : best;
+}
+
+static int ch_describe(const struct sfs_evict_chain_io *io, struct ch_rec *r,
+		       const struct sfs_record *rec,
+		       const struct sfs_record *head)
+{
+	const struct sfs_stream *s = &rec->content, *h = &head->content;
+	u8 geo[5], *ver;
+	u32 i;
 	int err;
 
-	if (!first)
-		return -ENOMEM;
-	err = io->read(io->dev, addr, first);
-	if (!err) {
-		reclen = sfs_le32(first);
-		if (reclen == 0 || reclen > SFS_REC_MAX_LEN) {
-			err = -EUCLEAN;
-		} else {
-			needed = (io->crypto->meta_cipher == SFS_CIPHER_GCM ?
-				  16 : 4) + reclen;
-			*len_out = ev_round_up(needed);
-		}
+	if (rec->meta.present && rec->meta.nfrags &&
+	    !sfs_frag_is_hole(&rec->meta.frags[0])) {
+		r->meta_addr = rec->meta.frags[0].addr;
+		r->meta_len = rec->meta.frags[0].len;
 	}
-	ev_free(first);
+	if (!s->present || s->nfrags == 0)
+		return 0;
+	r->has_content = 1;
+	r->readable = 1;
+	r->state = state_version(s);
+	ver = sfs_alloc((size_t)s->nfrags * 8);
+	if (!ver)
+		return -ENOMEM;
+	for (i = 0; i < s->nfrags; i++) {
+		const struct sfs_frag *f = &s->frags[i];
+
+		sfs_put64(ver + (size_t)i * 8, f->version);
+		if (f->version == 0)
+			continue;
+		if (sfs_frag_is_hole(f) ||
+		    !((h->present && i < h->nfrags &&
+		       h->frags[i].version == f->version &&
+		       !sfs_frag_is_hole(&h->frags[i])) ||
+		      evindex_has(&io->kept, rec->uuid, i, f->version)))
+			r->readable = 0;
+	}
+	geo[0] = s->fragsize_exp;
+	sfs_put32(geo + 1, s->last_frag_len);
+	err = io->cow->crypto->be->sha256(geo, sizeof(geo), ver, s->nfrags * 8,
+					  NULL, 0, r->id);
+	sfs_free(ver);
 	return err;
 }
 
-/* Collect the non-hole block addrs+lens of both streams into `out` (extents)
- * and/or the sorted membership array `addrs` (may be NULL). */
-static int ev_collect_stream_blocks(const struct sfs_record *rec,
-				    struct ev_extlist *out,
-				    const u64 *head_set, u32 head_n)
+static int ch_same(const struct ch_rec *a, const struct ch_rec *b)
 {
-	const struct sfs_stream *streams[2] = { &rec->content, &rec->meta };
-	u32 s, i;
-	int err;
-
-	for (s = 0; s < 2; s++) {
-		if (!streams[s]->present)
-			continue;
-		for (i = 0; i < streams[s]->nfrags; i++) {
-			const u8 *lp = streams[s]->locations + (size_t)i * 12;
-			u64 a = sfs_le64(lp);
-			u32 len = sfs_le32(lp + 8);
-
-			if (a == 0 && len == 0)
-				continue;   /* hole sentinel */
-			/* Sub-block packing (D-2/D-15, item E): a packed
-			 * fragment (len < BASE_BLOCK) lives in a block shared
-			 * with co-resident fragments owned by the session pack
-			 * allocator. Its sub-slot cannot be returned to the
-			 * whole-block freelist without corrupting co-residents,
-			 * so a packed block is NEVER freed (its superseded bytes
-			 * live in the eviction tail; the LiveMid pack block is
-			 * intentionally leaked, correctness over compaction —
-			 * store.rs:9473). Skip it here. */
-			if (len < (u32)SFS_BASE_BLOCK)
-				continue;
-			if (head_set && u64_in(head_set, head_n, a))
-				continue;   /* still referenced by the head */
-			err = extl_push(out, a, ev_round_up(len));
-			if (err)
-				return err;
-		}
-	}
-	return 0;
+	return a->has_content && b->has_content &&
+	       memcmp(a->id, b->id, sizeof(a->id)) == 0;
 }
 
-/* Chain cap, mirroring the frontier walk's hostile-chain bound. */
-#define SFS_EV_MAX_CHAIN 65536
+/* Which records stay. Versions only grow, so the records with one content lie
+ * in a row. */
+static void ch_choose(struct ch_rec *r, u32 n)
+{
+	u32 i = 0;
 
-int sfs_evict_compact_unit(const struct sfs_evict_chain_io *io,
-			   const u8 uuid[16], u64 head_addr, int pinned_tail,
-			   u64 *id_root, u64 *new_head)
+	r[0].keep = 1;
+	while (i < n) {
+		u32 end = i + 1, k;
+		u64 named;
+		int have;
+
+		if (!r[i].has_content) {
+			i++;
+			continue;
+		}
+		while (end < n && ch_same(&r[i], &r[end]))
+			end++;
+		/* The content is listed under the version of the oldest record
+		 * of the row: keep one that has it, and the newest. */
+		named = r[end - 1].state;
+		if (r[i].readable)
+			r[i].keep = 1;
+		have = r[i].keep && r[i].state == named;
+		for (k = i + 1; k < end && !have; k++) {
+			if (r[k].readable && r[k].state == named)
+				r[k].keep = have = 1;
+		}
+		i = end;
+	}
+}
+
+/* All of the chain, or only its head. */
+static int ch_load(const struct sfs_evict_chain_io *io, u64 head_addr,
+		   const struct sfs_record *head, int all, struct ch_rec **out,
+		   u32 *n)
+{
+	const struct sfs_cow_io *cow = io->cow;
+	struct ch_rec *v = NULL, *nv;
+	u32 cap = 0;
+	u64 addr = head_addr;
+	int err;
+
+	for (*n = 0; addr; (*n)++) {
+		struct sfs_record rec;
+
+		if (*n >= SFS_MAX_CHAIN) {
+			err = -EUCLEAN;
+			goto fail;
+		}
+		if (*n == cap) {
+			u32 ncap = cap ? cap * 2 : 16;
+
+			nv = sfs_zalloc((size_t)ncap * sizeof(*nv));
+			if (!nv) {
+				err = -ENOMEM;
+				goto fail;
+			}
+			if (v)
+				memcpy(nv, v, (size_t)*n * sizeof(*nv));
+			sfs_free(v);
+			v = nv;
+			cap = ncap;
+		}
+		v[*n].addr = addr;
+		err = sfs_record_load(cow->crypto, cow->read, cow->dev, addr, 1,
+				      &rec, &v[*n].env);
+		if (err)
+			goto fail;
+		err = ch_describe(io, &v[*n], &rec, head);
+		addr = all && rec.has_parent ? rec.parent : 0;
+		sfs_record_free(&rec);
+		if (err)
+			goto fail;
+		sfs_cond_resched();
+	}
+	*out = v;
+	return 0;
+fail:
+	sfs_free(v);
+	return err;
+}
+
+/*
+ * Whether dropped record `i` gives its metadata block back. Records that share
+ * one lie in a row (a change of the content keeps it, a change of the metadata
+ * makes another): it goes with the oldest of the row, if none of them stays.
+ */
+static int frees_meta(const struct ch_rec *r, u32 n, u32 i)
+{
+	u64 addr = r[i].meta_addr;
+	u32 k;
+
+	if (addr == 0 || (i + 1 < n && r[i + 1].meta_addr == addr))
+		return 0;
+	for (k = i + 1; k-- > 0 && r[k].meta_addr == addr;)
+		if (r[k].keep)
+			return 0;
+	return 1;
+}
+
+/* Drop the content of `rec` that no commit pins. */
+static int release_content(const struct sfs_cow_io *cow, struct sfs_record *rec,
+			   int *packed)
+{
+	int any = 0;
+	u32 i;
+
+	for (i = 0; i < rec->content.nfrags; i++) {
+		struct sfs_frag *f = &rec->content.frags[i];
+
+		if (sfs_frag_is_hole(f) || ev_pinned(&rec->content, i))
+			continue;
+		/* The block of a packed one is free with its last part; the
+		 * records tell whether it is. */
+		if (f->len < SFS_BASE_BLOCK)
+			*packed = 1;
+		cow->retire_block(cow->dev, f->addr, f->len);
+		f->addr = 0;
+		f->len = 0;
+		f->tag_len = 0;
+		any = 1;
+	}
+	return any;
+}
+
+/*
+ * Take the records out of the chain of `uuid` that nothing needs; with `packed`
+ * its content first (see sfs_evict_release_unit). *new_head = the head record,
+ * moved or not.
+ */
+static int compact_unit(const struct sfs_evict_chain_io *io, const u8 uuid[16],
+			u64 head_addr, int *packed, u64 *id_root, u64 *new_head)
 {
 	const struct sfs_cow_io *cow = io->cow;
 	struct sfs_record head;
-	u8 *raw = NULL, *plain = NULL;
-	u64 *head_set = NULL;
-	struct ev_extlist frees = { 0 };
-	u32 head_n = 0, depth, i;
-	u64 cur, new_addr = 0;
-	int err;
+	struct ch_rec *r = NULL;
+	u64 parent = 0;
+	u32 n = 0, i, dropped = 0;
+	int released, whole, err;
+	u8 val[8];
 
-	*new_head = 0;
-
-	err = sfs_cow_load_record(cow, head_addr, &head, &raw, &plain);
+	*new_head = head_addr;
+	err = sfs_cow_load_record(cow, head_addr, &head);
 	if (err)
 		return err;
-
-	/* Qualification (fail-closed: anything pinned/foreign keeps its chain).
-	 * SIGNED heads are eligible (WS10): the chain-compaction rewrite only
-	 * drops the parent link — EXCLUDED from signing_payload, like the
-	 * locations a defrag changes — so the author's signature is carried
-	 * verbatim and still verifies (Rust Preserve semantics,
-	 * store.rs:8321/:811). Strained heads stay excluded fail-closed. */
-	if (!head.has_parent || !head.content.present ||
-	    !head.has_content_suite || head.strains_count ||
-	    pinned_tail || ev_has_live_pins(&head.content)) {
-		err = 0;
+	released = packed && release_content(cow, &head, packed);
+	/* The strains share the older records, and commits name metadata in
+	 * them. */
+	whole = head.has_parent && !head.strains_count && !cow->has_commits;
+	if (!released && !whole)
 		goto out;
-	}
-
-	/* Head-referenced block set (content + meta), sorted for bsearch. */
-	{
-		u32 cap = head.content.nfrags +
-			  (head.meta.present ? head.meta.nfrags : 0);
-		u32 s;
-
-		head_set = ev_alloc((size_t)(cap ? cap : 1) * sizeof(u64));
-		if (!head_set) {
-			err = -ENOMEM;
-			goto out;
-		}
-		for (s = 0; s < 2; s++) {
-			const struct sfs_stream *st =
-				s ? &head.meta : &head.content;
-
-			if (!st->present)
-				continue;
-			for (i = 0; i < st->nfrags; i++) {
-				u64 a = sfs_le64(st->locations + (size_t)i * 12);
-
-				if (a)
-					head_set[head_n++] = a;
-			}
-		}
-		ev_sort(head_set, head_n, sizeof(u64), u64_cmp);
-	}
-
-	/* Walk the chain: every record envelope + every fragment block not
-	 * referenced by the head becomes a post-publish free. */
-	cur = head.parent;
-	for (depth = 0; cur != 0; depth++) {
-		struct sfs_record rec;
-		u8 *craw = NULL, *cplain = NULL;
-		u64 ext_len = 0;
-
-		if (depth >= SFS_EV_MAX_CHAIN) {
-			err = -EUCLEAN;
-			goto out;
-		}
-		err = ev_rec_extent(cow, cur, &ext_len);
-		if (err)
-			goto out;
-		err = extl_push(&frees, cur, ext_len);
-		if (err)
-			goto out;
-		err = sfs_cow_load_record(cow, cur, &rec, &craw, &cplain);
-		if (err)
-			goto out;
-		err = ev_collect_stream_blocks(&rec, &frees, head_set, head_n);
-		cur = rec.has_parent ? rec.parent : 0;
-		sfs_cow_buf_free(cplain);
-		sfs_cow_buf_free(craw);
-		if (err)
-			goto out;
-		ev_resched();
-	}
-
-	/* Rewrite the head VERBATIM as a parentless record (no VV bump — pure
-	 * chain severing, Rust-defrag M1 relocation semantics). */
-	err = sfs_cow_rewrite_record(cow, &head, NULL, &new_addr);
+	err = ch_load(io, head_addr, &head, whole, &r, &n);
 	if (err)
 		goto out;
-
-	/* The old head record becomes an orphan too. */
-	{
-		u64 ext_len = 0;
-
-		err = ev_rec_extent(cow, head_addr, &ext_len);
-		if (err)
-			goto out;
-		err = extl_push(&frees, head_addr, ext_len);
-		if (err)
-			goto out;
+	if (whole)
+		ch_choose(r, n);
+	else {
+		r[0].keep = 1;
+		parent = head.has_parent ? head.parent : 0;
 	}
+	for (i = 0; i < n; i++)
+		dropped += !r[i].keep;
+	if (!released && !dropped)
+		goto out;
 
-	/* Atomic repoint: id catalog → the parentless successor. */
-	{
-		u8 addrval[8];
+	/* The new chain, oldest record first: a record is written again when
+	 * the one below it changed. */
+	for (i = n; i-- > 0;) {
+		struct sfs_record older, *rec = &head;
+		u64 addr;
 
-		sfs_put64(addrval, new_addr);
-		err = sfs_catcow_put(io->cat, *id_root, uuid, SFS_UUID_LEN,
-				     addrval, 8, id_root);
+		if (!r[i].keep) {
+			cow->retire_block(cow->dev, r[i].addr,
+					  ev_round_up(r[i].env));
+			if (frees_meta(r, n, i))
+				cow->retire_block(cow->dev, r[i].meta_addr,
+						  r[i].meta_len);
+			continue;
+		}
+		if (i) {
+			rec = &older;
+			err = sfs_cow_load_record(cow, r[i].addr, rec);
+			if (err)
+				goto out;
+		}
+		if ((i ? !rec->strains_count : !released) &&
+		    (rec->has_parent ? rec->parent : 0) == parent) {
+			parent = r[i].addr;
+			if (i)
+				sfs_record_free(rec);
+			continue;
+		}
+		rec->has_parent = parent != 0;
+		rec->parent = parent;
+		rec->superseded = NULL;
+		rec->superseded_count = 0;
+		/* Those of an older record are resolved. They share the records
+		 * below it, which may be gone now. */
+		if (i)
+			rec->strains_count = 0;
+		err = sfs_cow_put_record(cow, rec, SFS_COW_PRESERVE, &addr);
+		if (i)
+			sfs_record_free(rec);
 		if (err)
 			goto out;
+		cow->retire_block(cow->dev, r[i].addr, ev_round_up(r[i].env));
+		parent = addr;
 	}
-
-	/* Hand the deduplicated frees to the post-publish sink. */
-	ev_sort(frees.v, frees.n, sizeof(*frees.v), ext_cmp);
-	for (i = 0; i < frees.n; i++) {
-		if (i && frees.v[i].addr == frees.v[i - 1].addr)
-			continue;   /* shared between chain records: once */
-		err = io->free_pend(io->ud, frees.v[i].addr, frees.v[i].len);
-		if (err)
-			goto out;
+	if (parent != head_addr) {
+		sfs_put64(val, parent);
+		err = sfs_catcow_put(io->cat, *id_root, uuid, SFS_UUID_LEN, val,
+				     8, id_root);
+		if (!err)
+			*new_head = parent;
 	}
-
-	*new_head = new_addr;
-	err = 0;
 out:
-	ev_free(frees.v);
-	ev_free(head_set);
-	sfs_cow_buf_free(plain);
-	sfs_cow_buf_free(raw);
+	sfs_free(r);
+	sfs_record_free(&head);
 	return err;
+}
+
+int sfs_evict_release_unit(const struct sfs_evict_chain_io *io,
+			   const u8 uuid[SFS_UUID_LEN], u64 *id_root,
+			   int *packed, u32 *units)
+{
+	u8 val[SFS_TRIE_MAX_VAL_LEN];
+	u64 head, new_head;
+	u32 vlen;
+	int err;
+
+	if (!io->cow->retire_block)
+		return -EINVAL;
+	err = sfs_trie_lookup(io->cat->dev, io->cat->read, io->cat->crypto,
+			      *id_root, uuid, SFS_UUID_LEN, val, &vlen);
+	if (!err && vlen != 8)
+		err = -EUCLEAN;
+	if (err)
+		return err;
+	head = sfs_le64(val);
+	err = compact_unit(io, uuid, head, packed, id_root, &new_head);
+	if (!err)
+		*units += new_head != head;
+	return err;
+}
+
+static int uuid_cmp(const void *a, const void *b)
+{
+	return memcmp(a, b, SFS_UUID_LEN);
+}
+
+int sfs_evict_compact(struct sfs_evict_chain_io *io, const struct sfs_evlist *l,
+		      u64 *id_root, u32 *units)
+{
+	u8 val[SFS_TRIE_MAX_VAL_LEN], *u;
+	u32 n = 0, i, vlen;
+	int err = 0;
+
+	*units = 0;
+	if (io->cow->has_commits || !io->cow->retire_block)
+		return 0;
+	for (i = 0; i < l->n; i++)
+		n += l->v[i].drop;
+	if (!n)
+		return 0;
+	u = sfs_alloc((size_t)n * SFS_UUID_LEN);
+	if (!u)
+		return -ENOMEM;
+	for (i = n = 0; i < l->n; i++)
+		if (l->v[i].drop)
+			memcpy(u + (size_t)n++ * SFS_UUID_LEN, l->v[i].uuid,
+			       SFS_UUID_LEN);
+	sfs_sort(u, n, SFS_UUID_LEN, uuid_cmp);
+	err = evindex_build(l, &io->kept);
+	for (i = 0; i < n && !err; i++) {
+		const u8 *uuid = u + (size_t)i * SFS_UUID_LEN;
+		u64 head, new_head;
+
+		if (i && memcmp(uuid, uuid - SFS_UUID_LEN, SFS_UUID_LEN) == 0)
+			continue;
+		err = sfs_trie_lookup(io->cat->dev, io->cat->read,
+				      io->cat->crypto, *id_root, uuid,
+				      SFS_UUID_LEN, val, &vlen);
+		if (err == -ENOENT) {
+			err = 0;
+			continue;
+		}
+		if (!err && vlen != 8)
+			err = -EUCLEAN;
+		if (err)
+			break;
+		head = sfs_le64(val);
+		err = compact_unit(io, uuid, head, NULL, id_root, &new_head);
+		if (err || new_head == head)
+			continue;
+		(*units)++;
+		if (io->moved)
+			err = io->moved(io->ud, uuid, new_head);
+		sfs_cond_resched();
+	}
+	sfs_free(io->kept.v);
+	io->kept.v = NULL;
+	io->kept.n = 0;
+	sfs_free(u);
+	return err;
+}
+
+/* ── The space of what was dropped ──────────────────────────────────────── */
+
+int sfs_evict_release(const struct sfs_evlist *l, u64 end,
+		      struct sfs_falloc *fa, void *dev,
+		      int (*write)(void *dev, u64 addr, const u8 *data,
+				   u64 len))
+{
+	u8 *blk = sfs_zalloc(SFS_BASE_BLOCK);
+	u64 low = end;
+	u32 i;
+	int err = 0;
+
+	if (!blk)
+		return -ENOMEM;
+	for (i = 0; i < l->n; i++)
+		if (!l->v[i].drop && l->v[i].addr < low)
+			low = l->v[i].addr;
+	memcpy(blk, SFS_TAIL_FREED, SFS_MAGIC_LEN);
+	for (i = 0; i < l->n && !err; i++) {
+		if (!l->v[i].drop)
+			continue;
+		err = write(dev, l->v[i].addr, blk, SFS_BASE_BLOCK);
+		sfs_cond_resched();
+	}
+	if (!err && low > fa->cap) {
+		memset(blk, 0, SFS_BASE_BLOCK);
+		err = write(dev, low - SFS_BASE_BLOCK, blk, SFS_BASE_BLOCK);
+	}
+	sfs_free(blk);
+	if (err)
+		return err;	/* nothing given back: the copies stay */
+
+	sfs_falloc_raise_cap(fa, low);
+	for (i = 0; i < l->n; i++) {
+		u64 len = ev_round_up(l->v[i].total);
+
+		if (!l->v[i].drop)
+			continue;
+		if (l->v[i].addr >= low)
+			sfs_falloc_free(fa, l->v[i].addr, len, SFS_FREG_TAIL);
+		sfs_falloc_note_freed(fa, l->v[i].addr, len);
+	}
+	return 0;
 }

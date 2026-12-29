@@ -41,7 +41,7 @@ fn make_container() -> (TempDir, std::path::PathBuf) {
 /// read `id_root` from the committed header, then zero the two-block pair.
 fn corrupt_id_catalog(path: &std::path::Path) {
     // ONE handle for header read + corruption write: the container lock
-    // (P8.7a) correctly rejects a second simultaneous open of the same file.
+    // correctly rejects a second simultaneous open of the same file.
     let mut backend = Backend::open(path).expect("open for corruption");
     let hdr = ContainerHeader::load(&backend, Some(&PHASE1_KEY)).expect("load header");
     let id_root = hdr.roots.id_root;

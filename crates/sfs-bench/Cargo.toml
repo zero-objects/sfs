@@ -6,10 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "sfs workload and observability CLI (Phase 4 / Task 3)"
+description = "sfs workload and observability CLI"
 
 [dependencies]
-sfs-core   = { path = "../sfs-core", version = "1.0.0-rc.1", package = "zero-sfs-core", features = ["stats"] }
+sfs-core   = { path = "../sfs-core", version = "=1.0.0-rc.3", package = "zero-sfs-core", features = ["stats"] }
 serde_json = "1"
 tempfile   = { workspace = true }
 

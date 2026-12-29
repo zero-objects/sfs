@@ -1,18 +1,19 @@
-//! Integration tests for Task 12: Commits + Lazy-CoW-Pinning + history/checkout.
+//! Integration tests: Commits + Lazy-CoW-Pinning + history/checkout.
 //!
 //! Levels:
 //! - Unit: Commit encode/decode roundtrip; CommitBitmap set/clear.
 //! - Wireup: commit([/a]) adds pin bitmap; write after commit clears the bit
 //!   and stamps the evicted block.
 //! - E2E: commit → checkout v1 == v1; read() == v2; history shows both versions;
-//!   commit is listable; drop+reopen → checkout(v1) still works.
+//!   commit is listed by `inspect::commits` (no path since rc.3); drop+reopen
+//!   → checkout(v1) still works.
 //! - E2E multi-fragment: 3-fragment file, only frag 0 overwritten after commit;
 //!   checkout(v1_ver) must mix the evicted frag-0 block with live frag-1/2 blocks.
 
 use sfs_core::commit::{Commit, COMMIT_MAGIC};
 use sfs_core::container::backend::BASE_BLOCK;
 use sfs_core::unit::{bitmap_clear_bit, bitmap_get_bit, bitmap_set_bit, StreamKind};
-use sfs_core::version::store::{Engine, EvictedBlock, EVICT_HEADER_SIZE, EVICT_MAGIC};
+use sfs_core::version::store::{evict_encoded_len, Engine, EvictedBlock, EVICT_HEADER_SIZE, EVICT_MAGIC};
 use tempfile::tempdir;
 
 // ── Unit: Commit encode/decode roundtrip ─────────────────────────────────────
@@ -20,7 +21,7 @@ use tempfile::tempdir;
 #[test]
 fn commit_encode_decode_roundtrip() {
     let c = Commit {
-        title: "Task 12 commit".to_string(),
+        title: "a commit".to_string(),
         message: "Lazy CoW pinning test".to_string(),
         commitish: [0xABu8; 16],
         parents: vec![[0x01u8; 16]],
@@ -28,6 +29,10 @@ fn commit_encode_decode_roundtrip() {
             ([0x10u8; 16], 3, 0),
             ([0x20u8; 16], 1, 2),
         ],
+        paths: vec![],
+        scope: None,
+        pinned_by: vec![],
+        states: vec![],
     };
     let encoded = c.encode();
     assert_eq!(&encoded[..8], &COMMIT_MAGIC, "must start with COMMIT_MAGIC");
@@ -156,13 +161,11 @@ fn write_after_commit_clears_bit_and_stamps_evicted() {
             // Layout: magic(8)+uuid(16)+frag(4)+length(4)+old_version(8)+commits_count(4)+timestamp(8) = 52 bytes
             let mut hdr = vec![0u8; EVICT_HEADER_SIZE];
             if b.read_at(addr, &mut hdr).is_ok() {
-                let commits_count =
-                    u32::from_le_bytes(hdr[40..44].try_into().unwrap()) as usize;
                 let byte_len = u32::from_le_bytes(hdr[28..32].try_into().unwrap()) as usize;
-                let enc_len = EVICT_HEADER_SIZE + commits_count * 16 + byte_len + 4;
+                let enc_len = evict_encoded_len(&hdr).expect("tail header").1;
                 let mut full = vec![0u8; enc_len];
                 if b.read_at(addr, &mut full).is_ok() {
-                    if let Ok(ev) = EvictedBlock::decode(&full, byte_len) {
+                    if let Ok(ev) = EvictedBlock::decode(&full, byte_len, sfs_core::version::store::alt_suites(sfs_core::crypto::CIPHER_AES256_GCM)) {
                         if ev.commits.contains(&commitish) {
                             found_stamped = true;
                             break;
@@ -210,7 +213,7 @@ fn e2e_commit_checkout_reconstructs_v1() {
     assert_eq!(checked_out, v1, "checkout at v1 version must return v1 content");
 }
 
-// ── E2E: commit is listable via list(".sfs/commits/") ────────────────────────
+// ── E2E: commit is listed by inspect::commits and has no path ───────
 
 #[test]
 fn commit_is_listable() {
@@ -222,20 +225,20 @@ fn commit_is_listable() {
     eng.write("/doc", 0, b"content for commit listing").expect("write");
 
     let commitish = eng.commit(&["/doc"], "listable commit", "").expect("commit");
-
-    // The commit unit must be listable under .sfs/commits/.
-    let commits = eng.list(".sfs/commits/").expect("list .sfs/commits/");
-    assert!(!commits.is_empty(), "commit list must not be empty");
-
     let hex: String = commitish.iter().map(|b| format!("{b:02x}")).collect();
-    let expected_path = format!(".sfs/commits/{hex}");
-    assert!(
-        commits.contains(&expected_path),
-        "commit path {expected_path} must be in list; got: {commits:?}"
-    );
+
+    // Listed from HEAD (the commit unit is found through its commitish).
+    let listed = sfs_core::inspect::commits(&eng).unwrap().items;
+    assert_eq!(listed.len(), 1, "one commit: {listed:?}");
+    assert_eq!(listed[0].commitish, hex);
+    assert_eq!(listed[0].title, "listable commit");
+    assert_eq!(eng.commit_head().unwrap(), Some(commitish));
+
+    // No path: neither `.sfs/commits/<hex>` nor `.sfs/COMMIT_HEAD` exist.
+    assert!(eng.list(".sfs/").expect("list .sfs/").is_empty(), "no .sfs/ paths");
 }
 
-// ── D-19 (item M): sequential commits form a parent DAG ──────────────────────
+// ── D-19: sequential commits form a parent DAG ───────────────────────────────
 
 #[test]
 fn second_commit_references_first_as_parent() {
@@ -254,9 +257,7 @@ fn second_commit_references_first_as_parent() {
 
     // Read the first commit unit → it is a DAG root (no parents).
     let read_commit = |eng: &Engine, commitish: [u8; 16]| -> Commit {
-        let hex: String = commitish.iter().map(|b| format!("{b:02x}")).collect();
-        let bytes = eng.read(&format!(".sfs/commits/{hex}")).expect("read commit unit");
-        Commit::decode(&bytes).expect("decode commit")
+        eng.load_commit(commitish).expect("load commit")
     };
 
     let commit1 = read_commit(&eng, c1);
@@ -277,7 +278,7 @@ fn second_commit_references_first_as_parent() {
     assert_eq!(commit3.parents, vec![c2], "third commit chains onto the second");
 }
 
-// ── D-19 (item M): the commit DAG parent survives reopen ─────────────────────
+// ── D-19: the commit DAG parent survives reopen ──────────────────────────────
 
 #[test]
 fn commit_dag_parent_survives_reopen() {
@@ -296,9 +297,7 @@ fn commit_dag_parent_survives_reopen() {
     eng.write("/a", 0, b"v2").expect("write v2");
     let c2 = eng.commit(&["/a"], "second", "").expect("commit 2");
 
-    let hex: String = c2.iter().map(|b| format!("{b:02x}")).collect();
-    let bytes = eng.read(&format!(".sfs/commits/{hex}")).expect("read commit 2");
-    let commit2 = Commit::decode(&bytes).expect("decode");
+    let commit2 = eng.load_commit(c2).expect("load commit 2");
     assert_eq!(
         commit2.parents,
         vec![c1],
@@ -491,12 +490,15 @@ fn checkout_zero_fills_sparse_holes_aead() {
     let v1_payload = b"AAAA";
     eng.write("/h", 0, v1_payload).expect("write v1");
 
-    // Record v1 content version via unit_summary (works with any cipher).
-    let v1_ver = eng.unit_summary("/h").unwrap().version;
-
-    // Extend to 3 fragments → fragments 1 and 2 become HOLE fragments.
+    // Extend to 3 fragments → fragment 1 becomes a HOLE fragment.
     let logical_size = 3 * FRAGSIZE as u64;
     eng.extend("/h", logical_size).expect("extend to 3 frags");
+
+    // Record the v1 content version via unit_summary (works with any cipher).
+    // Taken after the extend: since rc.3 an extend seals the new last
+    // fragment under a fresh version, so the content version changes with the
+    // size (the version before the extend names the 4-byte state).
+    let v1_ver = eng.unit_summary("/h").unwrap().version;
 
     // Commit at v1 (pins all 3 fragments including holes).
     eng.commit(&["/h"], "v1 commit with holes", "").expect("commit");
@@ -540,6 +542,11 @@ fn checkout_zero_fills_sparse_holes_cipher_none() {
     let v1_payload = b"AAAA";
     eng.write("/h", 0, v1_payload).expect("write v1");
 
+    let logical_size = 3 * FRAGSIZE as u64;
+    eng.extend("/h", logical_size).expect("extend to 3 frags");
+
+    // The content version after the extend (it seals the new last fragment
+    // under a fresh version since rc.3): the highest dot of the unit map.
     let v1_ver = {
         let head = eng.head_record_addr("/h").unwrap();
         // GCM-sealed record (Security-Fix #5) — decode via the cipher-aware reader.
@@ -547,11 +554,10 @@ fn checkout_zero_fills_sparse_holes_cipher_none() {
         rec.streams[StreamKind::Content as usize]
             .as_ref()
             .unwrap()
-            .unit_map[0]
+            .versions()
+            .max()
+            .unwrap()
     };
-
-    let logical_size = 3 * FRAGSIZE as u64;
-    eng.extend("/h", logical_size).expect("extend to 3 frags");
 
     eng.commit(&["/h"], "v1 commit with holes (none)", "").expect("commit");
     eng.write("/h", 0, b"BBBB").expect("write v2");

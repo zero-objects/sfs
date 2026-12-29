@@ -1,11 +1,11 @@
-//! Serde-free wire (de)framing helpers for the T7a HTTPS transport.
+//! Serde-free wire (de)framing helpers for the HTTPS transport.
 //!
 //! **No serde / serde_json anywhere on the wire.**  Every byte that crosses the
 //! network is encoded with the hand-rolled primitives in this module, reusing the
 //! existing compact encodings already present in the codebase:
 //!
-//! - `VersionVector` → [`VersionVector::to_bytes`]/[`from_bytes`] (sfs-core).
-//! - `Uuid` = 16 raw bytes ([`uuid_to_bytes`] / [`uuid_from_hex`]).
+//! - `VersionVector` → [`VersionVector::to_bytes`]/`from_bytes` (sfs-core).
+//! - `Uuid` = 16 raw bytes (`uuid_to_bytes` / [`uuid_from_hex`]).
 //! - `frag` = `u32` little-endian; `version` = `u64` little-endian.
 //! - ciphertext / record blobs = raw byte bodies (no framing).
 //! - lists = length-prefix framing: `u32 count`, then per item `u32 len` + bytes.
@@ -13,13 +13,17 @@
 //! Small scalar fields (uuid, frag, version) ride in the URL path as hex; version
 //! vectors ride in the `X-Sfs-VV` header as hex of `vv.to_bytes()`.
 
-use sfs_sync::{Uuid, VersionVector};
+use sfs_sync::{SyncError, Uuid, VersionVector};
 
 /// The HSTS header value applied to **every** server response.
 pub const HSTS_VALUE: &str = "max-age=63072000; includeSubDomains";
 
 /// The header carrying a hex-encoded `VersionVector::to_bytes()` payload.
 pub const HEADER_VV: &str = "x-sfs-vv";
+
+/// The header carrying the hex-encoded 16-byte ring id on a ring read
+/// (SaaS peering, F-A5); a ring with another id answers 410.
+pub const HEADER_RING_ID: &str = "x-sfs-ring-id";
 
 /// Encode a [`Uuid`] (`[u8; 16]`) as a lowercase hex string for URL paths.
 pub fn uuid_to_hex(uuid: &Uuid) -> String {
@@ -50,6 +54,13 @@ pub fn vv_from_hex(s: &str) -> Option<VersionVector> {
 
 // ── Length-prefix list framing ──────────────────────────────────────────────
 
+/// An empty list for `count` items of at least `item` bytes each, read from a
+/// body of `len` bytes: with space for no more than the body can hold.  The
+/// count is a number the other side sent; four bytes asked for gigabytes.
+fn with_room<T>(count: usize, len: usize, item: usize) -> Vec<T> {
+    Vec::with_capacity(count.min(len / item))
+}
+
 /// Frame a list of byte slices: `u32 count` then for each item `u32 len` + bytes.
 pub fn frame_blobs(items: &[Vec<u8>]) -> Vec<u8> {
     let total: usize = 4 + items.iter().map(|b| 4 + b.len()).sum::<usize>();
@@ -67,7 +78,7 @@ pub fn frame_blobs(items: &[Vec<u8>]) -> Vec<u8> {
 pub fn parse_blobs(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut off = 0usize;
     let count = read_u32(buf, &mut off)? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = with_room(count, buf.len(), 4);
     for _ in 0..count {
         let len = read_u32(buf, &mut off)? as usize;
         let end = off.checked_add(len)?;
@@ -97,7 +108,7 @@ pub fn frame_uuids(uuids: &[Uuid]) -> Vec<u8> {
 pub fn parse_uuids(buf: &[u8]) -> Option<Vec<Uuid>> {
     let mut off = 0usize;
     let count = read_u32(buf, &mut off)? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = with_room(count, buf.len(), 16);
     for _ in 0..count {
         let end = off.checked_add(16)?;
         if end > buf.len() {
@@ -132,7 +143,7 @@ pub fn frame_units(units: &[(Uuid, VersionVector)]) -> Vec<u8> {
 pub fn parse_units(buf: &[u8]) -> Option<Vec<(Uuid, VersionVector)>> {
     let mut off = 0usize;
     let count = read_u32(buf, &mut off)? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = with_room(count, buf.len(), 20);
     for _ in 0..count {
         let uend = off.checked_add(16)?;
         if uend > buf.len() {
@@ -456,7 +467,7 @@ pub fn frame_caps_list(entries: &[(String, Vec<RankedCap>)]) -> Vec<u8> {
 pub fn parse_caps_list(buf: &[u8]) -> Option<Vec<(String, Vec<RankedCap>)>> {
     let mut off = 0usize;
     let count = read_u32(buf, &mut off)? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = with_room(count, buf.len(), 8);
     for _ in 0..count {
         let peer_id = String::from_utf8(read_lp(buf, &mut off)?).ok()?;
         let caps_bytes = read_lp(buf, &mut off)?;
@@ -543,7 +554,7 @@ pub fn frame_block_puts(blocks: &[(Uuid, u32, u64, Vec<u8>)]) -> Vec<u8> {
 pub fn parse_block_puts(buf: &[u8]) -> Option<Vec<(Uuid, u32, u64, Vec<u8>)>> {
     let mut off = 0usize;
     let count = read_u32(buf, &mut off)? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = with_room(count, buf.len(), 32);
     for _ in 0..count {
         let uuid = read_uuid(buf, &mut off)?;
         let frag = read_u32(buf, &mut off)?;
@@ -579,7 +590,7 @@ pub fn frame_block_keys(keys: &[(Uuid, u32, u64)]) -> Vec<u8> {
 pub fn parse_block_keys(buf: &[u8]) -> Option<Vec<(Uuid, u32, u64)>> {
     let mut off = 0usize;
     let count = read_u32(buf, &mut off)? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = with_room(count, buf.len(), 28);
     for _ in 0..count {
         let uuid = read_uuid(buf, &mut off)?;
         let frag = read_u32(buf, &mut off)?;
@@ -592,9 +603,97 @@ pub fn parse_block_keys(buf: &[u8]) -> Option<Vec<(Uuid, u32, u64)>> {
     Some(out)
 }
 
+// ── Refusal of a pushed record or block ─────────────────────────────────────
+
+/// Upper bound of a [`frame_refusal`] body in bytes.
+pub const REFUSAL_MAX: usize = 1 + 16 + 4 + 8;
+
+const REFUSAL_KEY_UNAVAILABLE: u8 = 1;
+const REFUSAL_RECORD_REJECTED: u8 = 2;
+const REFUSAL_BLOCK_REJECTED: u8 = 3;
+const REFUSAL_BLOCK_UNREADABLE: u8 = 4;
+
+/// The body of a `403` or `409` on a record or block route: which item the
+/// receiving side refused and why, so the pushing replica reports it and goes
+/// on with the others (rule 5 of the format consolidation v14).  A code byte,
+/// then:
+///
+/// - 1, no key for the item's epoch: `key_epoch u64 LE | current u64 LE`;
+/// - 2, record rejected: `uuid(16)`;
+/// - 3, block does not match its MAC, 4, block does not open:
+///   `uuid(16) | frag u32 LE | version u64 LE`.
+///
+/// `None` for an error that names no such item.
+pub fn frame_refusal(e: &SyncError) -> Option<Vec<u8>> {
+    let block = |code: u8, uuid: &Uuid, frag: u32, version: u64| {
+        let mut out = vec![code];
+        out.extend_from_slice(uuid);
+        out.extend_from_slice(&frag.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
+        out
+    };
+    Some(match e {
+        SyncError::KeyUnavailable { key_epoch, current } => {
+            let mut out = vec![REFUSAL_KEY_UNAVAILABLE];
+            out.extend_from_slice(&key_epoch.to_le_bytes());
+            out.extend_from_slice(&current.to_le_bytes());
+            out
+        }
+        SyncError::RecordRejected(uuid) => {
+            let mut out = vec![REFUSAL_RECORD_REJECTED];
+            out.extend_from_slice(uuid);
+            out
+        }
+        SyncError::BlockRejected { uuid, frag, version } => block(REFUSAL_BLOCK_REJECTED, uuid, *frag, *version),
+        SyncError::BlockUnreadable { uuid, frag, version } => block(REFUSAL_BLOCK_UNREADABLE, uuid, *frag, *version),
+        _ => return None,
+    })
+}
+
+/// Parse a [`frame_refusal`] body; `None` for an unknown code or a wrong
+/// length.
+pub fn parse_refusal(buf: &[u8]) -> Option<SyncError> {
+    let (&code, rest) = buf.split_first()?;
+    let mut off = 0usize;
+    let e = match code {
+        REFUSAL_KEY_UNAVAILABLE => SyncError::KeyUnavailable {
+            key_epoch: read_u64(rest, &mut off)?,
+            current: read_u64(rest, &mut off)?,
+        },
+        REFUSAL_RECORD_REJECTED => SyncError::RecordRejected(read_uuid(rest, &mut off)?),
+        REFUSAL_BLOCK_REJECTED | REFUSAL_BLOCK_UNREADABLE => {
+            let uuid = read_uuid(rest, &mut off)?;
+            let frag = read_u32(rest, &mut off)?;
+            let version = read_u64(rest, &mut off)?;
+            if code == REFUSAL_BLOCK_REJECTED {
+                SyncError::BlockRejected { uuid, frag, version }
+            } else {
+                SyncError::BlockUnreadable { uuid, frag, version }
+            }
+        }
+        _ => return None,
+    };
+    (off == rest.len()).then_some(e)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A count alone reserves nothing: the parsers refuse a body that is
+    /// shorter than it says, without space for the items it does not have.
+    #[test]
+    fn a_count_without_items_takes_no_memory() {
+        assert_eq!(with_room::<Uuid>(u32::MAX as usize, 4, 16).capacity(), 0);
+        assert_eq!(with_room::<Uuid>(u32::MAX as usize, 4 + 3 * 16, 16).capacity(), 3);
+        let body = u32::MAX.to_le_bytes();
+        assert!(parse_blobs(&body).is_none());
+        assert!(parse_uuids(&body).is_none());
+        assert!(parse_units(&body).is_none());
+        assert!(parse_caps_list(&body).is_none());
+        assert!(parse_block_puts(&body).is_none());
+        assert!(parse_block_keys(&body).is_none());
+    }
 
     #[test]
     fn blobs_roundtrip() {
@@ -618,6 +717,34 @@ mod tests {
         assert_eq!(parse_block_keys(&frame_block_keys(&keys)).unwrap(), keys);
     }
 
+    /// Every refusal keeps its cause and item; the byte layout is fixed.
+    #[test]
+    fn refusal_roundtrip_and_layout() {
+        let uuid = [7u8; 16];
+        let all = [
+            SyncError::KeyUnavailable { key_epoch: 3, current: 2 },
+            SyncError::RecordRejected(uuid),
+            SyncError::BlockRejected { uuid, frag: 5, version: 65537 },
+            SyncError::BlockUnreadable { uuid, frag: u32::MAX, version: u64::MAX },
+        ];
+        for e in &all {
+            let b = frame_refusal(e).expect("a refusal");
+            assert!(b.len() <= REFUSAL_MAX, "{e:?}");
+            assert_eq!(format!("{:?}", parse_refusal(&b).unwrap()), format!("{e:?}"));
+            assert!(parse_refusal(&b[..b.len() - 1]).is_none(), "{e:?} cut");
+            assert!(parse_refusal(&[&b[..], &[0]].concat()).is_none(), "{e:?} with a trailing byte");
+        }
+        let mut want = vec![3u8];
+        want.extend_from_slice(&uuid);
+        want.extend_from_slice(&5u32.to_le_bytes());
+        want.extend_from_slice(&65537u64.to_le_bytes());
+        assert_eq!(frame_refusal(&all[2]).unwrap(), want);
+        assert!(parse_refusal(&[]).is_none());
+        assert!(parse_refusal(&[9, 0, 0]).is_none());
+        assert!(frame_refusal(&SyncError::NotFound).is_none());
+        assert!(frame_refusal(&SyncError::Io("disk".into())).is_none());
+    }
+
     #[test]
     fn truncated_block_batch_rejected() {
         // A count claiming one item but no bytes following must be rejected.
@@ -634,8 +761,8 @@ mod tests {
     #[test]
     fn units_roundtrip() {
         let mut vv = VersionVector::new();
-        vv.bump(1);
-        vv.bump(2);
+        vv.bump(1).unwrap();
+        vv.bump(2).unwrap();
         let units = vec![([7u8; 16], vv.clone()), ([8u8; 16], VersionVector::new())];
         assert_eq!(parse_units(&frame_units(&units)).unwrap(), units);
     }
@@ -656,7 +783,7 @@ mod tests {
     #[test]
     fn vv_header_roundtrip() {
         let mut vv = VersionVector::new();
-        vv.bump(5);
+        vv.bump(5).unwrap();
         assert_eq!(vv_from_hex(&vv_to_hex(&vv)).unwrap(), vv);
     }
 

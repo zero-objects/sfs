@@ -1,4 +1,4 @@
-//! Coherence tests for the path→uuid resolve cache (Phase 4 / Task 7).
+//! Coherence tests for the path→uuid resolve cache.
 //!
 //! These tests exercise the correctness guarantee of [`Engine::uuid_for_path`]:
 //! the in-memory cache MUST NOT return stale UUIDs after any mutation that

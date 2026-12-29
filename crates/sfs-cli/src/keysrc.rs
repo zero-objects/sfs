@@ -1,7 +1,7 @@
 //! Root-key acquisition for the OS-integration tools (`mkfs.sfs`, `fsck.sfs`,
 //! `mount.sfs`, `sfsd`).
 //!
-//! This mirrors [`sfs_mount::keying`] **byte-for-byte** on purpose: the salt
+//! This mirrors `sfs_mount::keying` **byte-for-byte** on purpose: the salt
 //! handling (embedded in the v12 container header, D8c) and the Argon2id
 //! derivation ([`sfs_core::crypto::derive_root_key`]) are identical, so a
 //! container created or mounted with `--password` through the kernel path

@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         println!("Cipher    : {}", ci.cipher);
         println!("Format    : v{}", ci.format_version);
         println!("Commit seq: {}", ci.commit_seq);
-        println!("Units     : {}", ci.unit_count);
+        println!("Units     : {}", ci.unit_count.map_or_else(|| "unreadable".to_string(), |n| n.to_string()));
         println!("Sign mode : {}", ci.sign_mode);
         if let Some(fp) = &ci.signer_fingerprint {
             println!("Signer fpr: {fp}");
@@ -54,6 +54,10 @@ fn main() -> ExitCode {
         println!("  live    : {} bytes", sp.live_bytes);
         println!("  free    : {} bytes", sp.free_bytes);
         println!("  evicted : {} bytes", sp.evicted_bytes);
+    }
+    if ci.unit_count.is_none() {
+        eprintln!("sfs-info: the key catalog does not read; see fsck.sfs");
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }

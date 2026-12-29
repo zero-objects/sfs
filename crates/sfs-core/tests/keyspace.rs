@@ -1,10 +1,10 @@
-//! Task 11 — Keyspace-API (D-13): create / mkdir / list / rename / remove.
+//! Keyspace-API (D-13): create / mkdir / list / rename / remove.
 //!
 //! Test levels:
 //!   Unit:   inline in catalog/trie.rs (var-length keys, prefix-key, scan).
 //!   Wireup: here — list/rename/remove over the real Engine; CoW atomicity.
 //!   E2E:    here — create/write/rename/read-through-new-path, drop+reopen.
-//!   E2E deferred: FUSE `ls` mount surface is Phase 2 (no stub).
+//!   The mount surface is tested in `sfs-mount`.
 
 use sfs_core::version::store::Engine;
 use tempfile::TempDir;
@@ -21,7 +21,7 @@ fn wireup_list_prefix_sorted_recursive() {
     let mut eng = new_engine(&dir, "list.sfs");
 
     eng.create_unit("/foo/b").expect("foo/b");
-    eng.create_unit("/foo/a").expect("foo/a");
+    eng.mkdir("/foo/a").expect("foo/a");
     eng.create_unit("/foo/a/deep").expect("foo/a/deep");
     eng.create_unit("/bar").expect("bar");
 
@@ -37,12 +37,13 @@ fn wireup_list_prefix_sorted_recursive() {
         "list must be sorted + recursive, descendants only"
     );
 
-    // list("/") sees everything.
+    // list("/") sees everything, the directory created for the paths too.
     let all = eng.list("/").expect("list /");
     assert_eq!(
         all,
         vec![
             "/bar".to_string(),
+            "/foo".to_string(),
             "/foo/a".to_string(),
             "/foo/a/deep".to_string(),
             "/foo/b".to_string(),
@@ -165,7 +166,7 @@ fn e2e_rename_follows_history_and_survives_reopen() {
 
     {
         let mut eng = Engine::create(&path).expect("create");
-        eng.create_unit("/a").expect("/a");
+        eng.mkdir("/a").expect("/a");
         eng.create_unit("/a/b").expect("/a/b");
         eng.create_unit("/c").expect("/c");
         eng.write("/a/b", 0, &content).expect("write /a/b");
@@ -220,11 +221,8 @@ fn e2e_distinct_paths_no_crosstalk() {
     assert_eq!(eng.read_at("/two", 0, 64).expect("r2"), b"BBBBBB");
 }
 
-// ── E2E deferred: FUSE mount-surface `ls` is Phase 2 (no stub here). ─────────────
-
 // ═══════════════════════════════════════════════════════════════════════════════
-// Phase 2 / Task 1: one-level list_dir tests (D2-4)
-// E2E deferred → FUSE readdir (Phase 2 Task 4)
+// One-level list_dir tests (D2-4)
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use sfs_core::version::store::DirEntry;
@@ -239,11 +237,6 @@ fn dir_entry_with_uuid(name: &str, uuid: sfs_core::catalog::trie::Uuid) -> DirEn
     DirEntry { name: name.to_string(), is_dir: true, uuid: Some(uuid) }
 }
 
-/// Helper: build a DirEntry for an intermediate (pure prefix) directory.
-fn intermediate_dir(name: &str) -> DirEntry {
-    DirEntry { name: name.to_string(), is_dir: true, uuid: None }
-}
-
 // ── Wireup: list_dir returns immediate children only ──────────────────────────
 
 #[test]
@@ -253,23 +246,24 @@ fn wireup_list_dir_immediate_children() {
 
     // Create a file directly under /a
     let uuid_b = eng.create_unit("/a/b").expect("/a/b");
-    // Create a deeper path to create an intermediate /a/c
+    // Create a deeper path: /a and /a/c become directories
     eng.create_unit("/a/c/d").expect("/a/c/d");
     // Create a meta-only dir /a/empty
     let uuid_empty = eng.mkdir("/a/empty").expect("/a/empty");
     // Create a top-level file /e
     let uuid_e = eng.create_unit("/e").expect("/e");
-    // Create a top-level unit /a (as a file)
-    let uuid_a = eng.create_unit("/a").expect("/a");
+    let uuid_a = eng.uuid_for_path("/a").expect("/a");
+    let uuid_c = eng.uuid_for_path("/a/c").expect("/a/c");
+    assert!(eng.create_unit("/a").is_err(), "no file under the name of a directory");
 
     // list_dir("/a/") → immediate children of /a
     let result = eng.list_dir("/a/").expect("list_dir /a/");
-    // Expected: b (file), c (intermediate dir), empty (meta-only dir), sorted
+    // Expected: b (file), c (created dir), empty (meta-only dir), sorted
     assert_eq!(
         result,
         vec![
             file_entry("b", uuid_b),
-            intermediate_dir("c"),
+            dir_entry_with_uuid("c", uuid_c),
             dir_entry_with_uuid("empty", uuid_empty),
         ],
         "list_dir(/a/) must return immediate children: b(file), c(dir), empty(dir)"
@@ -277,13 +271,10 @@ fn wireup_list_dir_immediate_children() {
 
     // list_dir("/") → immediate children of root
     let result_root = eng.list_dir("/").expect("list_dir /");
-    // Expected: a (file — has content stream, even though /a/b, /a/c/d exist
-    //   meaning 'a' also appears as intermediate dir → is_dir=true wins)
-    // Actually /a has deeper descendants → is_dir=true, uuid=Some(uuid_a)
     assert_eq!(
         result_root,
         vec![
-            DirEntry { name: "a".to_string(), is_dir: true, uuid: Some(uuid_a) },
+            dir_entry_with_uuid("a", uuid_a),
             file_entry("e", uuid_e),
         ],
         "list_dir(/) must return a(dir, has deeper children) and e(file)"
@@ -341,65 +332,62 @@ fn wireup_list_dir_mkdir_appears_as_dir() {
     );
 }
 
-// ── Wireup: list_dir correctly handles mixed leaf+dir at same segment name ────
+// ── Wireup: a name is a file or a directory ───────────────────────────────────
 
+/// Nothing is created below a file.
 #[test]
-fn wireup_list_dir_segment_with_leaf_and_deeper() {
-    // /a is a registered file AND /a/b exists → /a segment is_dir=true because
-    // it has deeper descendants; uuid=Some(uuid_a) because /a is registered.
+fn wireup_nothing_is_created_below_a_file() {
     let dir = TempDir::new().expect("tempdir");
     let mut eng = new_engine(&dir, "listdir_mixed.sfs");
 
     let uuid_a = eng.create_unit("/a").expect("/a");
-    eng.create_unit("/a/b").expect("/a/b");
+    assert!(eng.create_unit("/a/b").is_err());
+    assert!(eng.mkdir("/a/b/c").is_err());
 
-    let result = eng.list_dir("/").expect("list_dir /");
-    assert_eq!(result.len(), 1, "only one entry for 'a'");
-    assert_eq!(result[0].name, "a");
-    assert!(result[0].is_dir, "a has deeper descendants → is_dir=true");
-    assert_eq!(result[0].uuid, Some(uuid_a), "uuid must be set (a is registered)");
+    assert_eq!(eng.list_dir("/").expect("list_dir /"), vec![file_entry("a", uuid_a)]);
+    assert_eq!(eng.list("/").expect("list /"), vec!["/a".to_string()]);
 }
 
 // ── Wireup: list_dir returns correct is_dir for mixed dir/file siblings ──────
 
 #[test]
 fn wireup_list_dir_mixed_siblings() {
-    // /a/b/d exists → /a/b is an intermediate dir (no direct registration).
+    // /a/b/d exists → /a/b is a directory, created for the path.
     // /a/c is a plain file leaf registered directly.
-    // list_dir("/a/") must return both: b(is_dir=true, uuid=None) and
-    // c(is_dir=false, uuid=Some(uuid_c)) — the critical mixed-sibling case.
+    // list_dir("/a/") must return both: b(is_dir=true) and c(is_dir=false).
     let dir = TempDir::new().expect("tempdir");
     let mut eng = new_engine(&dir, "listdir_mixed_siblings.sfs");
 
     eng.create_unit("/a/b/d").expect("/a/b/d");
     let uuid_c = eng.create_unit("/a/c").expect("/a/c");
+    let uuid_b = eng.uuid_for_path("/a/b").expect("/a/b");
 
     let result = eng.list_dir("/a/").expect("list_dir /a/");
     assert_eq!(
         result,
         vec![
-            intermediate_dir("b"),
+            dir_entry_with_uuid("b", uuid_b),
             file_entry("c", uuid_c),
         ],
-        "b is intermediate dir (is_dir=true, uuid=None); c is plain file (is_dir=false, uuid=Some)"
+        "b is a directory, c a plain file"
     );
 }
 
-// ── P8.7c: rename_prefix (directory move, D-13 O(n)) ─────────────────────────
+// ── rename_prefix (directory move, D-13 O(n)) ────────────────────────────────
 
 #[test]
 fn rename_prefix_moves_subtree_atomically() {
     let dir = TempDir::new().expect("tempdir");
     let mut eng = new_engine(&dir, "prefix_rename.sfs");
 
-    eng.create_unit("/a").expect("a");
+    eng.mkdir("/a").expect("a");
     eng.create_unit("/a/x").expect("a/x");
     eng.create_unit("/a/deep/y").expect("a/deep/y");
     eng.create_unit("/ab").expect("ab (prefix trap)");
     eng.write("/a/x", 0, b"content-x").expect("write");
 
     let moved = eng.rename_prefix("/a", "/z").expect("rename_prefix");
-    assert_eq!(moved, 3, "exactly /a, /a/x, /a/deep/y move");
+    assert_eq!(moved, 4, "exactly /a, /a/x, /a/deep, /a/deep/y move");
 
     // New namespace resolves; content follows the uuid.
     assert_eq!(eng.read("/z/x").expect("read moved"), b"content-x");
@@ -446,4 +434,75 @@ fn rename_prefix_validations_fail_closed() {
     assert!(eng.rename_prefix("/a", "/t2").is_err());
     // Nothing was mutated by the failed attempts.
     assert!(eng.uuid_for_path("/a/x").is_ok());
+}
+
+/// A directory sfs created for a path keeps its unit when it is renamed.  A
+/// new entry under the old path gets another directory: before, it took the
+/// renamed one for a removed one, and that got the old name again.
+#[test]
+fn a_new_entry_under_the_old_path_of_a_renamed_directory() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("renamed_dir.sfs");
+    let mut eng = Engine::create(&path).expect("create");
+    eng.create_unit("/t/one").expect("/t/one");
+    let first = eng.uuid_for_path("/t").expect("/t");
+
+    let mut dirs = vec![first];
+    for (to, file) in [("/v", "/t/two"), ("/w", "/t/three")] {
+        eng.rename_prefix("/t", to).expect("rename_prefix");
+        eng.create_unit(file).expect("create under the old path");
+        let t = eng.uuid_for_path("/t").expect("/t");
+        assert!(!dirs.contains(&t), "another directory");
+        dirs.push(t);
+    }
+
+    let check = |eng: &Engine, when: &str| {
+        for (p, u) in ["/v", "/w", "/t"].iter().zip(&dirs) {
+            assert_eq!(eng.uuid_for_path(p).unwrap(), *u, "{when}: {p}");
+            let names = eng.binding_of(*u).unwrap().unwrap().names;
+            assert_eq!(names.len(), 1, "{when}: {p}");
+            assert_eq!(names[0].name, p.as_bytes()[1..], "{when}: the record of {p} has its name");
+        }
+        assert_eq!(eng.list("/").unwrap(), ["/t", "/t/three", "/v", "/v/one", "/w", "/w/two"], "{when}");
+    };
+    check(&eng, "in the session");
+    drop(eng);
+    let mut eng = Engine::open(&path).expect("reopen");
+    check(&eng, "reopened");
+
+    // A removed one comes back as the same unit.
+    eng.remove("/t/three").unwrap();
+    eng.remove("/t").unwrap();
+    eng.create_unit("/t/four").unwrap();
+    assert_eq!(eng.uuid_for_path("/t").unwrap(), dirs[2]);
+}
+
+/// `list_files` is `list` without the directories: made with an entry, made
+/// empty, left empty, and with a name that sorts between one and its entries.
+/// An entry of a commit is told by its uuid, also after a rename.
+#[test]
+fn list_files_leaves_out_directories() {
+    let dir = TempDir::new().unwrap();
+    let mut e = new_engine(&dir, "files.sfs");
+    for f in ["/a", "/d/x", "/d/sub/y", "/d b", "/gone/z", ".sfs/peers/7"] {
+        e.create_unit(f).unwrap();
+    }
+    e.write("/d/x", 0, b"x").unwrap();
+    e.mkdir("/empty").unwrap();
+    e.remove("/gone/z").unwrap();
+    assert_eq!(e.list("/").unwrap(), ["/a", "/d", "/d b", "/d/sub", "/d/sub/y", "/d/x", "/empty", "/gone"]);
+    assert_eq!(e.list_files("/").unwrap(), ["/a", "/d b", "/d/sub/y", "/d/x"]);
+    assert_eq!(e.list_files("/d/").unwrap(), ["/d/sub/y", "/d/x"]);
+    assert_eq!(e.list_files("/empty").unwrap(), Vec::<String>::new());
+    let commit = e.commit_scope(&["/"], "one", "").unwrap().unwrap();
+    e.rename("/d/x", "/moved").unwrap();
+    let mut files: Vec<String> = Vec::new();
+    for entry in e.commit_entries(commit).unwrap() {
+        if !e.is_dir_unit(&entry.uuid).unwrap() {
+            files.push(entry.path.unwrap());
+        }
+    }
+    files.sort();
+    assert_eq!(files, ["/a", "/d b", "/d/sub/y", "/d/x"]);
+    assert!(e.is_dir_unit(&[9; 16]).is_err());
 }

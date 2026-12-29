@@ -1,0 +1,17 @@
+# Writes tests/fixtures/v13.sfs with the sources of commit 6451507 (format v13
+# as it was before the key ring: header body 215 bytes, no key ring).
+# The path dependency points at a copy of that commit, which only the generator
+# uses:
+#   mkdir -p /tmp/v13-src && git archive 6451507 Cargo.toml Cargo.lock crates | tar -x -C /tmp/v13-src
+#   cargo run --manifest-path crates/sfs-core/tests/fixtures/gen_v13/Cargo.toml
+# Not part of the workspace.
+[package]
+name = "gen_v13"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sfs-core = { package = "zero-sfs-core", path = "/tmp/v13-src/crates/sfs-core" }
+
+[workspace]

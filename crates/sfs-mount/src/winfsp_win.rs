@@ -16,13 +16,13 @@
 //! # Bridging winfsp (path-based) to FsAdapter (inode-based)
 //!
 //! WinFsp callbacks carry full UTF-16 file names with backslashes (`\foo\bar`),
-//! root = `\`.  `FsAdapter` is inode-based (the FUSE model).  This module:
-//!   * converts each path to the sfs forward-slash keyspace (`/foo/bar`), and
-//!   * resolves a path to an inode by walking `FsAdapter::lookup` from the root,
-//! then calls the same (tested) adapter methods the FUSE binding uses.
+//! root = `\`.  `FsAdapter` is inode-based (the FUSE model).  This module
+//! converts each path to the sfs forward-slash keyspace (`/foo/bar`), resolves
+//! it to an inode by walking `FsAdapter::lookup` from the root, and calls the
+//! same adapter methods as the FUSE binding.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
@@ -32,7 +32,7 @@ use winfsp::host::{FileSystemHost, VolumeParams};
 use winfsp::{FspError, FspInit, U16CStr};
 use winfsp_sys::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES};
 
-use crate::adapter::{FsAdapter, FsError};
+use crate::adapter::{FsAdapter, FsError, WriteBack};
 use crate::attr::{FileKind, FsAttr};
 use crate::inode::InodeTable;
 
@@ -54,6 +54,8 @@ const STATUS_NOT_A_DIRECTORY: i32 = 0xC000_0103u32 as i32;
 const STATUS_NONEXISTENT_EA_ENTRY: i32 = 0xC000_0051u32 as i32;
 const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 const STATUS_EA_TOO_LARGE: i32 = 0xC000_0050u32 as i32;
+const STATUS_FILE_TOO_LARGE: i32 = 0xC000_0904u32 as i32;
+const STATUS_DISK_FULL: i32 = 0xC000_007Fu32 as i32;
 
 /// Map an [`FsError`] to a WinFsp [`FspError`] (NTSTATUS).
 fn to_fsp(e: FsError) -> FspError {
@@ -66,6 +68,8 @@ fn to_fsp(e: FsError) -> FspError {
         FsError::NoXattr => STATUS_NONEXISTENT_EA_ENTRY,
         FsError::Unsupported => STATUS_NOT_SUPPORTED,
         FsError::TooBig => STATUS_EA_TOO_LARGE,
+        FsError::FileTooLarge => STATUS_FILE_TOO_LARGE,
+        FsError::NoSpace => STATUS_DISK_FULL,
         FsError::Io(_) => STATUS_UNEXPECTED_IO_ERROR,
     })
 }
@@ -146,13 +150,19 @@ impl WinNode {
 
 /// WinFsp filesystem wrapping a [`FsAdapter`].
 pub struct SfsWinFs {
-    adapter: FsAdapter,
+    // Dropped first: the thread holds the adapter too.
+    _write_back: Option<WriteBack>,
+    adapter: Arc<FsAdapter>,
 }
 
 impl SfsWinFs {
     /// Wrap an already-opened [`FsAdapter`].
     pub fn new(adapter: FsAdapter) -> Self {
-        SfsWinFs { adapter }
+        let adapter = Arc::new(adapter);
+        let write_back = WriteBack::start(&adapter)
+            .inspect_err(|e| eprintln!("sfs: no write-back in the background: {e}"))
+            .ok();
+        SfsWinFs { _write_back: write_back, adapter }
     }
 
     /// Resolve a forward-slash key to `(ino, attr)` by walking from the root.
@@ -379,7 +389,7 @@ impl FileSystemContext for SfsWinFs {
         _context: &Self::FileContext,
         file_name: &U16CStr,
         new_file_name: &U16CStr,
-        _replace_if_exists: bool,
+        replace_if_exists: bool,
     ) -> winfsp::Result<()> {
         let old = key_from(file_name);
         let new = key_from(new_file_name);
@@ -387,7 +397,12 @@ impl FileSystemContext for SfsWinFs {
         let (np, nn) = split_parent(&new);
         let (op_ino, _) = self.resolve(op).map_err(to_fsp)?;
         let (np_ino, _) = self.resolve(np).map_err(to_fsp)?;
-        self.adapter.rename(op_ino, on, np_ino, nn).map_err(to_fsp)
+        if replace_if_exists {
+            self.adapter.rename(op_ino, on, np_ino, nn)
+        } else {
+            self.adapter.rename_noreplace(op_ino, on, np_ino, nn)
+        }
+        .map_err(to_fsp)
     }
 
     fn set_delete(
@@ -437,7 +452,7 @@ impl FileSystemContext for SfsWinFs {
     }
 
     fn get_volume_info(&self, out: &mut VolumeInfo) -> winfsp::Result<()> {
-        // Real container geometry (P8.7c) instead of nominal figures; the
+        // Real container geometry instead of nominal figures; the
         // container grows on demand, so free is a floor, not a ceiling.
         match self.adapter.statfs() {
             Ok(s) => {
@@ -476,6 +491,7 @@ impl Drop for WinMount {
 /// unmount cleanly.
 pub fn mount_windows(adapter: FsAdapter, mountpoint: &Path) -> winfsp::Result<WinMount> {
     let init = winfsp::winfsp_init()?;
+    adapter.ensure_parent_dirs().map_err(to_fsp)?;
 
     let mut params = VolumeParams::new();
     params

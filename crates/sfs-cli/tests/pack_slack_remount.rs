@@ -16,13 +16,13 @@ fn slack_image_remounts_and_is_writable() {
         .status().unwrap();
     assert!(st.success());
 
-    // Remount, lesen, und in den Slack hineinschreiben.
+    // Open it, read, and write into the slack.
     let mut eng = Engine::open(&out).unwrap();
     assert_eq!(eng.read_at("/x.bin", 0, payload.len()).unwrap(), payload);
-    eng.create_unit("/neu.bin").unwrap();
-    eng.write("/neu.bin", 0, b"passt in den slack").unwrap();
+    eng.create_unit("/new.bin").unwrap();
+    eng.write("/new.bin", 0, b"fits in the slack!").unwrap();
     drop(eng);
 
     let eng2 = Engine::open(&out).unwrap();
-    assert_eq!(eng2.read_at("/neu.bin", 0, 18).unwrap(), b"passt in den slack");
+    assert_eq!(eng2.read_at("/new.bin", 0, 18).unwrap(), b"fits in the slack!");
 }

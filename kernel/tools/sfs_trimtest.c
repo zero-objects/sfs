@@ -14,6 +14,8 @@
  *      only after publish N+1 (two flips after the supersession).
  *   T4 window/minlen filters (FITRIM): out-of-window and sub-minlen
  *      extents stay queued for a later trim.
+ *   T5 a commit that has only gaps reuses the nodes it replaced itself.
+ *   T6 the fragment size goes with the gaps there are.
  *
  * Usage: sfs_trimtest   (no arguments; pure in-memory)
  */
@@ -134,6 +136,60 @@ int main(void)
 	bytes = take(&fa, &r, 0, ~0ULL, 0);
 	CHECK(r.n == 1 && r.addr[0] == 500 * BLK,
 	      "T4 filtered extent must stay queued (n=%u)", r.n);
+
+	/* T5: a commit that has only gaps. A node it wrote and replaced again
+	 * is free at once, one of the published root after the publish. */
+	sfs_falloc_destroy(&fa);
+	sfs_falloc_init(&fa, 100 * BLK, 100 * BLK);
+	sfs_falloc_free(&fa, 40 * BLK, 2 * SFS_TRIE_PAIR_SIZE, SFS_FREG_HEAD);
+	sfs_falloc_begin(&fa);
+	a = sfs_falloc_alloc(&fa, SFS_TRIE_PAIR_SIZE, SFS_FREG_HEAD);
+	for (c = 0; c < 50; c++) {
+		b = sfs_falloc_alloc(&fa, SFS_TRIE_PAIR_SIZE, SFS_FREG_HEAD);
+		CHECK(b != 0, "T5 no room for state %llu of a node",
+		      (unsigned long long)c);
+		sfs_falloc_retire_node(&fa, a);
+		a = b;
+	}
+	CHECK(sfs_falloc_free_bytes(&fa, SFS_FREG_HEAD) == SFS_TRIE_PAIR_SIZE,
+	      "T5 the free list after it");
+	sfs_falloc_retire_node(&fa, 20 * BLK);
+	CHECK(sfs_falloc_free_bytes(&fa, SFS_FREG_HEAD) == SFS_TRIE_PAIR_SIZE,
+	      "T5 a published node was freed too early");
+	sfs_falloc_publish(&fa);
+	CHECK(sfs_falloc_free_bytes(&fa, SFS_FREG_HEAD) ==
+	      2 * SFS_TRIE_PAIR_SIZE, "T5 the free list after the publish");
+	/* The next commit does not take the node for one of its own. */
+	sfs_falloc_begin(&fa);
+	sfs_falloc_retire_node(&fa, a);
+	CHECK(sfs_falloc_free_bytes(&fa, SFS_FREG_HEAD) ==
+	      2 * SFS_TRIE_PAIR_SIZE, "T5 a node of the last commit");
+	sfs_falloc_abort(&fa);
+
+	/* T6: 40 gaps of 4 blocks and 60 of one. */
+	sfs_falloc_destroy(&fa);
+	sfs_falloc_init(&fa, 1000 * BLK, 1000 * BLK);
+	for (a = 0; a < 40; a++)
+		sfs_falloc_free(&fa, (10 + 5 * a) * BLK, 4 * BLK,
+				SFS_FREG_LIVE);
+	for (a = 0; a < 60; a++)
+		sfs_falloc_free(&fa, (300 + 2 * a) * BLK, BLK, SFS_FREG_HEAD);
+	fa.tight = 1;
+	a = sfs_falloc_alloc(&fa, BLK, SFS_FREG_LIVE);
+	b = sfs_falloc_alloc(&fa, 3 * BLK, SFS_FREG_HEAD);
+	c = sfs_falloc_alloc(&fa, BLK, SFS_FREG_HEAD);
+	CHECK(a == 300 * BLK && b == 10 * BLK && c == 302 * BLK,
+	      "T6 the smallest gap that is long enough");
+	sfs_falloc_free(&fa, a, BLK, SFS_FREG_HEAD);
+	sfs_falloc_free(&fa, b, 3 * BLK, SFS_FREG_LIVE);
+	sfs_falloc_free(&fa, c, BLK, SFS_FREG_HEAD);
+	CHECK(sfs_falloc_fragsize_exp(&fa, 160 * BLK) == 14 &&
+	      sfs_falloc_fragsize_exp(&fa, 161 * BLK) == 12 &&
+	      sfs_falloc_fragsize_exp(&fa, 1000 * BLK) == 12,
+	      "T6 fragment sizes for the gaps");
+	sfs_falloc_raise_cap(&fa, 3048 * BLK);
+	CHECK(sfs_falloc_fragsize_exp(&fa, 2048 * BLK) == 22,
+	      "T6 one large gap");
 
 	sfs_falloc_destroy(&fa);
 	printf("== trimtest: %s ==\n", g_fail ? "FAIL" : "PASS");

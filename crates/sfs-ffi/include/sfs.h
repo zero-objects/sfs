@@ -182,11 +182,23 @@ int sfs_write(SfsHandle *h, const char *path,
  * — or any call where the data does not fit in @buf — returns
  * SFS_ERR_BUFFER_TOO_SMALL with *out_read set to the required byte count.
  * SFS_OK is returned only when the data fit entirely into @buf.
+ * sfs_read_part() reads a large file in parts.
  *
  * Bytes past EOF are not an error; *out_read will be less than @buf_len.
  */
 int sfs_read(SfsHandle *h, const char *path,
              uint64_t offset, uint8_t *buf, size_t buf_len, size_t *out_read);
+
+/**
+ * Read up to @buf_len bytes from @path at byte @offset into @buf, for a file
+ * read in parts.
+ *
+ * On SFS_OK, *out_read is the number of bytes written into @buf.  Fewer than
+ * @buf_len means the file ends there; 0 means @offset is at or past its end.
+ * Unlike with sfs_read(), data after the part is not an error.
+ */
+int sfs_read_part(SfsHandle *h, const char *path,
+                  uint64_t offset, uint8_t *buf, size_t buf_len, size_t *out_read);
 
 /* ── Version history ─────────────────────────────────────────────────────── */
 

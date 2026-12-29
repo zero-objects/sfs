@@ -1,4 +1,4 @@
-//! Queries over the secondary index (Phase 8.3 · task 8-6).
+//! Queries over the secondary index.
 //!
 //! - [`Query::eq`] — equality: a single index-unit lookup.
 //! - [`Query::range`] — inclusive range `[lo, hi]` over a property: a sorted

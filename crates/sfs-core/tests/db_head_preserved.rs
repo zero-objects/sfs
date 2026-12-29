@@ -3,10 +3,8 @@
 //!
 //! A unit becomes a database by carrying a `DbHead` (`create_kv_unit`). Every
 //! operation that supersedes the unit's record (chmod via `write_meta`,
-//! `truncate`, `extend`) rebuilds the record — and used to set `db: None`,
-//! silently turning the KV unit back into an ordinary blob. The content-write
-//! path was fixed in P8.3 (`db: old_rec.db`), but `write_meta`/`truncate`/
-//! `extend` were missed. These tests pin the preservation.
+//! `truncate`, `extend`) rebuilds the record.  One
+//! that wrote `db: None` would turn the KV unit back into an ordinary file.
 
 use sfs_core::version::store::Engine;
 use tempfile::tempdir;
@@ -209,4 +207,45 @@ fn db_head_survives_write_meta_then_reopen() {
         eng.unit_db_head("/kv").expect("read head").is_some(),
         "DbHead lost across write_meta + reopen"
     );
+}
+
+/// Two replicas change different fragments of a KV unit: the auto-merge is
+/// still a KV record.  Before, the merge wrote `db: None`.
+#[test]
+fn auto_merge_preserves_db_head() {
+    let dir = tempdir().unwrap();
+    let (pa, pb) = (dir.path().join("a.sfs"), dir.path().join("b.sfs"));
+    let base = vec![0x40u8; 300_000];
+    let uuid = {
+        let mut eng = Engine::create(&pa).expect("create A");
+        eng.set_local_alias(1);
+        let uuid = eng.create_kv_unit("/kv", STORE, PK).expect("create_kv_unit");
+        eng.write("/kv", 0, &base).expect("seed");
+        uuid
+    };
+    std::fs::copy(&pa, &pb).expect("copy container");
+    let open = |p, alias| {
+        let mut eng = Engine::open(p).expect("open");
+        eng.set_local_alias(alias);
+        eng
+    };
+    let (mut a, mut b) = (open(&pa, 1), open(&pb, 2));
+    let last = base.len() - 100;
+    a.write("/kv", 0, &[0xAA; 100]).expect("A changes the first fragment");
+    b.write("/kv", last as u64, &[0xBB; 100]).expect("B changes the last one");
+
+    a.import_record(&b.export_record(b"/kv").expect("export")).expect("A merges");
+    assert!(!a.has_conflict(b"/kv").unwrap(), "an auto-merge");
+    let head = a.unit_db_head("/kv").expect("read head").expect("still a KV record");
+    assert_eq!((head.store, head.pk), (STORE, PK));
+
+    // With B's block the merge reads.
+    let st = b.unit_sync_state(uuid).unwrap().expect("B's unit");
+    let f = st.frag_versions.len() - 1;
+    let (ct, suite) = b.export_block(uuid, f as u32, st.frag_versions[f]).expect("export block");
+    a.import_block(uuid, f as u32, st.frag_versions[f], &ct, st.last_frag_length, suite).expect("import block");
+    let mut want = base;
+    want[..100].fill(0xAA);
+    want[last..].fill(0xBB);
+    assert_eq!(a.read("/kv").unwrap(), want);
 }

@@ -1,7 +1,7 @@
-//! Integration tests for the Persistence-Store (MVCC) + write path (Task 9).
+//! Integration tests for the Persistence-Store (MVCC) + write path.
 //!
 //! Levels:
-//! - Unit-ish: `PersistenceStore::resolve` current + historical (parent walk),
+//! - Unit-ish: `PersistenceStore::resolve_exact_version` current + historical (parent walk),
 //!   EvictedBlock encode/decode roundtrip.
 //! - Wireup: create container → create_unit → write → read raw blocks back and
 //!   decrypt → equals input; second write to one fragment bumps only that
@@ -11,12 +11,11 @@
 //!   Crash-before-commit: block+record written but header not committed → reopen
 //!   reads the PRE-write state.
 
-use sfs_core::block::frag_index;
 use sfs_core::container::backend::BASE_BLOCK;
-use sfs_core::container::segment::Region;
+use sfs_core::crypto::integrity::NO_CONTAINER;
 use sfs_core::crypto::CIPHER_NONE;
 use sfs_core::unit::StreamKind;
-use sfs_core::version::store::{Engine, EvictedBlock, PersistenceStore, EVICT_HEADER_SIZE, EVICT_MAGIC};
+use sfs_core::version::store::{Engine, EvictedBlock, PersistenceStore, evict_encoded_len, EVICT_HEADER_SIZE, EVICT_MAGIC};
 use tempfile::tempdir;
 
 // ── EvictedBlock self-describing format ─────────────────────────────────────────
@@ -33,10 +32,12 @@ fn evicted_block_roundtrip() {
         timestamp: 1_700_000_000,
         inplace_addr: 0,
         target_commit_seq: 0,
+        suite: sfs_core::crypto::CIPHER_AES256_GCM,
+        tag: Vec::new(),
     };
-    let encoded = ev.encode();
+    let encoded = ev.encode().unwrap();
     assert_eq!(&encoded[..8], &EVICT_MAGIC);
-    let decoded = EvictedBlock::decode(&encoded, 4096).expect("decode");
+    let decoded = EvictedBlock::decode(&encoded, 4096, sfs_core::version::store::alt_suites(sfs_core::crypto::CIPHER_AES256_GCM)).expect("decode");
     assert_eq!(ev, decoded);
 }
 
@@ -52,10 +53,12 @@ fn evicted_block_roundtrip_with_commits() {
         timestamp: 0,
         inplace_addr: 0,
         target_commit_seq: 0,
+        suite: sfs_core::crypto::CIPHER_AES256_GCM,
+        tag: Vec::new(),
     };
-    let encoded = ev.encode();
+    let encoded = ev.encode().unwrap();
     assert_eq!(&encoded[..8], &EVICT_MAGIC);
-    let decoded = EvictedBlock::decode(&encoded, 512).expect("decode with commits");
+    let decoded = EvictedBlock::decode(&encoded, 512, sfs_core::version::store::alt_suites(sfs_core::crypto::CIPHER_AES256_GCM)).expect("decode with commits");
     assert_eq!(ev, decoded);
     assert_eq!(decoded.commits.len(), 2);
 }
@@ -72,10 +75,12 @@ fn evicted_block_crc_mismatch_errors() {
         timestamp: 42,
         inplace_addr: 0,
         target_commit_seq: 0,
+        suite: sfs_core::crypto::CIPHER_AES256_GCM,
+        tag: Vec::new(),
     };
-    let mut encoded = ev.encode();
+    let mut encoded = ev.encode().unwrap();
     encoded[10] ^= 0xFF; // corrupt the uuid region
-    assert!(EvictedBlock::decode(&encoded, 16).is_err());
+    assert!(EvictedBlock::decode(&encoded, 16, sfs_core::version::store::alt_suites(sfs_core::crypto::CIPHER_AES256_GCM)).is_err());
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────────
@@ -134,8 +139,8 @@ fn second_write_changes_only_one_fragment() {
     let head_v1 = eng.head_record_addr("/f").unwrap();
     let rec_v1 = read_record(&eng, head_v1);
     let sm_v1 = rec_v1.streams[StreamKind::Content as usize].clone().unwrap();
-    let versions_v1 = sm_v1.unit_map.clone();
-    let locs_v1 = sm_v1.locations.clone();
+    let versions_v1: Vec<u64> = sm_v1.versions().collect();
+    let locs_v1: Vec<_> = sm_v1.frags.iter().map(|f| f.loc).collect();
     assert_eq!(versions_v1.len(), 3);
 
     // v2: overwrite only fragment 1 (offset = fragsize).
@@ -146,8 +151,8 @@ fn second_write_changes_only_one_fragment() {
     assert_ne!(head_v2, head_v1, "new write appends a new unit record");
     let rec_v2 = read_record(&eng, head_v2);
     let sm_v2 = rec_v2.streams[StreamKind::Content as usize].clone().unwrap();
-    let versions_v2 = sm_v2.unit_map.clone();
-    let locs_v2 = sm_v2.locations.clone();
+    let versions_v2: Vec<u64> = sm_v2.versions().collect();
+    let locs_v2: Vec<_> = sm_v2.frags.iter().map(|f| f.loc).collect();
 
     // Only fragment 1's version bumped.
     assert_eq!(versions_v2[0], versions_v1[0], "frag 0 version unchanged");
@@ -188,7 +193,8 @@ fn evicted_old_block_lands_in_tail_region() {
     let old_loc = read_record(&eng, head_v1).streams[StreamKind::Content as usize]
         .clone()
         .unwrap()
-        .locations[0];
+        .frags[0]
+        .loc;
 
     // Overwrite fragment 0 → old block must be copied to the tail.
     let v2 = vec![0x22u8; SMALL_FRAGSIZE as usize];
@@ -213,7 +219,8 @@ fn evicted_old_block_lands_in_tail_region() {
         [StreamKind::Content as usize]
         .clone()
         .unwrap()
-        .locations[0];
+        .frags[0]
+        .loc;
     assert!(new_loc.addr < tail_lo, "live block must be below the tail");
     assert!(new_loc.addr >= 2 * BASE_BLOCK as u64);
 }
@@ -255,20 +262,20 @@ fn persistence_store_resolves_current_and_history() {
     let key = [0x42u8; 32]; // PHASE1_KEY
 
     // resolve at current version → current location.
-    let r_now = PersistenceStore::resolve(b, head_v2, 0, ver_f0_v2, cipher, &key, sfs_core::container::header::SignMode::Unsigned, &[0u8; 32], None).unwrap();
-    assert_eq!(r_now, Some(loc_f0_v2), "current version resolves to head loc");
+    let r_now = PersistenceStore::resolve_exact_version(b, head_v2, 0, ver_f0_v2, cipher, &key, sfs_core::container::header::SignMode::Unsigned, &[0u8; 32], None, &NO_CONTAINER).unwrap();
+    assert_eq!(r_now.map(|(loc, _)| loc), Some(loc_f0_v2), "current version resolves to head loc");
 
-    // resolve at the OLD version (latest ≤ V) → must walk parent back to v1's loc.
-    let r_old = PersistenceStore::resolve(b, head_v2, 0, ver_f0_v1, cipher, &key, sfs_core::container::header::SignMode::Unsigned, &[0u8; 32], None).unwrap();
-    assert_eq!(r_old, Some(loc_f0_v1), "old version resolves via parent walk");
+    // resolve the OLD version → must walk parent back to v1's loc.
+    let r_old = PersistenceStore::resolve_exact_version(b, head_v2, 0, ver_f0_v1, cipher, &key, sfs_core::container::header::SignMode::Unsigned, &[0u8; 32], None, &NO_CONTAINER).unwrap();
+    assert_eq!(r_old.map(|(loc, _)| loc), Some(loc_f0_v1), "old version resolves via parent walk");
 
-    // resolve at version 0 (before any write) → None.
-    let r_zero = PersistenceStore::resolve(b, head_v2, 0, 0, cipher, &key, sfs_core::container::header::SignMode::Unsigned, &[0u8; 32], None).unwrap();
-    assert_eq!(r_zero, None, "no fragment version ≤ 0");
+    // A version nobody wrote → None.
+    let r_none = PersistenceStore::resolve_exact_version(b, head_v2, 0, ver_f0_v2 + 1, cipher, &key, sfs_core::container::header::SignMode::Unsigned, &[0u8; 32], None, &NO_CONTAINER).unwrap();
+    assert_eq!(r_none, None);
 
     // resolve_current convenience matches.
     assert_eq!(
-        PersistenceStore::resolve_current(b, head_v2, 0, cipher, &key, sfs_core::container::header::SignMode::Unsigned, &[0u8; 32], None).unwrap(),
+        PersistenceStore::resolve_current(b, head_v2, 0, cipher, &key, sfs_core::container::header::SignMode::Unsigned, &[0u8; 32], None, &NO_CONTAINER).unwrap(),
         Some(loc_f0_v2)
     );
 }
@@ -385,7 +392,7 @@ fn crash_before_commit_full_path_keeps_pre_write_state() {
     assert_eq!(eng.read("/f").unwrap(), b"recovered-v2");
 }
 
-// ── Sparse / gap write is rejected (Phase 1) ───────────────────────────────────
+// ── Sparse / gap write is rejected ─────────────────────────────────────────────
 
 #[test]
 fn sparse_write_past_end_is_rejected() {
@@ -421,14 +428,16 @@ fn frag_loc(eng: &Engine, head: u64, frag: usize) -> sfs_core::container::segmen
     read_record(eng, head).streams[StreamKind::Content as usize]
         .clone()
         .unwrap()
-        .locations[frag]
+        .frags[frag]
+        .loc
 }
 
 fn frag_ver(eng: &Engine, head: u64, frag: usize) -> u64 {
     read_record(eng, head).streams[StreamKind::Content as usize]
         .clone()
         .unwrap()
-        .unit_map[frag]
+        .frags[frag]
+        .version
 }
 
 /// Scan the tail region upward from `tail_lo` for an EVICT-magic block and
@@ -444,13 +453,12 @@ fn scan_for_evicted(eng: &Engine, tail_lo: u64, byte_len: u32) -> Option<Evicted
             // Layout: magic(8)+uuid(16)+frag(4)+length(4)+old_version(8)+commits_count(4)+timestamp(8) = 52
             let mut hdr = vec![0u8; EVICT_HEADER_SIZE];
             if b.read_at(addr, &mut hdr).is_ok() {
-                let commits_count =
-                    u32::from_le_bytes(hdr[40..44].try_into().unwrap()) as usize;
-                // Full encoded length: EVICT_HEADER_SIZE + commits(n×16) + bytes(byte_len) + CRC(4).
-                let enc_len = EVICT_HEADER_SIZE + commits_count * 16 + byte_len as usize + 4;
+                // Full encoded length: header (with the tag of its suite) + commits(n×16) + bytes(byte_len) + CRC(4).
+                let enc_len = evict_encoded_len(&hdr).expect("tail header").1;
+                assert_eq!(byte_len as usize, evict_encoded_len(&hdr).unwrap().0);
                 let mut buf = vec![0u8; enc_len];
                 if b.read_at(addr, &mut buf).is_ok() {
-                    if let Ok(ev) = EvictedBlock::decode(&buf, byte_len as usize) {
+                    if let Ok(ev) = EvictedBlock::decode(&buf, byte_len as usize, sfs_core::version::store::alt_suites(sfs_core::crypto::CIPHER_AES256_GCM)) {
                         return Some(ev);
                     }
                 }
@@ -459,11 +467,4 @@ fn scan_for_evicted(eng: &Engine, tail_lo: u64, byte_len: u32) -> Option<Evicted
         addr += BASE_BLOCK as u64;
     }
     None
-}
-
-// silence unused import warning if frag_index becomes unused after edits
-#[allow(dead_code)]
-fn _use_frag_index() {
-    let _ = frag_index(0, 12);
-    let _ = Region::LiveMid;
 }

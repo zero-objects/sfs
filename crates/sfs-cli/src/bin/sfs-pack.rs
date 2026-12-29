@@ -10,9 +10,10 @@
 //! file via its size argument), `sfs-pack` writes the content in, then calls
 //! [`sfs_core::version::store::Engine::seal_to_fit`] to truncate the image to
 //! exactly the blocks the content occupies (the allocator's exponential
-//! `grow_for` otherwise leaves up to ~2× slack).  The default output is
-//! **sealed** — minimal, no free space.  `--slack SIZE` re-grows the sealed
-//! image by `SIZE` sparse bytes so the volume can still be mounted read-write.
+//! `grow_for` otherwise leaves up to ~2× slack).  The default output has no free
+//! space.  `--slack SIZE` makes the image longer by `SIZE` sparse bytes so the
+//! volume can still be mounted read-write.  It is a container, no sealed archive
+//! ([`sfs_core::archive`]).
 //!
 //! Reuses the `mkfs.sfs` building blocks verbatim: [`keysrc`] for the root key
 //! (and password salt), [`identity`] for the advisory blkid block, and
@@ -38,11 +39,11 @@ Build a minimally-sized sfs image from a file or directory tree.
   -L, --label <label>    Volume label (advisory; shown by lsblk -f / blkid).
       --sign <keyfile>   Create a SIGNED container; keyfile holds the 32-byte
                          (or 64-hex) Ed25519 signing seed.
-      --slack <size>     Re-grow the sealed image by SIZE sparse bytes (e.g. 4M)
-                         so it can be mounted read-write.  Default: no slack
-                         (sealed / minimal, read-only in spirit).
-  -f, --force            Overwrite an existing <out-image> even if it is mounted
-                         or already carries an sfs signature.
+      --slack <size>     Make the image longer by SIZE sparse bytes (e.g. 4M),
+                         so that there is room to write into it.  Default: none,
+                         the image is as small as its content allows.
+  -f, --force            Overwrite an existing <out-image> that already carries
+                         an sfs signature.  Never a mounted one.
 
 Key source (exactly one; a container with no real key is NOT encrypted):
       --key-file <path>    Raw 32-byte key or 64 hex characters in a file.
@@ -50,8 +51,11 @@ Key source (exactly one; a container with no real key is NOT encrypted):
                            the salt is embedded in the container header.
       --insecure-test-key  Public Phase-1 constant — tests/benchmarks ONLY.";
 
-/// Chunk size for streaming file content into the engine.
-const CHUNK: usize = 1 << 20; // 1 MiB
+/// File content goes into the engine in pieces of this size. From here on a
+/// file has the largest fragments there are, and a piece is a multiple of them:
+/// no piece cuts the file anew or replaces a fragment, which would stay behind
+/// as history.
+const CHUNK: u64 = 64 << 20;
 
 #[derive(Debug)]
 struct Opts {
@@ -248,37 +252,36 @@ fn walk_dir(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> Result<(), String>
     Ok(())
 }
 
-/// Stream one source file into the engine at `sfs_path` in [`CHUNK`]-sized writes.
+/// Write one source file to `sfs_path`, in pieces of [`CHUNK`].
 fn pack_file(engine: &mut Engine, sfs_path: &str, fs_path: &Path) -> Result<u64, String> {
     use std::io::Read;
+    let at = |e: std::io::Error| format!("{}: {e}", fs_path.display());
     engine
         .create_unit(sfs_path)
         .map_err(|e| format!("create_unit {sfs_path}: {e}"))?;
-    let mut f = std::fs::File::open(fs_path).map_err(|e| format!("{}: {e}", fs_path.display()))?;
-    let mut buf = vec![0u8; CHUNK];
+    let mut f = std::fs::File::open(fs_path).map_err(at)?;
+    let mut buf = Vec::new();
     let mut offset: u64 = 0;
     loop {
-        let n = f
-            .read(&mut buf)
-            .map_err(|e| format!("{}: {e}", fs_path.display()))?;
+        buf.clear();
+        let n = f.by_ref().take(CHUNK).read_to_end(&mut buf).map_err(at)?;
         if n == 0 {
-            break;
+            return Ok(offset);
         }
         engine
-            .write(sfs_path, offset, &buf[..n])
+            .write(sfs_path, offset, &buf)
             .map_err(|e| format!("write {sfs_path}: {e}"))?;
         offset += n as u64;
     }
-    Ok(offset)
 }
 
 fn run(opts: Opts) -> Result<(), String> {
     let out = &opts.out;
 
     // ── Safety gates ──────────────────────────────────────────────────────────
-    if is_mounted(out) && !opts.force {
+    if is_mounted(out) {
         return Err(format!(
-            "{} is mounted — refusing to overwrite (use -f to override)",
+            "{} is mounted — refusing to overwrite",
             out.display()
         ));
     }
@@ -318,8 +321,8 @@ fn run(opts: Opts) -> Result<(), String> {
         total_content += pack_file(&mut engine, &e.sfs_path, &e.fs_path)?;
     }
 
-    // ── Seal to fit ───────────────────────────────────────────────────────────
-    let sealed_len = engine
+    // ── As small as possible ──────────────────────────────────────────────────
+    let least = engine
         .seal_to_fit()
         .map_err(|e| format!("seal_to_fit: {e}"))?;
     drop(engine); // release the exclusive lock before reopening for slack / id.
@@ -327,7 +330,7 @@ fn run(opts: Opts) -> Result<(), String> {
     // ── Optional slack (sparse re-grow so the image is mountable read-write) ───
     let final_len = if let Some(slack) = opts.slack {
         if slack > 0 {
-            let target = sealed_len + slack;
+            let target = least + slack;
             let f = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -336,10 +339,10 @@ fn run(opts: Opts) -> Result<(), String> {
             f.set_len(target).map_err(|e| format!("adding slack: {e}"))?;
             target
         } else {
-            sealed_len
+            least
         }
     } else {
-        sealed_len
+        least
     };
 
     // ── Advisory identity block (blkid/udev) ──────────────────────────────────
@@ -353,7 +356,7 @@ fn run(opts: Opts) -> Result<(), String> {
         "  image   : {} bytes ({:.1} KiB){}",
         final_len,
         final_len as f64 / 1024.0,
-        if opts.slack.is_some() { " (with slack)" } else { " (sealed)" }
+        if opts.slack.is_some() { " (with slack)" } else { " (no free space)" }
     );
     println!("  cipher  : {} (content) / gcm (metadata)", cipher_name(opts.cipher));
     if opts.sign_keyfile.is_some() {

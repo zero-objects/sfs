@@ -9,7 +9,7 @@
 
 use sfs_saas::config::{RateLimiterConfig, RuntimeOptions};
 use sfs_saas::server::{self, ServerHandle};
-use sfs_saas::store::EngineStore;
+use sfs_saas::account::AccountStore;
 
 struct Service {
     rt: tokio::runtime::Runtime,
@@ -35,13 +35,12 @@ impl Service {
         };
         let handle = rt
             .block_on(server::serve_tls_with_config(
-                EngineStore::new_in_memory_tmp(),
+                AccountStore::new_in_memory_tmp(),
                 cert_der,
                 key_der,
                 3600,
                 "127.0.0.1:0".parse().unwrap(),
                 RateLimiterConfig::default(),
-                false,
                 runtime,
             ))
             .expect("serve_tls_with_config");
@@ -118,7 +117,7 @@ fn requests_counter_increments_on_real_traffic() {
     let c = svc.client();
 
     // A non-observability request (401 expected) must bump requests_total.
-    let _ = c.get(format!("{}/v1/units", svc.base_url())).send().unwrap();
+    let _ = c.get(format!("{}/v1/wrapped", svc.base_url())).send().unwrap();
 
     let body = c
         .get(format!("{}/metrics", svc.base_url()))
@@ -126,8 +125,8 @@ fn requests_counter_increments_on_real_traffic() {
         .unwrap()
         .text()
         .unwrap();
-    // At least the one /v1/units request was counted (the /metrics scrape itself
-    // is excluded from the counter).
+    // At least the one /v1/wrapped request was counted (the /metrics scrape
+    // itself is excluded from the counter).
     let line = body
         .lines()
         .find(|l| l.starts_with("sfs_requests_total "))

@@ -171,7 +171,7 @@ mod prof {
 ///
 /// * **growable file** — the mode that had the bug: before the amortised-grow
 ///   fix a 1 MiB overwrite relocated the whole eviction tail on every 64 KiB
-///   grow → O(n²), ~1180× amplification, 1.24 GB/commit (write-18).  With the
+///   grow → O(n²), ~1180× amplification, 1.24 GB/commit.  With the
 ///   fix the relocation fires O(log n) times → O(n) total → near-structural.
 /// * **fixed device / partition** (`no_grow`) — the primary v11 deployment:
 ///   `grow` returns `StorageFull`, the tail is anchored at the immovable device
@@ -181,7 +181,7 @@ mod prof {
 /// Runs only under `--features commit_profile` (the byte counters are no-ops
 /// otherwise); NOT `#[ignore]` so `cargo test -p zero-sfs-core --features
 /// commit_profile` exercises it.  Also asserts the **fsync/commit** floor: after
-/// the D-17 coalesced-undo-barrier fix (write-18 lever 1) a 1 MiB in-place
+/// the D-17 coalesced-undo-barrier fix a 1 MiB in-place
 /// overwrite pays exactly 3 fsyncs — ONE batched undo barrier + publish flush +
 /// header commit — down from 258 (256 per-fragment undo fsyncs + publish +
 /// header).  This guards against a regression that re-adds a per-fragment fsync.
@@ -238,7 +238,7 @@ fn grow_relocation_write_amp_regression() {
         f.amplification,
     );
 
-    // Fsync floor (write-18 lever 1 — coalesced undo barrier).  A 1 MiB in-place
+    // Fsync floor (coalesced undo barrier).  A 1 MiB in-place
     // overwrite (256 × 4 KiB fragments) must pay ONE batched undo fsync + publish
     // flush + header commit = 3 fsyncs/commit, NOT the pre-fix 258.  Assert ≤ 3 in
     // both deployment modes; a regression that re-adds a per-fragment undo fsync

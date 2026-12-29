@@ -1,4 +1,4 @@
-//! Integration tests for the crypto cipher layer (Task 1).
+//! Integration tests for the crypto cipher layer.
 //!
 //! Test levels:
 //!   - Roundtrip (unit-level, both cipher suites)
@@ -6,12 +6,13 @@
 //!   - Registry wireup
 //!   - Determinism of nonce/tweak derivation
 //!   - `common_optimum` logic
-//!   - E2E placeholder (deferred to Task 9/10)
+//!   - E2E: no plaintext in the container file
 
 use sfs_core::crypto::{
     AeadAes256Gcm, BlockCtx, CapSet, CipherRegistry, CipherSuite, XtsAes256,
     CIPHER_AES256_GCM, CIPHER_XTS_AES256,
 };
+use sfs_core::Engine;
 
 /// Fixed 32-byte test key — never use outside tests.
 const TEST_KEY: &[u8; 32] = b"sfs-test-key-32-bytes-xxxxxxxxxx";
@@ -347,19 +348,56 @@ fn common_optimum_single_capset_gcm_only() {
 }
 
 // ════════════════════════════════════════════════════════════════
-// E2E placeholder — deferred to Task 9/10
+// E2E: the container file
 // ════════════════════════════════════════════════════════════════
 
-/// This test is intentionally ignored. It will be implemented in Task 9/10
-/// when the cipher layer is wired into the real block write/read path.
-///
-/// Task 9/10: integrate `CipherRegistry` with `BlockStore::write` and
-/// `BlockStore::read` so that encryption happens transparently on I/O.
+/// Neither content nor names nor metadata stand in the clear in the container
+/// file, for both cipher suites: after the first write, a write into the
+/// middle, a commit, a rename and a remove (the released blocks included), and
+/// after a reopen.  Every state reads back.
 #[test]
-#[ignore = "Task 9/10 deferred: cipher not yet wired into real write/read path"]
-fn e2e_cipher_in_block_write_read_path() {
-    // TODO(task9): Write a block through BlockStore with encryption enabled,
-    // read it back, verify the on-disk bytes are ciphertext and the returned
-    // bytes are the original plaintext.
-    todo!("implement in Task 9/10")
+fn the_container_file_holds_no_plaintext() {
+    const SECRET: &[u8] = b"-content-in-the-clear-";
+    const NAMES: [&str; 3] = ["name-in-the-clear", "new-name-in-clear", "removed-in-clear"];
+    const META: &[u8] = b"-metadata-in-the-clear-";
+    for suite in [CIPHER_AES256_GCM, CIPHER_XTS_AES256] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("c.sfs");
+        let check = |step: &str| {
+            let bytes = std::fs::read(&file).unwrap();
+            for needle in NAMES.iter().map(|n| n.as_bytes()).chain([SECRET, META]) {
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle),
+                    "suite {suite}, {step}: {:?} is in the file",
+                    String::from_utf8_lossy(needle)
+                );
+            }
+        };
+        let [old, new, gone] = NAMES.map(|n| format!("/dir/{n}"));
+        let first = SECRET.repeat(3000);
+        let mut second = first.clone();
+        second[20_000..20_000 + SECRET.len()].copy_from_slice(SECRET);
+
+        let mut e = Engine::create_with_cipher_and_key(&file, suite, *TEST_KEY).unwrap();
+        for path in [&old, &gone] {
+            e.create_unit_with_meta(path, META).unwrap();
+            e.write(path, 0, &first).unwrap();
+        }
+        check("written");
+        let commit = e.commit(&[old.as_str()], "title", "").unwrap();
+        e.write(&old, 20_000, SECRET).unwrap();
+        e.rename(&old, &new).unwrap();
+        e.remove(&gone).unwrap();
+        check("changed");
+        drop(e);
+
+        let e = Engine::open_with_key(&file, *TEST_KEY).unwrap();
+        assert_eq!(e.read(&new).unwrap(), second);
+        assert_eq!(e.read_meta(&new).unwrap().as_deref(), Some(META));
+        assert_eq!(e.read_at_commit(commit, &old).unwrap(), first);
+        assert_eq!(e.list("/dir/").unwrap(), [new]);
+        assert_eq!(e.layout_conflicts().unwrap(), Vec::<String>::new());
+        drop(e);
+        check("reopened");
+    }
 }

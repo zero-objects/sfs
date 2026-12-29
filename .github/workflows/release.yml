@@ -62,7 +62,7 @@ jobs:
             sfs-*-src.tar.gz.sha256
 
   # ── Linux x86_64 userspace binaries (mkfs/mount/tools/saas). macOS + Windows
-  #    remain resource-blocked gates (see docs/RELEASE-CHECKLIST.md). ─────────
+  #    remain resource-blocked gates. ────────────────────────────────────────
   linux-binaries:
     name: Linux x86_64 binaries
     runs-on: ubuntu-latest
@@ -158,6 +158,11 @@ jobs:
             continuous multi-writer synchronization, client-side-encrypted
             hosted storage, live peers, and multiple execution surfaces.
 
+            What changed, what it fixes and how to upgrade a container:
+            [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ needs.source-bundle.outputs.tag }}/CHANGELOG.md).
+            Releases up to 1.0.0-rc.2 have errors that lose or expose data; move
+            to 1.0.0-rc.3 or later.
+
             ### Assets
             - `sfs-*-src.tar.gz` — full source bundle (crates, kernel driver
               source, curated docs). Build the kernel module via DKMS.
@@ -170,12 +175,13 @@ jobs:
             ```sh
             cargo install zero-sfs-tools   # sfs-info / ls / stat / log / cat / fsck / sync
             ```
+            On Windows set `AWS_LC_SYS_NO_JITTER_ENTROPY=1` for the build (see the README).
 
             ### Release-candidate scope
-            Kernel path and Linux FUSE are validated (see `docs/SECURITY-MODEL.md`).
-            **Pending for the final release** (infrastructure-blocked, not
-            defects): a fresh KASAN sweep, macFUSE / WinFsp / real-browser wasm
-            gates, archived raw performance data, and an independent crypto audit.
+            Tested with real mounts: the kernel driver (also under KASAN and
+            lockdep), FUSE on Linux (x86_64 and arm64), WinFsp, and the wasm build
+            in Chrome and Firefox. **Not tested** so far: a mount with macFUSE.
+            There has been no independent audit (see `docs/SECURITY-MODEL.md`).
           files: |
             dist/**/*.tar.gz
             dist/**/*.tar.gz.sha256

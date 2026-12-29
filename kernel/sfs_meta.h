@@ -1,31 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * sfs META STREAM (D-4b) — read/write of the per-unit FS-attribute stream,
- * byte-compatible with the Rust reference:
+ * sfs metadata stream (D-4b): the attributes of a unit, a stream of one
+ * fragment (version/store/meta.rs stage_meta_stream_versioned, read_meta).
  *
- *   crates/sfs-core/src/version/store.rs
- *     stage_meta_stream (:3420)  write_meta (:3462)  read_meta (:3523)
- *     meta_stream_aad   (:1018)
- *   crates/sfs-mount/src/attr.rs  encode_meta (:210) / decode_meta (:272)
- *
- * Stored block (meta_cipher == GCM, the only v10 layout the Rust engine
- * writes): nonce(12, random) ‖ ct ‖ tag(16), sealed under the metadata
- * subkey K_m with the 33-byte AAD
+ * The block holds nonce12 ‖ ct ‖ tag16 under the metadata key K_m, AAD
  *     0x02 ‖ uuid(16) ‖ addr(u64 LE) ‖ version(u64 LE)
- * where `version` is the meta stream's single unit_map dot. The dot comes
- * from a FRESH VersionVector on EVERY meta write: {alias → 1}, i.e.
- * pack_dot(alias, 1) — the meta stream carries no lineage (deliberate
- * current Rust semantics, store.rs:3422-3425). Legacy meta_cipher == NONE
- * containers (our C test harness images) store the raw blob.
+ * The record names it with fragsize_exp 0, last_frag_len = stored length,
+ * suite GCM and an empty tag; the fragment MAC covers the plaintext. The
+ * version vector is bumped with every write.
  *
- * Meta StreamMeta: exactly one fragment — unit_map = [dot], locations =
- * [{addr, stored_len}], fragsize_exp = 0, last_frag_length = stored_len
- * (the CIPHERTEXT length), pins = [].
- *
- * The blob plaintext is the ATTR codec (sfs_attr.c parses it; the encoder
- * here is the byte-exact mirror of attr.rs encode_meta, v2). The symlink
- * TARGET is NOT in the blob (the mount always writes symlink_len = 0) — it
- * lives in the CONTENT stream (adapter.rs:1106-1119); readlink = read().
+ * The plaintext is the ATTR codec (sfs_attr.c parses it, the encoder here
+ * mirrors attr.rs). The target of a symlink is NOT in it but in the content
+ * stream; readlink reads that.
  *
  * Pure format code: builds in the kernel and in the userspace harness.
  */
@@ -36,7 +22,7 @@
 #include "sfs_crypto.h"
 #include "sfs_record.h"
 #include "sfs_trie.h"   /* sfs_block_read_fn */
-#include "sfs_cow.h"    /* sfs_cow_io (alloc/write for the staging path) */
+#include "sfs_cow.h"    /* sfs_cow_io */
 
 /* Fail-closed bound on a stored meta blob (attr blobs are ~64 bytes; leave
  * generous headroom for future fields). Both sides of the codec check it. */
@@ -95,7 +81,7 @@ int sfs_xattr_reencode(const u8 *in, u32 in_len,
  * usable meta stream (absent, empty placeholder of a bare Engine::mkdir, or
  * hole location) — the caller applies default synthesis; -EBADMSG/-EUCLEAN/
  * -EINVAL on auth or codec failure (caller also falls back to defaults:
- * Availability > Integrity, docs 03 §7.2).
+ * Availability > Integrity).
  */
 int sfs_meta_read_attr(struct sfs_crypto *c, sfs_block_read_fn read, void *dev,
 		       const struct sfs_record *rec,
@@ -123,40 +109,25 @@ int sfs_meta_read_attr_blob(struct sfs_crypto *c, sfs_block_read_fn read,
 u32 sfs_attr_encode(const struct sfs_attr *a, u32 kind, u8 *out);
 
 /*
- * stage_meta_stream (store.rs:3420): allocate a LiveMid block via io->alloc
- * (BEFORE sealing — the addr is in the AAD), seal the blob under K_m with a
- * random nonce (raw store when meta_cipher != GCM), write the zero-padded
- * block via io->write, and emit the single-fragment meta StreamMeta wire
- * bytes into `sm_out` (capacity >= SFS_META_SM_MAX). Fresh VV {alias → 1}.
- * Returns 0 and *sm_len_out, or -ENOSPC/-ENOMEM/crypto errno.
+ * Seal `blob` into a fresh block (io->alloc, io->write) and describe it in
+ * *out, a stream with the version vector of `prior` (NULL: a new unit) bumped
+ * for `alias`. Release *out with sfs_meta_stream_free().
  */
-/*
- * Meta StreamMeta wire cap. Single-alias case = 53 bytes (4+8 + 4+12 + 4+12 +
- * 1 + 4 + 4). K-04: the meta VV now ACCUMULATES (foreign replica entries are
- * preserved on a kernel meta write), so the VV can carry multiple aliases;
- * sized for up to SFS_META_VV_MAX_ALIASES entries (2 + k*10 VV bytes) plus the
- * fixed fields, with a fail-closed bound in sfs_meta_stage_stream.
- */
-#define SFS_META_VV_MAX_ALIASES 16u
-#define SFS_META_SM_MAX 256u
-int sfs_meta_stage_stream(const struct sfs_cow_io *io, const u8 uuid[16],
-			  u16 alias, const u8 *prior_vv, u32 prior_vv_len,
-			  const u8 *blob, u32 blob_len,
-			  u8 *sm_out, u32 *sm_len_out);
+int sfs_meta_stage(const struct sfs_cow_io *io, const u8 uuid[16], u16 alias,
+		   const struct sfs_stream *prior, const u8 *blob, u32 blob_len,
+		   struct sfs_stream *out);
+void sfs_meta_stream_free(struct sfs_stream *s);
+
+/* The metadata of `rec` in another block, with the same version. The old block
+ * stays allocated. */
+int sfs_meta_move(const struct sfs_cow_io *io, struct sfs_record *rec);
 
 /*
- * write_meta (store.rs:3462): publish a successor record for the unit at
- * `head_addr` whose CONTENT stream is carried over UNCHANGED (verbatim
- * encoded clone — Rust re-encodes the cloned StreamMeta, which is
- * byte-identical) and whose meta stream is the freshly staged `blob`.
- * parent = head_addr, strains empty, signature absent, per-fragment suites
- * carried via the Rust collapse rule (frag_suites_carryover), db dropped
- * (db: None in write_meta — mirrored deliberately; same drop as the Rust
- * truncate/extend geometry ops). No content VV bump. Returns the new head
- * record address in *rec_addr_out.
+ * The plaintext of the metadata of `rec` in a fresh buffer (sfs_free). -ENOENT
+ * for none, -EBADMSG when it does not open.
  */
-int sfs_meta_commit_attr(const struct sfs_cow_io *io, u16 alias,
-			 const u8 uuid[16], u64 head_addr,
-			 const u8 *blob, u32 blob_len, u64 *rec_addr_out);
+int sfs_meta_open_stream(struct sfs_crypto *c, sfs_block_read_fn read,
+			 void *dev, const struct sfs_record *rec,
+			 u8 **blob, u32 *blob_len);
 
 #endif /* _SFS_META_H */

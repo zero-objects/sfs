@@ -79,13 +79,16 @@ fn main() -> ExitCode {
     };
     let path = &args.positionals[1];
     match inspect::unit_stat(&engine, path) {
-        Some(u) => {
+        Ok(Some(u)) => {
             // Meta-stream ATTR blob (authenticated read; absent => None).
-            let attr = engine
-                .read_meta(path)
-                .ok()
-                .flatten()
-                .and_then(|b| decode_attr(&b));
+            let meta = match engine.read_meta(path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    eprintln!("sfs-stat: metadata of {path}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let attr = meta.and_then(|b| decode_attr(&b));
             if args.json {
                 let mut j = serde_json::json!({
                     "path": u.path,
@@ -125,8 +128,12 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        None => {
+        Ok(None) => {
             eprintln!("sfs-stat: no such unit: {path}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("sfs-stat: {path}: {e}");
             ExitCode::FAILURE
         }
     }

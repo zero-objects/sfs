@@ -1,13 +1,10 @@
-//! Wireup + E2E tests for the 3-region block allocator (Task 4, D-14/D-21).
+//! Wireup tests for the 3-region block allocator (D-14/D-21).
 //!
 //! These tests use a real `Backend` (backed by a temp file via `tempfile`) so
 //! they exercise the full alloc → grow → alloc path.
 //!
-//! ## E2E status
-//!
-//! Full end-to-end tests (allocating inside a real write path) are marked
-//! `#[ignore]` and deferred to Task 9, when the persistence store and catalog
-//! exist and the allocator can be reconstructed after re-open.
+//! The allocator in the write path, rebuilt after a reopen, is tested in
+//! `write_path.rs` and by the models (`scenario_model.rs`, `enospc_model.rs`).
 
 use sfs_core::container::alloc::{round_up_to_block, Allocator, VTable};
 use sfs_core::container::backend::{Backend, BASE_BLOCK};
@@ -211,20 +208,6 @@ fn wireup_live_hwm_respects_head_hwm() {
     );
 }
 
-// ── E2E (deferred to Task 9) ──────────────────────────────────────────────────
-
-/// Full E2E test: integrated allocator in the real write path (catalog +
-/// persistence store present, allocator reconstructed after re-open).
-///
-/// Deferred: the persistence store and catalog do not exist yet (Task 9).
-/// The allocator is session-scoped; reconstruction after re-open is Task 9's
-/// responsibility.
-#[test]
-#[ignore = "deferred to Task 9: full E2E with persistence store + allocator reconstruction"]
-fn e2e_integrated_alloc_write_reopen() {
-    unimplemented!("Task 9 will implement this");
-}
-
 // ── C-01: forward allocs must never enter the WAL reservation ────────────────
 
 /// With a WAL region reserved, once the live/tail area is exhausted up to
@@ -263,4 +246,29 @@ fn wal_reservation_relocates_instead_of_overlapping() {
         loc.addr,
         loc.addr + round_up_to_block(loc.len as u64),
     );
+}
+
+/// Below a tail that lost its lower end lies what was dropped there, or a hole of the
+/// file.  A full disk has no room to write into a hole; the first allocation of a
+/// session failed for it, and every one after it.
+#[test]
+fn a_hole_below_the_tail_is_not_written() {
+    let block = BASE_BLOCK as u64;
+    let (_dir, mut b) = tmp_backend(64);
+    for dropped in [false, true] {
+        let mut alloc = Allocator::new(&b);
+        alloc.set_tail(60 * block, 64 * block, &[]);
+        alloc.tail_was_raised();
+        let content = [u8::from(dropped); BASE_BLOCK as usize];
+        if dropped {
+            b.write_at(59 * block, &content).unwrap();
+        }
+        b.fail_write_after(Some(0));
+        assert_eq!(alloc.alloc_aligned(&mut b, BASE_BLOCK, Region::LiveMid).is_err(), dropped);
+        b.fail_write_after(None);
+        alloc.alloc_aligned(&mut b, BASE_BLOCK, Region::LiveMid).unwrap();
+        let mut now = content;
+        b.read_at(59 * block, &mut now).unwrap();
+        assert_eq!(now, [0; BASE_BLOCK as usize]);
+    }
 }

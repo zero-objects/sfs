@@ -5,9 +5,8 @@
  * through struct sfs_crypto_backend (kernel crypto API in the module, OpenSSL
  * in the userspace harness) — this file never calls a cipher directly.
  *
- * Byte-exact against docs/kernel-driver/04-crypto.md (salts/infos verbatim,
- * §3 HKDF, §5 XTS, §6 GCM content, §7 GCM metadata) and its golden vectors
- * V1..V5 (§10). Rust provenance is cited inline where it clarifies intent.
+ * Byte-exact against crates/sfs-core/src/crypto, held to it by the vectors of
+ * sfs-mkgolden. docs/kernel-driver/04-crypto.md gives an overview.
  *
  * Pure C89 outside crypto; only memcpy plus the shared sfs_format.h helpers.
  */
@@ -19,6 +18,10 @@
 #else
 #include <string.h>
 #include <errno.h>
+/* Linux errno; the harness also builds on macOS. */
+#ifndef ENOKEY
+#define ENOKEY 126
+#endif
 #endif
 
 /*
@@ -36,7 +39,7 @@
  * T(i) = HMAC-SHA256(key = PRK, msg = T(i-1) ‖ info ‖ byte(i))  [Expand]
  * out  = (T(1) ‖ T(2) ‖ …)[0 .. out_len]
  *
- * (docs 04 §3.1; Rust hkdf 0.12.4 Hkdf::new(Some(salt),ikm).expand(info,out).)
+ * (Rust hkdf 0.12.4 Hkdf::new(Some(salt),ikm).expand(info,out).)
  */
 int sfs_hkdf_sha256(const struct sfs_crypto_backend *be,
 		    const u8 *salt, u32 salt_len,
@@ -67,7 +70,7 @@ int sfs_hkdf_sha256(const struct sfs_crypto_backend *be,
 		return -EINVAL;
 
 	/* Extract: PRK = HMAC(salt, ikm). salt is always present here (never a
-	 * NULL/zero salt — docs 04 §3.1). */
+	 * NULL/zero salt). */
 	ret = be->hmac_sha256(salt, salt_len, ikm, ikm_len, prk);
 	if (ret)
 		return ret;
@@ -122,7 +125,7 @@ int sfs_crypto_init(struct sfs_crypto *c,
 
 	/*
 	 * K_m = HKDF(ikm=root_key, salt="sfs-meta-key-salt-v1",
-	 *            info="sfs-meta-key-v1", L=32)  — docs 04 §3.2, mod.rs:61-69.
+	 *            info="sfs-meta-key-v1", L=32) .
 	 * Derived unconditionally: harmless for NONE/XTS containers (metadata is
 	 * plaintext there) and required for GCM containers. Golden meta_key §10.
 	 */
@@ -213,13 +216,13 @@ int sfs_header_mac(const struct sfs_crypto_backend *be, const u8 root_key[32],
 /*
  * Helper: HKDF with info = <literal prefix> ‖ ctx36. Used for the per-fragment
  * XTS tweak (ikm = root_key, NOT xts_key — see §5.2 warning) and the GCM nonce
- * (ikm = K_content_gcm since v12/D4c — docs 04 §6.1).
+ * (ikm = K_content_gcm since v12/D4c).
  */
 static int hkdf_prefix_ctx(const struct sfs_crypto_backend *be,
 			   const u8 *salt, u32 salt_len,
 			   const u8 ikm[32],
 			   const char *info_prefix, u32 info_prefix_len,
-			   const u8 ctx28[SFS_BLOCKCTX_LEN],
+			   const u8 ctx36[SFS_BLOCKCTX_LEN],
 			   u8 *out, u32 out_len)
 {
 	u8 info[64];   /* max here: 16 ("sfs-gcm-nonce-v1") + 36 = 52 */
@@ -227,276 +230,276 @@ static int hkdf_prefix_ctx(const struct sfs_crypto_backend *be,
 	if (info_prefix_len + SFS_BLOCKCTX_LEN > sizeof(info))
 		return -EINVAL;
 	memcpy(info, info_prefix, info_prefix_len);
-	memcpy(info + info_prefix_len, ctx28, SFS_BLOCKCTX_LEN);
+	memcpy(info + info_prefix_len, ctx36, SFS_BLOCKCTX_LEN);
 	return sfs_hkdf_sha256(be, salt, salt_len, ikm, 32,
 			       info, info_prefix_len + SFS_BLOCKCTX_LEN,
 			       out, out_len);
 }
 
-/* ── Content-fragment decrypt (docs 04 §4/§5/§6, §8 read-path) ───────────── */
+int sfs_gcm_derived_nonce(struct sfs_crypto *c,
+			  const u8 ctx36[SFS_BLOCKCTX_LEN],
+			  u8 nonce[SFS_GCM_NONCE_LEN])
+{
+	return hkdf_prefix_ctx(c->be,
+			       (const u8 *)SFS_GCM_NONCE_SALT,
+			       (u32)(sizeof(SFS_GCM_NONCE_SALT) - 1),
+			       c->gcm_ckey,
+			       SFS_GCM_NONCE_INFO,
+			       (u32)(sizeof(SFS_GCM_NONCE_INFO) - 1),
+			       ctx36, nonce, SFS_GCM_NONCE_LEN);
+}
+
+int sfs_xts_tweak(struct sfs_crypto *c, const u8 ctx36[SFS_BLOCKCTX_LEN],
+		  u8 tweak[16])
+{
+	return hkdf_prefix_ctx(c->be,
+			       (const u8 *)SFS_XTS_TWEAK_SALT,
+			       (u32)(sizeof(SFS_XTS_TWEAK_SALT) - 1),
+			       c->root_key,
+			       SFS_XTS_TWEAK_INFO,
+			       (u32)(sizeof(SFS_XTS_TWEAK_INFO) - 1),
+			       ctx36, tweak, 16);
+}
+
+static int content_gcm_open(struct sfs_crypto *c, const u8 *nonce,
+			    const u8 *aad, u32 aad_len, const u8 *in, u32 ct_len,
+			    const u8 *tag, u8 *out)
+{
+	if (!c->be->gcm_open || !c->gcm_ckey_ready)
+		return -EINVAL;
+#ifdef __KERNEL__
+	/* Per-mount gcm(aes) tfm keyed ONCE at mount: no setkey, no lock. */
+	if (sfs_kcrypto_gcm_active(c))
+		return sfs_kcrypto_gcm_open_mount(c, nonce, aad, aad_len, in,
+						  ct_len, tag, out);
+#endif
+	return c->be->gcm_open(c->gcm_ckey, nonce, aad, aad_len, in, ct_len,
+			       tag, out);
+}
+
+/* XTS of one fragment. The 64-byte key does not depend on the fragment, the
+ * tweak does. */
+static int content_xts(struct sfs_crypto *c, const u8 ctx36[SFS_BLOCKCTX_LEN],
+		       const u8 *in, u8 *out, u32 len, int encrypt)
+{
+	u8 xts_key[64];
+	u8 tweak[16];
+	int ret;
+
+	if (encrypt ? !c->be->xts_encrypt : !c->be->xts_decrypt)
+		return -EINVAL;
+	if (len < 16)				/* XTS minimum sector */
+		return -EINVAL;
+	ret = sfs_xts_tweak(c, ctx36, tweak);
+	if (ret)
+		return ret;
+#ifdef __KERNEL__
+	/* Per-mount tfm with the key set once: no setkey, no lock. */
+	if (sfs_kcrypto_xts_active(c))
+		return encrypt ? sfs_kcrypto_xts_encrypt(c, tweak, in, out, len)
+			       : sfs_kcrypto_xts_decrypt(c, tweak, in, out, len);
+#endif
+	ret = sfs_hkdf_sha256(c->be,
+			      (const u8 *)SFS_XTS_KEY_SALT,
+			      (u32)(sizeof(SFS_XTS_KEY_SALT) - 1),
+			      c->root_key, 32,
+			      (const u8 *)SFS_XTS_KEY_INFO,
+			      (u32)(sizeof(SFS_XTS_KEY_INFO) - 1),
+			      xts_key, sizeof(xts_key));
+	if (!ret)
+		ret = encrypt ? c->be->xts_encrypt(xts_key, tweak, in, out, len)
+			      : c->be->xts_decrypt(xts_key, tweak, in, out, len);
+	memset(xts_key, 0, sizeof(xts_key));
+	return ret;
+}
+
+/* ── Content fragments ───────────────────────────────────────────────────── */
 int sfs_decrypt_fragment(struct sfs_crypto *c, u16 suite,
 			 const struct sfs_blockctx *ctx,
-			 const u8 *in, u32 in_len, u8 *out, u32 *out_len)
+			 const u8 *in, u32 in_len, const u8 *tag,
+			 u8 *out, u32 *out_len)
 {
-	u8 ctx28[SFS_BLOCKCTX_LEN];
+	u8 ctx36[SFS_BLOCKCTX_LEN];
+	u8 nonce[SFS_GCM_NONCE_LEN];
 	int ret;
 
 	if (!c || !c->be || !ctx || !in || !out || !out_len)
 		return -EINVAL;
+	sfs_blockctx_bytes(ctx, ctx36);
 
 	switch (suite) {
 	case SFS_CIPHER_NONE:
-		/*
-		 * §4: identity — key/ctx ignored, ct_len == pt_len, no integrity.
-		 */
 		memcpy(out, in, in_len);
 		*out_len = in_len;
 		return 0;
 
-	case SFS_CIPHER_GCM: {
-		/* §6 (v12, D4c): ONE container content key K_content_gcm
-		 * (derived at init, c->gcm_ckey); nonce(12) = HKDF(ikm=K_content,
-		 * nonce-salt, nonce-info ‖ ctx36). AAD empty, stored =
-		 * ct_body ‖ tag16, pt_len = in_len - 16. */
-		u8 nonce[12];
-
-		if (!c->be->gcm_open)
-			return -EINVAL;
-		if (!c->gcm_ckey_ready)         /* init derives it; fail closed */
-			return -EINVAL;
-		if (in_len < SFS_GCM_TAG_LEN)   /* no room for the tag */
+	case SFS_CIPHER_GCM:		/* block = ct ‖ tag16 */
+		if (in_len < SFS_GCM_TAG_LEN)
 			return -EBADMSG;
+		in_len -= SFS_GCM_TAG_LEN;
+		tag = in + in_len;
+		ret = sfs_gcm_derived_nonce(c, ctx36, nonce);
+		if (!ret)
+			ret = content_gcm_open(c, nonce, NULL, 0, in, in_len,
+					       tag, out);
+		break;
 
-		sfs_blockctx_bytes(ctx, ctx28);
-
-		ret = hkdf_prefix_ctx(c->be,
-				      (const u8 *)SFS_GCM_NONCE_SALT,
-				      (u32)(sizeof(SFS_GCM_NONCE_SALT) - 1),
-				      c->gcm_ckey,
-				      SFS_GCM_NONCE_INFO,
-				      (u32)(sizeof(SFS_GCM_NONCE_INFO) - 1),
-				      ctx28, nonce, sizeof(nonce));
-		if (ret)
-			return ret;
-
-#ifdef __KERNEL__
-		/*
-		 * Fast path: per-mount gcm(aes) tfm keyed ONCE at mount with
-		 * K_content_gcm — no per-fragment setkey, no mutex, so decrypts
-		 * run lock-free and scale across CPUs (the XTS model; K-17's
-		 * per-CPU pool is gone).
-		 */
-		if (sfs_kcrypto_gcm_active(c)) {
-			ret = sfs_kcrypto_gcm_open_mount(c, nonce, in, in_len,
-							 out);
-			if (ret)
-				return ret;
-			*out_len = in_len - SFS_GCM_TAG_LEN;
-			return 0;
-		}
-#endif
-
-		/* AAD empty on the content path (§6.2). -EBADMSG on tag fail. */
-		ret = c->be->gcm_open(c->gcm_ckey, nonce, NULL, 0, in, in_len,
-				      out);
-		if (ret)
-			return ret;
-		*out_len = in_len - SFS_GCM_TAG_LEN;
-		return 0;
-	}
-
-	case SFS_CIPHER_XTS: {
-		/* §5: one fragment = one XTS sector. xts_key(64) is ctx-INDEPENDENT
-		 * (constant per container), tweak(16) depends on ctx28. ct_len == pt_len. */
-		u8 xts_key[64];
-		u8 tweak[16];
-
-		if (!c->be->xts_decrypt)
+	case SFS_CIPHER_GCM_RT:		/* block = ct, record = tag16 */
+		if (!tag)
 			return -EINVAL;
-		if (in_len < 16)                 /* XTS minimum sector (§5.4) */
+		ret = sfs_gcm_derived_nonce(c, ctx36, nonce);
+		if (!ret)
+			ret = content_gcm_open(c, nonce, NULL, 0, in, in_len,
+					       tag, out);
+		break;
+
+	case SFS_CIPHER_GCM_NT:		/* block = ct, record = nonce12 ‖ tag16 */
+		if (!tag)
 			return -EINVAL;
+		ret = content_gcm_open(c, tag, ctx36, sizeof(ctx36), in, in_len,
+				       tag + SFS_GCM_NONCE_LEN, out);
+		break;
 
-		sfs_blockctx_bytes(ctx, ctx28);
-
-		/* raw per-fragment tweak = HKDF(root, tweak-salt,
-		 * "sfs-xts-tweak-v1" ‖ ctx28) (§5.2). Needed on every path. */
-		ret = hkdf_prefix_ctx(c->be,
-				      (const u8 *)SFS_XTS_TWEAK_SALT,
-				      (u32)(sizeof(SFS_XTS_TWEAK_SALT) - 1),
-				      c->root_key,
-				      SFS_XTS_TWEAK_INFO,
-				      (u32)(sizeof(SFS_XTS_TWEAK_INFO) - 1),
-				      ctx28, tweak, sizeof(tweak));
-		if (ret)
-			return ret;
-
-#ifdef __KERNEL__
-		/*
-		 * Fast path: per-mount keyed tfm. The ctx-independent 64-byte key
-		 * was set ONCE at mount (sfs_kcrypto_setup) — since it never changes
-		 * per fragment there is no per-request setkey and no mount-wide
-		 * mutex, so decrypts run lock-free and scale across CPUs (§5.1).
-		 */
-		if (sfs_kcrypto_xts_active(c)) {
-			ret = sfs_kcrypto_xts_decrypt(c, tweak, in, out, in_len);
-			if (ret)
-				return ret;
-			*out_len = in_len;
-			return 0;
-		}
-#endif
-
-		/* Fallback: derive the ctx-independent key per call and hand the
-		 * whole (key, tweak) to the backend (§5.1). */
-		ret = sfs_hkdf_sha256(c->be,
-				      (const u8 *)SFS_XTS_KEY_SALT,
-				      (u32)(sizeof(SFS_XTS_KEY_SALT) - 1),
-				      c->root_key, 32,
-				      (const u8 *)SFS_XTS_KEY_INFO,
-				      (u32)(sizeof(SFS_XTS_KEY_INFO) - 1),
-				      xts_key, sizeof(xts_key));
-		if (ret)
-			return ret;
-
-		ret = c->be->xts_decrypt(xts_key, tweak, in, out, in_len);
-		if (ret)
-			return ret;
-		*out_len = in_len;   /* caller truncates to last_frag_length (§5.4) */
-		return 0;
-	}
+	case SFS_CIPHER_XTS:
+		ret = content_xts(c, ctx36, in, out, in_len, 0);
+		break;
 
 	default:
-		/* Unknown suite id (§1, §9). */
 		return -EINVAL;
+	}
+	if (ret)
+		return ret;
+	*out_len = in_len;
+	return 0;
+}
+
+int sfs_open_frag(struct sfs_crypto *c, const u8 uuid[16], u32 frag,
+		  const struct sfs_frag *f, const u8 *in, u8 *out, u32 *out_len)
+{
+	struct sfs_blockctx ctx;
+
+	memcpy(ctx.uuid, uuid, SFS_UUID_LEN);
+	ctx.frag = frag;
+	ctx.version = f->version;
+	ctx.key_epoch = c->key_epoch;
+	return sfs_decrypt_fragment(c, f->suite, &ctx, in, f->len,
+				    f->tag_len ? f->tag : NULL, out, out_len);
+}
+
+int sfs_seal_fragment(struct sfs_crypto *c, u16 suite,
+		      const struct sfs_blockctx *ctx,
+		      const u8 *in, u32 in_len, u8 *out, u8 *tag)
+{
+	u8 ctx36[SFS_BLOCKCTX_LEN];
+	int ret;
+
+	if (!c || !c->be || !ctx || !in || !out)
+		return -EINVAL;
+	sfs_blockctx_bytes(ctx, ctx36);
+
+	switch (suite) {
+	case SFS_CIPHER_NONE:
+		memcpy(out, in, in_len);
+		return 0;
+
+	case SFS_CIPHER_GCM_NT:
+		if (!tag || !c->be->gcm_seal || !c->gcm_ckey_ready)
+			return -EINVAL;
+		ret = sfs_rand_bytes(tag, SFS_GCM_NONCE_LEN);
+		if (ret)
+			return ret;
+#ifdef __KERNEL__
+		if (sfs_kcrypto_gcm_active(c))
+			return sfs_kcrypto_gcm_seal_mount(c, tag, ctx36,
+					sizeof(ctx36), in, in_len, out,
+					tag + SFS_GCM_NONCE_LEN);
+#endif
+		return c->be->gcm_seal(c->gcm_ckey, tag, ctx36, sizeof(ctx36),
+				       in, in_len, out,
+				       tag + SFS_GCM_NONCE_LEN);
+
+	case SFS_CIPHER_XTS:
+		return content_xts(c, ctx36, in, out, in_len, 1);
+
+	default:
+		return -EINVAL;		/* suites 1 and 3 are never written */
 	}
 }
 
-/* ── Content-fragment SEAL (exact inverse of sfs_decrypt_fragment) ───────── */
-int sfs_seal_fragment(struct sfs_crypto *c, u16 suite,
-		      const struct sfs_blockctx *ctx,
-		      const u8 *in, u32 in_len, u8 *out, u32 *out_len)
+int sfs_seal_frag(struct sfs_crypto *c, u16 suite, const u8 uuid[16], u32 frag,
+		  u64 version, const u8 *in, u32 in_len, u8 *out,
+		  struct sfs_frag *f)
 {
-	u8 ctx28[SFS_BLOCKCTX_LEN];
+	struct sfs_blockctx ctx;
+	int tag_len = sfs_record_tag_len(suite);
 	int ret;
 
-	if (!c || !c->be || !ctx || !in || !out || !out_len)
-		return -EINVAL;
+	if (tag_len < 0)
+		return tag_len;
+	memcpy(ctx.uuid, uuid, SFS_UUID_LEN);
+	ctx.frag = frag;
+	ctx.version = version;
+	ctx.key_epoch = c->key_epoch;
+	/* MAC first: `out` may be `in`. */
+	ret = sfs_frag_mac(c, uuid, SFS_STREAM_CONTENT, frag, version, in,
+			   in_len, f->mac);
+	if (ret)
+		return ret;
+	ret = sfs_seal_fragment(c, suite, &ctx, in, in_len, out, f->tag);
+	if (ret)
+		return ret;
+	f->version = version;
+	f->len = in_len;
+	f->suite = suite;
+	f->tag_len = (u8)tag_len;
+	return 0;
+}
 
-	switch (suite) {
-	case SFS_CIPHER_NONE:
-		/* §4: identity copy, ct_len == pt_len. */
-		memcpy(out, in, in_len);
-		*out_len = in_len;
+/* Length of `p` without its trailing zeros. */
+static u32 trimmed_len(const u8 *p, u32 len)
+{
+	static const u8 zeros[64];
+
+	while (len >= sizeof(zeros) &&
+	       memcmp(p + len - sizeof(zeros), zeros, sizeof(zeros)) == 0)
+		len -= sizeof(zeros);
+	while (len && p[len - 1] == 0)
+		len--;
+	return len;
+}
+
+int sfs_frag_mac(struct sfs_crypto *c, const u8 uuid[16], u8 stream, u32 frag,
+		 u64 version, const u8 *bytes, u32 len,
+		 u8 out[SFS_FRAG_MAC_LEN])
+{
+	static const char domain[] = "sfs-frag-mac-v1";
+	u8 head[15 + 16 + 1 + 4 + 8 + 4];
+	int i;
+
+	if (version == 0) {
+		memset(out, 0, SFS_FRAG_MAC_LEN);
 		return 0;
-
-	case SFS_CIPHER_GCM: {
-		/* §6 (v12, D4c): ONE container content key (c->gcm_ckey);
-		 * nonce(12) = HKDF(ikm=K_content, nonce-salt, nonce-info‖ctx36).
-		 * AAD empty, output = ct_body ‖ tag16, stored_len = in_len + 16. */
-		u8 nonce[12];
-
-		if (!c->be->gcm_seal)
-			return -EINVAL;
-		if (!c->gcm_ckey_ready)         /* init derives it; fail closed */
-			return -EINVAL;
-
-		sfs_blockctx_bytes(ctx, ctx28);
-
-		ret = hkdf_prefix_ctx(c->be,
-				      (const u8 *)SFS_GCM_NONCE_SALT,
-				      (u32)(sizeof(SFS_GCM_NONCE_SALT) - 1),
-				      c->gcm_ckey,
-				      SFS_GCM_NONCE_INFO,
-				      (u32)(sizeof(SFS_GCM_NONCE_INFO) - 1),
-				      ctx28, nonce, sizeof(nonce));
-		if (ret)
-			return ret;
-
+	}
+	if (!c->k_int_ready)
+		return -ENOKEY;
+	len = trimmed_len(bytes, len);
+	memcpy(head, domain, 15);
+	memcpy(head + 15, uuid, 16);
+	head[31] = stream;
+	for (i = 0; i < 4; i++)
+		head[32 + i] = (u8)(frag >> (8 * i));
+	for (i = 0; i < 8; i++)
+		head[36 + i] = (u8)(version >> (8 * i));
+	for (i = 0; i < 4; i++)
+		head[44 + i] = (u8)(len >> (8 * i));
 #ifdef __KERNEL__
-		/*
-		 * Fast path (mirror of the read side): seal on the per-mount
-		 * gcm(aes) tfm keyed ONCE at mount — no per-fragment setkey, no
-		 * mutex, concurrent seal workers scale across CPUs. Output
-		 * byte-identical to the serialised backend seal.
-		 */
-		if (sfs_kcrypto_gcm_active(c)) {
-			ret = sfs_kcrypto_gcm_seal_mount(c, nonce, in, in_len,
-							 out);
-			if (ret)
-				return ret;
-			*out_len = in_len + SFS_GCM_TAG_LEN;
-			return 0;
-		}
+	if (sfs_kcrypto_mac_active(c))
+		return sfs_kcrypto_mac(c, head, sizeof(head), bytes, len, out);
 #endif
-
-		ret = c->be->gcm_seal(c->gcm_ckey, nonce, NULL, 0, in, in_len,
-				      out);
-		if (ret)
-			return ret;
-		*out_len = in_len + SFS_GCM_TAG_LEN;
-		return 0;
-	}
-
-	case SFS_CIPHER_XTS: {
-		/* §5: one fragment = one XTS sector. Tweak(16) from ctx28,
-		 * xts_key(64) ctx-independent. Length-preserving; in_len >= 16
-		 * (caller pads sub-16 tails to min_plaintext_len). */
-		u8 xts_key[64];
-		u8 tweak[16];
-
-		if (!c->be->xts_encrypt)
-			return -EINVAL;
-		if (in_len < 16)
-			return -EINVAL;
-
-		sfs_blockctx_bytes(ctx, ctx28);
-
-		ret = hkdf_prefix_ctx(c->be,
-				      (const u8 *)SFS_XTS_TWEAK_SALT,
-				      (u32)(sizeof(SFS_XTS_TWEAK_SALT) - 1),
-				      c->root_key,
-				      SFS_XTS_TWEAK_INFO,
-				      (u32)(sizeof(SFS_XTS_TWEAK_INFO) - 1),
-				      ctx28, tweak, sizeof(tweak));
-		if (ret)
-			return ret;
-
-#ifdef __KERNEL__
-		/*
-		 * Fast path (mirror of the read side): per-mount keyed tfm. The
-		 * 64-byte key was installed ONCE at mount, so seals run with no
-		 * per-call setkey and no mount-wide mutex ⇒ concurrent across CPUs
-		 * (§5.1). This is what lets the parallel content seal scale.
-		 */
-		if (sfs_kcrypto_xts_active(c)) {
-			ret = sfs_kcrypto_xts_encrypt(c, tweak, in, out, in_len);
-			if (ret)
-				return ret;
-			*out_len = in_len;
-			return 0;
-		}
-#endif
-
-		ret = sfs_hkdf_sha256(c->be,
-				      (const u8 *)SFS_XTS_KEY_SALT,
-				      (u32)(sizeof(SFS_XTS_KEY_SALT) - 1),
-				      c->root_key, 32,
-				      (const u8 *)SFS_XTS_KEY_INFO,
-				      (u32)(sizeof(SFS_XTS_KEY_INFO) - 1),
-				      xts_key, sizeof(xts_key));
-		if (ret)
-			return ret;
-
-		ret = c->be->xts_encrypt(xts_key, tweak, in, out, in_len);
-		if (ret)
-			return ret;
-		*out_len = in_len;
-		return 0;
-	}
-
-	default:
+	if (!c->be->hmac_sha256_2)
 		return -EINVAL;
-	}
+	return c->be->hmac_sha256_2(c->k_int, sizeof(c->k_int), head,
+				    sizeof(head), bytes, len, out);
 }
 
 /* ── §7 metadata GCM-seal (records / trie nodes / meta-streams) ──────────── */
@@ -517,7 +520,8 @@ int sfs_meta_seal(struct sfs_crypto *c, const u8 nonce[12],
 
 	/* Key = K_m directly; caller supplies the nonce it will store and the
 	 * domain-separated AAD (§7.4). Output = ct ‖ tag16. */
-	ret = c->be->gcm_seal(c->meta_key, nonce, aad, aad_len, in, in_len, out);
+	ret = c->be->gcm_seal(c->meta_key, nonce, aad, aad_len, in, in_len, out,
+			      out + in_len);
 	if (ret)
 		return ret;
 	*out_len = in_len + SFS_GCM_TAG_LEN;
@@ -542,9 +546,11 @@ int sfs_meta_open(struct sfs_crypto *c, const u8 nonce[12],
 
 	/* Key = K_m directly, caller supplies the STORED nonce and the domain-
 	 * separated AAD (§7.4). Tag mismatch → -EBADMSG (§9). */
-	ret = c->be->gcm_open(c->meta_key, nonce, aad, aad_len, in, in_len, out);
+	in_len -= SFS_GCM_TAG_LEN;
+	ret = c->be->gcm_open(c->meta_key, nonce, aad, aad_len, in, in_len,
+			      in + in_len, out);
 	if (ret)
 		return ret;
-	*out_len = in_len - SFS_GCM_TAG_LEN;
+	*out_len = in_len;
 	return 0;
 }

@@ -1,4 +1,4 @@
-//! Sub-block packing of small units (D-2/D-15, item E).
+//! Sub-block packing of small units (D-2/D-15).
 //!
 //! The allocator packs content fragments whose *sealed* length is `< BASE_BLOCK`
 //! into shared `BASE_BLOCK`-aligned blocks (bump-allocated sub-slots), so a tiny
@@ -10,8 +10,10 @@
 //! - Overwriting one packed unit relocates it and leaves a co-resident unit
 //!   byte-intact (never overwritten in place).
 //! - History / checkout of a superseded packed version is intact.
-//! - Reopen still reads all packed data (session-only free map, but locations
-//!   carry the raw sub-block addr+len, so reads resolve after a fresh open).
+//! - Reopen still reads all packed data: locations carry the raw sub-block
+//!   addr+len.
+//! - Small metadata is packed as well, and the block comes back when nothing
+//!   names a part of it any more.
 
 use sfs_core::container::backend::BASE_BLOCK;
 use sfs_core::crypto::{CipherSuiteId, CIPHER_AES256_GCM, CIPHER_NONE, CIPHER_XTS_AES256};
@@ -30,7 +32,7 @@ fn content_block_bases(eng: &Engine, path: &str) -> BTreeSet<u64> {
         .as_ref()
         .expect("content stream");
     let mut set = BTreeSet::new();
-    for loc in &sm.locations {
+    for loc in sm.frags.iter().map(|f| &f.loc) {
         if loc.addr != 0 || loc.len != 0 {
             set.insert(loc.addr - (loc.addr % BASE_BLOCK as u64));
         }
@@ -45,8 +47,8 @@ fn only_frag_loc(eng: &Engine, path: &str) -> (u64, u32) {
     let sm = rec.streams[StreamKind::Content as usize]
         .as_ref()
         .expect("content stream");
-    assert_eq!(sm.locations.len(), 1, "expected a single-fragment tiny file");
-    let l = sm.locations[0];
+    assert_eq!(sm.frags.len(), 1, "expected a single-fragment tiny file");
+    let l = sm.frags[0].loc;
     (l.addr, l.len)
 }
 
@@ -210,7 +212,7 @@ fn history_of_superseded_packed_version_intact() {
 
     // The superseded v1 lives once in the self-describing tail (packed source
     // copied verbatim); history must list ≥2 versions and the oldest resolve to v1.
-    let hist = sfs_core::inspect::history(&eng, "/h");
+    let hist = sfs_core::inspect::history(&eng, "/h").unwrap();
     assert!(hist.len() >= 2, "expected ≥2 versions, got {}", hist.len());
     // Robust to history ordering: SOME version resolves to the superseded v1 and
     // SOME to the current v2 (both packed sub-slots, v1 copied verbatim to tail).
@@ -245,11 +247,81 @@ fn reopen_reads_all_packed_data() {
         eng.commit_batch().unwrap();
     }
 
-    // Fresh open: the PackAllocator is session-only, but each location carries
-    // the raw sub-block addr+len, so reads resolve against the reopened container.
     let eng = Engine::open(&path).unwrap();
     for (i, pl) in payloads.iter().enumerate() {
         let p = format!("/r{i}");
         assert_eq!(&eng.read(&p).unwrap(), pl, "reopened packed file {i}");
     }
+}
+
+// ── Metadata and the state a file is created with ───────────────────────────────
+
+/// 300 files with attributes and a little content take one block each for the
+/// record, and a small share of one for metadata and content.
+#[test]
+fn small_files_take_little_more_than_their_record() {
+    const FILES: u64 = 300;
+    let mut eng = Engine::create_in_memory_with_key([7; 32]).unwrap();
+    for i in 0..FILES {
+        let path = format!("/dir/f{i}");
+        eng.create_unit_with_meta(&path, &[i as u8; 90]).unwrap();
+        eng.write(&path, 0, &[i as u8; 200]).unwrap();
+    }
+    let taken = eng.alloc_live_hwm() - (eng.alloc_freed_bytes() - eng.alloc_freed_tail_bytes());
+    assert!(taken < (FILES + FILES / 4) * BASE_BLOCK as u64, "{taken} bytes for {FILES} files");
+    for i in 0..FILES {
+        let path = format!("/dir/f{i}");
+        assert_eq!(eng.read(&path).unwrap(), vec![i as u8; 200]);
+        assert_eq!(eng.read_meta(&path).unwrap().unwrap(), vec![i as u8; 90]);
+        assert_eq!(eng.history(&path).unwrap().len(), 1);
+    }
+    assert_eq!(eng.layout_conflicts().unwrap(), Vec::<String>::new());
+}
+
+/// Metadata that is changed over and over takes no more room: the blocks its
+/// parts lay in come back.
+#[test]
+fn changed_metadata_gives_its_blocks_back() {
+    let mut eng = Engine::create_in_memory_with_key([7; 32]).unwrap();
+    for i in 0..10 {
+        eng.create_unit_with_meta(&format!("/f{i}"), &[1; 90]).unwrap();
+        eng.write(&format!("/f{i}"), 0, &[1; 200]).unwrap();
+    }
+    let mut marks = Vec::new();
+    for round in 0..200u8 {
+        for i in 0..10 {
+            eng.write_meta(&format!("/f{i}"), &[round; 90]).unwrap();
+        }
+        marks.push(eng.alloc_live_hwm());
+    }
+    assert!(marks[199] <= marks[20] + 2 * BASE_BLOCK as u64, "{} -> {}", marks[20], marks[199]);
+    for i in 0..10 {
+        assert_eq!(eng.read_meta(&format!("/f{i}")).unwrap().unwrap(), vec![199; 90]);
+        assert_eq!(eng.read(&format!("/f{i}")).unwrap(), vec![1; 200]);
+    }
+    assert_eq!(eng.layout_conflicts().unwrap(), Vec::<String>::new());
+}
+
+/// The state without content a file is created with does not stay beside the
+/// first content, unless a commit names it.
+#[test]
+fn the_first_content_replaces_the_empty_state() {
+    let mut eng = Engine::create_in_memory_with_key([7; 32]).unwrap();
+    let parent = |eng: &Engine, path: &str| {
+        let addr = eng.head_record_addr(path).unwrap();
+        eng.read_record_at(addr).unwrap().parent
+    };
+    eng.create_unit_with_meta("/a", b"meta").unwrap();
+    eng.write("/a", 0, b"first").unwrap();
+    assert_eq!(parent(&eng, "/a"), None);
+    eng.write("/a", 0, b"other").unwrap();
+    assert!(parent(&eng, "/a").is_some());
+    assert_eq!(eng.history("/a").unwrap().len(), 2);
+
+    eng.create_unit_with_meta("/b", b"meta").unwrap();
+    let commit = eng.commit_scope(&["/b"], "empty", "").unwrap().unwrap();
+    eng.write("/b", 0, b"first").unwrap();
+    assert!(parent(&eng, "/b").is_some());
+    assert_eq!(eng.read_at_commit(commit, "/b").unwrap(), b"");
+    assert_eq!(eng.read_meta_at_commit(commit, "/b").unwrap().unwrap(), b"meta");
 }

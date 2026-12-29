@@ -1,29 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sfs.ko — POSIX ACLs (D3 second stage, write-26).
- *
- * ACLs are stored as the system.posix_acl_access / system.posix_acl_default
- * xattrs in the SAME meta-stream xattr section as user./trusted./security.
- * (sfs_xattr_store / sfs_xattr_sec_get). The VFS intercepts the
- * system.posix_acl_* names in vfs_get/setxattr and routes them through the
- * inode ops ->get_inode_acl / ->set_acl (there is NO s_xattr handler for the
- * system namespace — see the note in sfs_xattr.c), so we only implement those
- * two ops and advertise SB_POSIXACL.
- *
- * i_mode persistence: ->set_acl updates i_mode via posix_acl_update_mode and
- * then calls sfs_xattr_store, which arms a meta commit that re-encodes the
- * attr blob (i_mode included) from the inode — exactly the chmod path. Updating
- * i_mode BEFORE the store makes the new mode and the new ACL land in ONE commit.
+ * POSIX ACLs: stored as the extended attributes system.posix_acl_access and
+ * system.posix_acl_default, in the form getxattr() gives. Without
+ * CONFIG_FS_POSIX_ACL they stay in the container and mean nothing.
  */
-#include <linux/fs.h>
+#include "sfs_fs.h"
+
+#ifdef CONFIG_FS_POSIX_ACL
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
-#include <linux/xattr.h>
 #include <linux/slab.h>
+#include <linux/xattr.h>
 
-#include "sfs_fs.h"
-#include "sfs_internal.h"
-#include "sfs_meta.h"   /* sfs_xattr_sec_get */
+#include "sfs_meta.h"
 
 static const char *sfs_acl_xattr_name(int type)
 {
@@ -37,12 +26,8 @@ static const char *sfs_acl_xattr_name(int type)
 	}
 }
 
-/*
- * ->get_inode_acl: decode the stored system.posix_acl_* blob into a posix_acl.
- * Returns NULL when the unit carries no such ACL (VFS then falls back to the
- * mode bits). rcu=true would need a lock-free read of the section; we take the
- * leaf mutex, so bounce the VFS to the ref-walk with -ECHILD.
- */
+/* ->get_inode_acl: NULL without one, then the permission bits decide. The
+ * attributes are behind a mutex, so not under RCU. */
 struct posix_acl *sfs_get_acl(struct inode *inode, int type, bool rcu)
 {
 	struct sfs_inode_info *si = SFS_I(inode);
@@ -92,108 +77,104 @@ struct posix_acl *sfs_get_acl(struct inode *inode, int type, bool rcu)
 	return acl;
 }
 
-/* Serialise `acl` (or remove when NULL) into the system.posix_acl_* xattr. */
-static int sfs_acl_store(struct dentry *dentry, struct inode *inode, int type,
-			 struct posix_acl *acl)
+/* The value of the attribute, to kfree(); NULL without an ACL. */
+static void *acl_value(const struct posix_acl *acl, size_t *size)
 {
-	const char *name = sfs_acl_xattr_name(type);
-	u32 nlen;
-	int ret;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	void *value;
 
-	if (!name)
-		return -EINVAL;
-	nlen = (u32)strlen(name);
+	*size = 0;
+	if (!acl)
+		return NULL;
+	value = posix_acl_to_xattr(&init_user_ns, acl, size, GFP_NOFS);
+	return value ? value : ERR_PTR(-ENOMEM);
+#else
+	void *value;
+	int n;
 
-	if (acl) {
-		size_t size = posix_acl_xattr_size(acl->a_count);
-		u8 *buf = kmalloc(size, GFP_NOFS);
-
-		if (!buf)
-			return -ENOMEM;
-		ret = posix_acl_to_xattr(&init_user_ns, acl, buf, size);
-		if (ret < 0) {
-			kfree(buf);
-			return ret;
-		}
-		ret = sfs_xattr_store(dentry, inode, name, nlen, buf, size, 0);
-		kfree(buf);
-	} else {
-		ret = sfs_xattr_store(dentry, inode, name, nlen, NULL, 0, 0);
-		if (ret == -ENODATA)
-			ret = 0;   /* removing an absent ACL is a no-op */
+	*size = 0;
+	if (!acl)
+		return NULL;
+	*size = posix_acl_xattr_size(acl->a_count);
+	value = kmalloc(*size, GFP_NOFS);
+	if (!value)
+		return ERR_PTR(-ENOMEM);
+	n = posix_acl_to_xattr(&init_user_ns, acl, value, *size);
+	if (n < 0) {
+		kfree(value);
+		return ERR_PTR(n);
 	}
-	return ret;
+	return value;
+#endif
 }
 
-/*
- * ->set_acl: for an access ACL, fold the equivalent permission bits into
- * i_mode first (posix_acl_update_mode may also drop the ACL to NULL when it is
- * mode-equivalent), then persist mode + ACL in one meta commit.
- */
 int sfs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 		struct posix_acl *acl, int type)
 {
+	const char *name = sfs_acl_xattr_name(type);
 	struct inode *inode = d_inode(dentry);
 	umode_t mode = inode->i_mode;
-	bool update_mode = false;
-	int ret;
+	size_t size;
+	void *value;
+	int err;
 
+	if (!name)
+		return -EINVAL;
+	/* The permission bits are part of the access ACL, and one that says no
+	 * more than they do is not stored. */
 	if (type == ACL_TYPE_ACCESS && acl) {
-		ret = posix_acl_update_mode(idmap, inode, &mode, &acl);
-		if (ret)
-			return ret;
-		update_mode = true;
+		err = posix_acl_update_mode(idmap, inode, &mode, &acl);
+		if (err)
+			return err;
 	}
-
-	/* Update i_mode BEFORE the store so the armed meta commit captures it. */
-	if (update_mode) {
+	value = acl_value(acl, &size);
+	if (IS_ERR(value))
+		return PTR_ERR(value);
+	err = sfs_xattr_store(dentry, name, value, size, 0);
+	kfree(value);
+	if (err == -ENODATA && !acl)
+		err = 0;	/* there was none */
+	if (err)
+		return err;
+	if (mode != inode->i_mode) {
 		inode->i_mode = mode;
 		inode_set_ctime_current(inode);
+		sfs_mark_dirty(inode, SFS_W_ATTR);
 	}
-
-	ret = sfs_acl_store(dentry, inode, type, acl);
-	if (ret)
-		return ret;
-
 	set_cached_acl(inode, type, acl);
 	return 0;
 }
 
-/*
- * Default-ACL inheritance on create/mkdir/symlink. Call sfs_acl_prepare BEFORE
- * inode_init_owner (it folds the parent's default ACL into *mode, POSIX
- * default-ACL-overrides-umask semantics) and sfs_acl_apply AFTER d_instantiate
- * (the dentry must be live for the xattr store's path build). The access ACL
- * from posix_acl_create is stored VERBATIM — *mode already reflects it, so no
- * second mode fold.
- */
-int sfs_acl_prepare(struct inode *dir, umode_t *mode,
-		    struct posix_acl **default_acl, struct posix_acl **acl)
+static int put_inherited(struct inode *inode, int type, struct posix_acl *acl)
 {
-	/* *mode MUST carry the file-type bits: posix_acl_create decides via
-	 * S_ISDIR(*mode) whether to hand back the parent's default ACL as the
-	 * child's default (directory propagation). ->mkdir/->create pass the
-	 * type bit in via the caller. */
-	return posix_acl_create(dir, mode, default_acl, acl);
-}
+	size_t size;
+	void *value = acl_value(acl, &size);
+	int err;
 
-int sfs_acl_apply(struct dentry *dentry, struct inode *inode,
-		  struct posix_acl *default_acl, struct posix_acl *acl)
-{
-	int err = 0;
-
-	if (default_acl) {
-		err = sfs_acl_store(dentry, inode, ACL_TYPE_DEFAULT, default_acl);
-		if (!err)
-			set_cached_acl(inode, ACL_TYPE_DEFAULT, default_acl);
-		posix_acl_release(default_acl);
-	}
-	if (acl) {
-		if (!err)
-			err = sfs_acl_store(dentry, inode, ACL_TYPE_ACCESS, acl);
-		if (!err)
-			set_cached_acl(inode, ACL_TYPE_ACCESS, acl);
-		posix_acl_release(acl);
-	}
+	if (IS_ERR(value))
+		return PTR_ERR(value);
+	err = value ? sfs_xattr_put(inode, sfs_acl_xattr_name(type), value,
+				    size, 0) : 0;
+	kfree(value);
+	if (!err)
+		set_cached_acl(inode, type, acl);
 	return err;
 }
+
+int sfs_acl_inherit(struct inode *dir, struct inode *inode)
+{
+	struct posix_acl *default_acl, *acl;
+	int err;
+
+	/* Also applies the umask if `dir` has no default ACL. */
+	err = posix_acl_create(dir, &inode->i_mode, &default_acl, &acl);
+	if (err)
+		return err;
+	err = put_inherited(inode, ACL_TYPE_DEFAULT, default_acl);
+	if (!err)
+		err = put_inherited(inode, ACL_TYPE_ACCESS, acl);
+	posix_acl_release(default_acl);
+	posix_acl_release(acl);
+	return err;
+}
+#endif /* CONFIG_FS_POSIX_ACL */

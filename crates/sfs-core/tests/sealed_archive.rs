@@ -74,13 +74,14 @@ fn assert_contents(e: &Engine, files: &[(String, Vec<u8>)]) {
 fn fragment_bytes(archive: &[u8], e: &Engine, path: &str) -> Vec<Vec<u8>> {
     let rec = e.read_record_at(e.head_record_addr(path).unwrap()).unwrap();
     let sm = rec.streams[0].as_ref().unwrap();
-    sm.locations
+    sm.frags
         .iter()
+        .map(|f| &f.loc)
         .map(|loc| archive[loc.addr as usize..loc.addr as usize + loc.len as usize].to_vec())
         .collect()
 }
 
-// ── R2: reproducible ─────────────────────────────────────────────────────────
+// ── Reproducible ─────────────────────────────────────────────────────────
 
 #[test]
 fn two_packs_give_identical_bytes() {
@@ -140,9 +141,9 @@ fn unchanged_fragments_keep_their_ciphertext_across_releases() {
             assert_ne!(fa[1], fb[1], "changed fragment gets new bytes");
             let va = ea.read_record_at(ea.head_record_addr(path).unwrap()).unwrap();
             let vb = eb.read_record_at(eb.head_record_addr(path).unwrap()).unwrap();
-            let (ua, ub) = (&va.streams[0].as_ref().unwrap().unit_map, &vb.streams[0].as_ref().unwrap().unit_map);
-            assert_eq!(ua[0], ub[0]);
-            assert_ne!(ua[1], ub[1], "new content → new version → new nonce");
+            let (ua, ub) = (&va.streams[0].as_ref().unwrap().frags, &vb.streams[0].as_ref().unwrap().frags);
+            assert_eq!(ua[0].version, ub[0].version);
+            assert_ne!(ua[1].version, ub[1].version, "new content → new version → new nonce");
         } else {
             assert_eq!(fa, fb, "{path}: unchanged file keeps its ciphertext");
         }
@@ -182,8 +183,12 @@ fn archive_reads_like_a_mutable_container() {
         }
     }
     assert!(!m.is_sealed_archive());
+    // An archive holds files only; the mutable container has a unit for each
+    // of their directories as well.
     for prefix in ["", "/", "/a", "/a/", "/models/", "/nope/"] {
-        assert_eq!(e.list(prefix).unwrap(), m.list(prefix).unwrap(), "list {prefix:?}");
+        let mut want = m.list(prefix).unwrap();
+        want.retain(|p| !m.unit_summary(p).unwrap().is_dir);
+        assert_eq!(e.list(prefix).unwrap(), want, "list {prefix:?}");
     }
     for prefix in ["/", "/a/", "/a/b/", "/models/"] {
         let names = |v: Vec<sfs_core::version::store::DirEntry>| -> Vec<(String, bool)> {
@@ -223,7 +228,7 @@ fn salt_is_stamped_and_wrong_key_fails() {
     assert!(Engine::open_in_memory_with_key(a, [0u8; 32]).is_err());
 }
 
-// ── R1: read-only, section, on demand ─────────────────────────────────────────
+// ── Read-only, section, on demand ─────────────────────────────────────────
 
 #[test]
 fn opens_archive_without_write_permission() {
@@ -341,7 +346,7 @@ fn reads_only_what_is_needed() {
     assert_eq!(e.backend_read_ops(), 4);
 }
 
-// ── R3: compact ──────────────────────────────────────────────────────────────
+// ── Compact ──────────────────────────────────────────────────────────────
 
 #[test]
 fn archive_is_compact_without_zero_padding() {
@@ -400,7 +405,7 @@ fn tampering_is_detected() {
     let e = Engine::open_in_memory_with_key(archive.clone(), KEY).unwrap();
     let target = "/maps/base.json";
     let rec_addr = e.head_record_addr(target).unwrap() as usize;
-    let frag_addr = e.read_record_at(rec_addr as u64).unwrap().streams[0].as_ref().unwrap().locations[1].addr as usize;
+    let frag_addr = e.read_record_at(rec_addr as u64).unwrap().streams[0].as_ref().unwrap().frags[1].loc.addr as usize;
     let index_addr = e.header().roots.key_root as usize;
     assert_eq!(&archive[index_addr..index_addr + 8], &SEALED_INDEX_MAGIC);
     drop(e);
@@ -454,7 +459,7 @@ fn tampering_is_detected() {
 
     // Two equally long fragments of different files swapped.
     let e = Engine::open_in_memory_with_key(archive.clone(), KEY).unwrap();
-    let loc = |p: &str| e.read_record_at(e.head_record_addr(p).unwrap()).unwrap().streams[0].as_ref().unwrap().locations[0];
+    let loc = |p: &str| e.read_record_at(e.head_record_addr(p).unwrap()).unwrap().streams[0].as_ref().unwrap().frags[0].loc;
     let (x2, y2) = (loc("/a/b/d.bin"), loc("/a/b/c.bin"));
     assert_eq!(x2.len, y2.len, "4097 → 4096-byte first fragment, same as /a/b/c.bin");
     let mut swapped = archive.clone();

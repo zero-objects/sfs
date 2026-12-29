@@ -3,14 +3,14 @@
 //! Configuration is fully via environment variables; see [`sfs_saas::config::ServerConfig`].
 //! Secrets (at-rest passphrase) come from env only, never from argv.
 //!
-//! On SIGINT or SIGTERM: stops accepting connections, checkpoints the store, exits 0.
+//! On SIGINT or SIGTERM: stops accepting connections, checkpoints the account store and the reading client's store, exits 0.
 
 #![forbid(unsafe_code)]
 
 use std::fs;
 use std::io::BufReader;
 
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 fn main() -> std::process::ExitCode {
     // ── Structured logging ────────────────────────────────────────────────────
@@ -34,6 +34,9 @@ fn main() -> std::process::ExitCode {
         }
     };
 
+    // Before the stores are opened: they size themselves by it.
+    let open_files = sfs_saas::files::raise_open_files();
+
     // Log startup info — no secrets, no passphrase.
     let at_rest_label = match &cfg.at_rest {
         sfs_saas::config::AtRest::None => "none",
@@ -44,7 +47,9 @@ fn main() -> std::process::ExitCode {
         deploy_mode = ?cfg.deploy_mode,
         at_rest = at_rest_label,
         container_path = %cfg.container_path.display(),
+        reader_path = ?cfg.runtime.reader.as_ref().map(|r| &r.path),
         token_ttl_secs = cfg.token_ttl_secs,
+        open_files,
         "sfs-saas starting",
     );
 
@@ -63,33 +68,17 @@ fn main() -> std::process::ExitCode {
     rt.block_on(async_main(cfg))
 }
 
-async fn async_main(mut cfg: sfs_saas::config::ServerConfig) -> std::process::ExitCode {
+async fn async_main(cfg: sfs_saas::config::ServerConfig) -> std::process::ExitCode {
     use sfs_saas::config::DeployMode;
 
-    // ── Deployed-server signature policy ──────────────────────────────────────
-    // The library config default for `enforce_writer_signatures` is permissive
-    // (false) so embedded/test/local use of unsigned containers works.  A real
-    // *deployment* of this binary should verify writer signatures server-side, so
-    // the default here is ON: an operator opts out only by explicitly setting
-    // `SFS_ENFORCE_WRITER_SIGNATURES=0`.
-    if std::env::var("SFS_ENFORCE_WRITER_SIGNATURES").is_err() {
-        cfg.enforce_writer_signatures = true;
-        warn!(
-            "enforcing writer signatures by default; set SFS_ENFORCE_WRITER_SIGNATURES=0 \
-             to disable (server would then store records unverified — insecure)"
-        );
-    } else if !cfg.enforce_writer_signatures {
-        warn!(
-            "writer-signature enforcement is DISABLED via SFS_ENFORCE_WRITER_SIGNATURES; \
-             the server stores pushed records without verifying the writer trailer"
-        );
-    }
-
-    // ── Open EngineStore ──────────────────────────────────────────────────────
-    let store = match sfs_saas::store::EngineStore::open(&cfg.container_path, &cfg.at_rest) {
+    // ── Open AccountStore ─────────────────────────────────────────────────────
+    // SFS_CONTAINER_PATH holds the account container (credentials, wrapped
+    // keys, recovery material, token table).  A container written before the
+    // account/data split opens as-is; its data keys are ignored.
+    let accounts = match sfs_saas::account::AccountStore::open(&cfg.container_path, &cfg.at_rest) {
         Ok(s) => s,
         Err(e) => {
-            error!(error = %e, path = %cfg.container_path.display(), "failed to open store");
+            error!(error = %e, path = %cfg.container_path.display(), "failed to open account store");
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -103,11 +92,10 @@ async fn async_main(mut cfg: sfs_saas::config::ServerConfig) -> std::process::Ex
             );
 
             let handle = match sfs_saas::server::serve_http_with_config(
-                store,
+                accounts,
                 cfg.token_ttl_secs,
                 cfg.bind_addr,
                 cfg.rate.clone(),
-                cfg.enforce_writer_signatures,
                 cfg.runtime.clone(),
             )
             .await
@@ -135,7 +123,7 @@ async fn async_main(mut cfg: sfs_saas::config::ServerConfig) -> std::process::Ex
         DeployMode::InServerTls => {
             info!("deploy_mode=in-server-tls");
 
-            let (cert_der, key_der) = match load_cert_and_key(&cfg) {
+            let (chain, key_der) = match load_cert_and_key(&cfg) {
                 Ok(pair) => pair,
                 Err(e) => {
                     error!(
@@ -146,14 +134,13 @@ async fn async_main(mut cfg: sfs_saas::config::ServerConfig) -> std::process::Ex
                 }
             };
 
-            let handle = match sfs_saas::server::serve_tls_with_config(
-                store,
-                cert_der,
+            let handle = match sfs_saas::server::serve_direct(
+                accounts,
+                chain,
                 key_der,
                 cfg.token_ttl_secs,
                 cfg.bind_addr,
                 cfg.rate.clone(),
-                cfg.enforce_writer_signatures,
                 cfg.runtime.clone(),
             )
             .await
@@ -165,7 +152,7 @@ async fn async_main(mut cfg: sfs_saas::config::ServerConfig) -> std::process::Ex
                 }
             };
 
-            info!(addr = %handle.addr, "server listening (in-server-tls)");
+            info!(addr = %handle.addr, "server listening (in-server-tls; TCP and QUIC)");
 
             wait_for_shutdown_signal().await;
             info!("shutdown signal received — stopping");
@@ -200,12 +187,13 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-/// Load DER-encoded cert and key from the PEM paths in `cfg`.
+/// Load the DER-encoded certificate chain and the key from the PEM paths in
+/// `cfg`.
 ///
 /// Returns an error string if either path is missing or unreadable.
 fn load_cert_and_key(
     cfg: &sfs_saas::config::ServerConfig,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
+) -> Result<(Vec<Vec<u8>>, Vec<u8>), String> {
     let cert_path = cfg
         .tls_cert_path
         .as_ref()
@@ -220,31 +208,19 @@ fn load_cert_and_key(
     let key_bytes = fs::read(key_path)
         .map_err(|e| format!("cannot read key {}: {e}", key_path.display()))?;
 
-    // Parse PEM → DER.
-    let cert_der = parse_first_cert_der(&cert_bytes)
-        .ok_or_else(|| format!("no certificate found in {}", cert_path.display()))?;
-    let key_der = parse_first_key_der(&key_bytes)
+    // Parse PEM → DER.  Every certificate counts: the file holds the server's
+    // own first, then the ones that lead to a root the clients know.
+    let chain: Vec<Vec<u8>> = rustls_pemfile::certs(&mut BufReader::new(cert_bytes.as_slice()))
+        .map(|cert| cert.map(|c| c.to_vec()))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("bad certificate in {}: {e}", cert_path.display()))?;
+    if chain.is_empty() {
+        return Err(format!("no certificate found in {}", cert_path.display()));
+    }
+    // PKCS#8, SEC1 or PKCS#1.
+    let key = rustls_pemfile::private_key(&mut BufReader::new(key_bytes.as_slice()))
+        .map_err(|e| format!("bad private key in {}: {e}", key_path.display()))?
         .ok_or_else(|| format!("no private key found in {}", key_path.display()))?;
 
-    Ok((cert_der, key_der))
-}
-
-/// Extract the DER bytes of the first certificate from a PEM buffer.
-fn parse_first_cert_der(pem: &[u8]) -> Option<Vec<u8>> {
-    let mut reader = BufReader::new(pem);
-    let result = rustls_pemfile::certs(&mut reader)
-        .filter_map(|r| r.ok())
-        .next()
-        .map(|c| c.to_vec());
-    result
-}
-
-/// Extract the DER bytes of the first private key from a PEM buffer.
-fn parse_first_key_der(pem: &[u8]) -> Option<Vec<u8>> {
-    let mut reader = BufReader::new(pem);
-    let result = rustls_pemfile::pkcs8_private_keys(&mut reader)
-        .filter_map(|r| r.ok())
-        .next()
-        .map(|k| k.secret_pkcs8_der().to_vec());
-    result
+    Ok((chain, key.secret_der().to_vec()))
 }

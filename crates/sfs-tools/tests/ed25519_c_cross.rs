@@ -1,11 +1,11 @@
-//! WS10 cross-check: signatures produced by the KERNEL's Ed25519 port
+//! Cross-check: signatures produced by the KERNEL's Ed25519 port
 //! (`kernel/sfs_ed25519.c`, ref10 via orlp/ed25519) must verify under the
 //! Rust byte-authority (`sfs_core::crypto::sign` = ed25519-dalek v2
 //! `verify_strict`).
 //!
 //! The vectors below were emitted by the C core (deterministic RFC 8032
 //! signing over fixed seeds/messages). Regenerate with the `gensig` harness in
-//! the kernel tools (the historical WS10 note is in git history) — seeds are
+//! the kernel tools — seeds are
 //! `seed[i] = t*41 + i*3 + 5`, messages `msg[i] = i*11 + t` of length
 //! `t*19 % 98`, t = 0..6. The live per-run direction (dalek-sign → C-verify →
 //! C-sign byte-equality) is covered by `kernel/tools/sfs_edtest.c` against

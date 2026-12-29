@@ -1,27 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sfs forward-region block allocator (WS8 8.2b). See sfs_falloc.h for the
- * model and the one documented extension over the Rust reference
- * (deferred post-publish release of superseded committed trie nodes).
- *
- * Pure portable code — builds in the kernel and in the userspace harness.
+ * sfs block allocator. See sfs_falloc.h.
  */
 #include "sfs_falloc.h"
-
-#ifndef __KERNEL__
-#include <stdlib.h>
-#include <string.h>
-#include <errno.h>
-#define fa_alloc(n) malloc(n)
-#define fa_free(p)  free(p)
-#else
-#include <linux/slab.h>
-#include <linux/string.h>
-#include <linux/errno.h>
-#include <linux/mm.h>
-#define fa_alloc(n) kvmalloc(n, GFP_NOFS)
-#define fa_free(p)  kvfree(p)
-#endif
+#include "sfs_port.h"
 
 static u64 fa_round_up(u64 n)
 {
@@ -59,12 +41,12 @@ static int fl_reserve(struct sfs_flist *l, u32 need)
 	ncap = l->cap ? l->cap * 2 : 16;
 	while (ncap < l->n + need)
 		ncap *= 2;
-	nv = fa_alloc((size_t)ncap * sizeof(*nv));
+	nv = sfs_alloc((size_t)ncap * sizeof(*nv));
 	if (!nv)
 		return -ENOMEM;
 	if (l->v) {
 		memcpy(nv, l->v, (size_t)l->n * sizeof(*nv));
-		fa_free(l->v);
+		sfs_free(l->v);
 	}
 	l->v = nv;
 	l->cap = ncap;
@@ -81,8 +63,10 @@ static int fl_insert(struct sfs_flist *l, u64 addr, u64 len)
 	int r;
 
 	r = fl_reserve(l, 1);
-	if (r)
+	if (r) {
+		l->lost = 1;
 		return r;
+	}
 
 	i = fl_lower_bound(l, start);
 	j = i;
@@ -109,26 +93,51 @@ static int fl_insert(struct sfs_flist *l, u64 addr, u64 len)
 
 /* First-fit by lowest address; take `need` bytes from the extent's FRONT
  * (first_fit + remove_range, alloc.rs:153/:164). Returns addr or 0. */
+static u64 fl_take_at(struct sfs_flist *l, u32 i, u64 need)
+{
+	u64 addr = l->v[i].addr;
+
+	if (l->v[i].len == need) {
+		memmove(l->v + i, l->v + i + 1,
+			(size_t)(l->n - i - 1) * sizeof(*l->v));
+		l->n--;
+	} else {
+		l->v[i].addr += need;
+		l->v[i].len -= need;
+	}
+	return addr;
+}
+
 static u64 fl_take(struct sfs_flist *l, u64 need)
 {
 	u32 i;
 
-	for (i = 0; i < l->n; i++) {
-		if (l->v[i].len >= need) {
-			u64 addr = l->v[i].addr;
-
-			if (l->v[i].len == need) {
-				memmove(l->v + i, l->v + i + 1,
-					(size_t)(l->n - i - 1) * sizeof(*l->v));
-				l->n--;
-			} else {
-				l->v[i].addr += need;
-				l->v[i].len -= need;
-			}
-			return addr;
-		}
-	}
+	for (i = 0; i < l->n; i++)
+		if (l->v[i].len >= need)
+			return fl_take_at(l, i, need);
 	return 0;
+}
+
+/* The smallest extent of both lists that is long enough. */
+static u64 fl_take_best(struct sfs_flist *a, struct sfs_flist *b, u64 need)
+{
+	struct sfs_flist *l = a, *in = NULL;
+	u64 len = ~0ULL;
+	u32 i, at = 0;
+
+	for (;;) {
+		for (i = 0; i < l->n && len != need; i++) {
+			if (l->v[i].len >= need && l->v[i].len < len) {
+				len = l->v[i].len;
+				in = l;
+				at = i;
+			}
+		}
+		if (l == b)
+			break;
+		l = b;
+	}
+	return in ? fl_take_at(in, at, need) : 0;
 }
 
 /* Remove the intersection of [addr, addr+len) from `l`, splitting extents
@@ -139,12 +148,12 @@ static u64 fl_take(struct sfs_flist *l, u64 need)
 static void fl_remove_range(struct sfs_flist *l, u64 addr, u64 len)
 {
 	u64 end = addr + len;
-	u32 i = 0;
+	u32 i = fl_lower_bound(l, addr);
 
-	while (i < l->n) {
+	while (i < l->n && l->v[i].addr < end) {
 		u64 s = l->v[i].addr, e = l->v[i].addr + l->v[i].len;
 
-		if (e <= addr || s >= end) {
+		if (e <= addr) {
 			i++;
 			continue;
 		}
@@ -169,9 +178,17 @@ static void fl_remove_range(struct sfs_flist *l, u64 addr, u64 len)
 	}
 }
 
+static int fl_holds(const struct sfs_flist *l, u64 addr, u64 len)
+{
+	u32 i = fl_lower_bound(l, addr + 1);
+
+	return i < l->n && l->v[i].addr <= addr &&
+	       l->v[i].addr + l->v[i].len >= addr + len;
+}
+
 static void fl_clear(struct sfs_flist *l)
 {
-	fa_free(l->v);
+	sfs_free(l->v);
 	l->v = NULL;
 	l->n = l->cap = 0;
 }
@@ -194,13 +211,18 @@ void sfs_falloc_destroy(struct sfs_falloc *a)
 		fl_clear(&a->free_r[r]);
 	fl_clear(&a->deferred);
 	fl_clear(&a->deferred_live);
+	fl_clear(&a->deferred_part);
+	fl_clear(&a->dead);
+	fl_clear(&a->fresh);
 	fl_clear(&a->disc_pend);
 	fl_clear(&a->disc_ok);
 }
 
-/* Allocated space is live again: it must never reach the discard sets. */
+/* Allocated space is live again: it must never reach the discard sets, nor
+ * count as a dead part of a pack block. */
 static void fa_undiscard(struct sfs_falloc *a, u64 addr, u64 need)
 {
+	fl_remove_range(&a->dead, addr, need);
 	fl_remove_range(&a->disc_pend, addr, need);
 	fl_remove_range(&a->disc_ok, addr, need);
 }
@@ -215,50 +237,120 @@ static void fa_undiscard(struct sfs_falloc *a, u64 addr, u64 need)
  */
 static void fa_pack_close_if_freed(struct sfs_falloc *a, u64 addr, u64 len)
 {
-	if (a->pack_base &&
-	    addr < a->pack_base + SFS_BASE_BLOCK && addr + len > a->pack_base) {
-		a->pack_base = 0;
-		a->pack_used = 0;
+	struct sfs_pack *p;
+
+	for (p = a->pack; p < a->pack + SFS_PACK_N; p++)
+		if (p->base && addr < p->base + SFS_BASE_BLOCK &&
+		    addr + len > p->base)
+			p->base = p->used = 0;
+}
+
+void sfs_falloc_close_packs(struct sfs_falloc *a)
+{
+	memset(a->pack, 0, sizeof(a->pack));
+}
+
+/* Nothing names [addr, addr+len) of a pack block any more. A block all of whose
+ * bytes are dead is free. What finds no room on the list comes back with the
+ * next mount. */
+static void fa_part_died(struct sfs_falloc *a, u64 addr, u64 len)
+{
+	u64 start, end;
+	u32 i;
+
+	if (a->dead.n >= SFS_FALLOC_DEAD_MAX) {
+		a->dead.lost = 1;
+		return;
+	}
+	if (fl_insert(&a->dead, addr, len))
+		return;
+	i = fl_lower_bound(&a->dead, addr + 1);
+	start = fa_round_up(a->dead.v[i].addr);
+	end = a->dead.v[i].addr + a->dead.v[i].len;
+	end -= end % SFS_BASE_BLOCK;
+	if (start >= end)
+		return;
+	fl_remove_range(&a->dead, start, end - start);
+	fa_pack_close_if_freed(a, start, end - start);
+	fl_insert(&a->free_r[SFS_FREG_LIVE], start, end - start);
+	fl_insert(&a->disc_pend, start, end - start);
+}
+
+/* The two forward regions share their space: a rebuild puts every gap into the
+ * LIVE list. */
+static u64 fa_take(struct sfs_falloc *a, u64 need, int region)
+{
+	struct sfs_flist *other = &a->free_r[region == SFS_FREG_HEAD ?
+					     SFS_FREG_LIVE : SFS_FREG_HEAD];
+	u64 addr;
+
+	if (a->tight)
+		return fl_take_best(&a->free_r[region], other, need);
+	addr = fl_take(&a->free_r[region], need);
+	return addr ? addr : fl_take(other, need);
+}
+
+/* Neighbours on different lists are one gap. */
+static void fa_join(struct sfs_falloc *a)
+{
+	struct sfs_flist *head = &a->free_r[SFS_FREG_HEAD];
+
+	while (head->n) {
+		const struct sfs_fext *e = &head->v[head->n - 1];
+
+		if (fl_insert(&a->free_r[SFS_FREG_LIVE], e->addr, e->len))
+			return;
+		head->n--;
 	}
 }
 
 u64 sfs_falloc_alloc(struct sfs_falloc *a, u64 len, int region)
 {
 	u64 need = fa_round_up(len);
-	u64 addr = fl_take(&a->free_r[region], need);
+	u64 addr = fa_take(a, need, region);
 
+	if (!addr && a->frontier + need > a->cap) {
+		fa_join(a);
+		addr = fa_take(a, need, region);
+	}
 	if (!addr) {
 		if (a->frontier + need > a->cap)
 			return 0;   /* ENOSPC: frontier would cross tail_low */
 		addr = a->frontier;
 		a->frontier += need;
 	}
+	/* Not on the list, it counts as one of the published root. */
+	if (a->floor != SFS_FALLOC_NO_FLOOR && addr < a->floor)
+		fl_insert(&a->fresh, addr, need);
 	fa_undiscard(a, addr, need);
 	return addr;
 }
 
-u64 sfs_falloc_alloc_packed(struct sfs_falloc *a, u64 len)
+u64 sfs_falloc_alloc_packed(struct sfs_falloc *a, u64 len, int what)
 {
-	u64 base, used;
+	struct sfs_pack *p = &a->pack[what];
+	u64 addr;
 
 	/* Continue the open block iff the payload still fits; else open a
 	 * fresh whole BASE_BLOCK LiveMid block (frontier or freelist reuse,
 	 * exactly like a normal aligned content alloc). Mirror of the core
 	 * PackAllocator's deterministic bump/open-block rule. */
-	if (a->pack_base != 0 && a->pack_used + len <= (u64)SFS_BASE_BLOCK) {
-		base = a->pack_base;
-		used = a->pack_used;
-	} else {
+	if (!p->base || p->used + len > (u64)SFS_BASE_BLOCK) {
 		u64 blk = sfs_falloc_alloc(a, SFS_BASE_BLOCK, SFS_FREG_LIVE);
 
 		if (!blk)
 			return 0;
-		base = blk;
-		used = 0;
+		/* Nothing will use the rest of the block before. */
+		if (p->base && p->used < SFS_BASE_BLOCK)
+			fl_insert(&a->deferred_part, p->base + p->used,
+				  SFS_BASE_BLOCK - p->used);
+		p->base = blk;
+		p->used = 0;
 	}
-	a->pack_base = base;
-	a->pack_used = used + len;
-	return base + used;
+	addr = p->base + p->used;
+	fl_remove_range(&a->dead, addr, len);
+	p->used += len;
+	return addr;
 }
 
 u64 sfs_falloc_alloc_tail(struct sfs_falloc *a, u64 len)
@@ -266,7 +358,7 @@ u64 sfs_falloc_alloc_tail(struct sfs_falloc *a, u64 len)
 	u64 need = fa_round_up(len);
 	u64 addr = fl_take(&a->free_r[SFS_FREG_TAIL], need);
 
-	if (!addr) {   /* no dropped-slot reuse (WS11; alloc.rs:407) */
+	if (!addr) {   /* no dropped-slot reuse (alloc.rs:407) */
 		if (a->cap < need || a->cap - need < a->frontier)
 			return 0;
 		a->cap -= need;
@@ -294,6 +386,22 @@ int sfs_falloc_free(struct sfs_falloc *a, u64 addr, u64 len, int region)
 	return fl_insert(&a->free_r[region], addr, fa_round_up(len));
 }
 
+void sfs_falloc_adopt(struct sfs_falloc *a, u64 addr, u64 len)
+{
+	u64 end = addr + len, first = fa_round_up(addr);
+	u64 last = end - end % SFS_BASE_BLOCK;
+
+	if (first < last)
+		sfs_falloc_free(a, first, last - first, SFS_FREG_LIVE);
+	/* What is left of it at both ends lies in pack blocks. */
+	if (addr < first)
+		fa_part_died(a, addr, (end < first ? end : first) - addr);
+	if (last < first)
+		last = first;
+	if (last < end)
+		fa_part_died(a, last, end - last);
+}
+
 void sfs_falloc_begin(struct sfs_falloc *a)
 {
 	if (a->floor == SFS_FALLOC_NO_FLOOR || a->frontier < a->floor)
@@ -304,10 +412,12 @@ void sfs_falloc_retire_node(struct sfs_falloc *a, u64 addr)
 {
 	if (a->floor == SFS_FALLOC_NO_FLOOR)
 		return;   /* no scope: Rust free_node_cow no-op */
-	if (addr >= a->floor) {
+	if (addr >= a->floor ||
+	    fl_holds(&a->fresh, addr, SFS_TRIE_PAIR_SIZE)) {
 		/* Allocated within this commit — immediate reuse (Rust
 		 * free_reclaimable). Failure = safe leak. */
 		fa_pack_close_if_freed(a, addr, SFS_TRIE_PAIR_SIZE);
+		fl_remove_range(&a->fresh, addr, SFS_TRIE_PAIR_SIZE);
 		fl_insert(&a->free_r[SFS_FREG_HEAD], addr, SFS_TRIE_PAIR_SIZE);
 	} else {
 		/* Committed-root node: MUST stay intact until the header flip
@@ -322,7 +432,10 @@ void sfs_falloc_retire_block(struct sfs_falloc *a, u64 addr, u64 len)
 	 * until the header flip regardless of the reclaim floor — the block
 	 * belongs to the committed version being re-fragmented and must stay
 	 * intact until publish. Failure = safe leak (reclaimed on reopen). */
-	fl_insert(&a->deferred_live, addr, fa_round_up(len));
+	if (len < SFS_BASE_BLOCK)
+		fl_insert(&a->deferred_part, addr, len);
+	else
+		fl_insert(&a->deferred_live, addr, fa_round_up(len));
 }
 
 void sfs_falloc_publish(struct sfs_falloc *a)
@@ -342,7 +455,7 @@ void sfs_falloc_publish(struct sfs_falloc *a)
 				       a->deferred.v[i].len);
 		fl_insert(&a->free_r[SFS_FREG_HEAD], a->deferred.v[i].addr,
 			  a->deferred.v[i].len);   /* failure = safe leak */
-		/* WS8 retirement becomes a discard candidate too: it was
+		/* Retirement becomes a discard candidate too: it was
 		 * superseded by the commit THIS publish made durable, so it
 		 * enters pend now and ages at the NEXT publish. */
 		fl_insert(&a->disc_pend, a->deferred.v[i].addr,
@@ -364,6 +477,12 @@ void sfs_falloc_publish(struct sfs_falloc *a)
 	}
 	a->deferred_live.n = 0;
 
+	for (i = 0; i < a->deferred_part.n; i++)
+		fa_part_died(a, a->deferred_part.v[i].addr,
+			     a->deferred_part.v[i].len);
+	a->deferred_part.n = 0;
+
+	a->fresh.n = 0;
 	a->floor = SFS_FALLOC_NO_FLOOR;
 }
 
@@ -372,7 +491,43 @@ void sfs_falloc_abort(struct sfs_falloc *a)
 	a->deferred.n = 0;
 	/* Old root stays live → its re-chunked DATA blocks must remain allocated. */
 	a->deferred_live.n = 0;
+	a->deferred_part.n = 0;
+	a->fresh.n = 0;
 	a->floor = SFS_FALLOC_NO_FLOOR;
+}
+
+int sfs_falloc_tail_is_free(const struct sfs_falloc *a, u64 addr)
+{
+	return fl_holds(&a->free_r[SFS_FREG_TAIL], addr, SFS_BASE_BLOCK);
+}
+
+int sfs_falloc_lost(const struct sfs_falloc *a)
+{
+	return a->free_r[SFS_FREG_HEAD].lost || a->free_r[SFS_FREG_LIVE].lost ||
+	       a->dead.lost || a->deferred.lost || a->deferred_live.lost ||
+	       a->deferred_part.lost;
+}
+
+int sfs_falloc_tail_used(const struct sfs_falloc *a, u64 end, u32 *i, u64 *at,
+			 u64 *stop)
+{
+	const struct sfs_flist *l = &a->free_r[SFS_FREG_TAIL];
+
+	while (*i < l->n && l->v[*i].addr <= *at) {
+		if (l->v[*i].addr + l->v[*i].len > *at)
+			*at = l->v[*i].addr + l->v[*i].len;
+		++*i;
+	}
+	*stop = *i < l->n && l->v[*i].addr < end ? l->v[*i].addr : end;
+	return *at < *stop;
+}
+
+void sfs_falloc_close_top(struct sfs_falloc *a, u64 start)
+{
+	fl_remove_range(&a->free_r[SFS_FREG_TAIL], start, ~0ULL - start);
+	fa_undiscard(a, start, ~0ULL - start);
+	if (a->cap > start)
+		a->cap = start;
 }
 
 u64 sfs_falloc_free_bytes(const struct sfs_falloc *a, int region)
@@ -385,6 +540,60 @@ u64 sfs_falloc_free_bytes(const struct sfs_falloc *a, int region)
 	return total;
 }
 
+u8 sfs_falloc_fragsize_exp(const struct sfs_falloc *a, u64 need)
+{
+	u8 exp;
+
+	for (exp = SFS_MAX_FRAGSIZE_EXP; exp > SFS_FRAGSIZE_FLOOR_EXP; exp--) {
+		u64 room = (a->cap - a->frontier) >> exp;
+		u32 i;
+		int r;
+
+		for (r = SFS_FREG_HEAD; r <= SFS_FREG_LIVE; r++)
+			for (i = 0; i < a->free_r[r].n &&
+				    room << exp < need; i++)
+				room += a->free_r[r].v[i].len >> exp;
+		if (room << exp >= need)
+			break;
+	}
+	return exp;
+}
+
+u64 sfs_falloc_replaced(const struct sfs_falloc *a)
+{
+	u64 total = 0;
+	u32 i;
+
+	for (i = 0; i < a->deferred.n; i++)
+		total += a->deferred.v[i].len;
+	for (i = 0; i < a->deferred_live.n; i++)
+		total += a->deferred_live.v[i].len;
+	return total;
+}
+
+void sfs_falloc_raise_cap(struct sfs_falloc *a, u64 cap)
+{
+	if (cap <= a->cap)
+		return;
+	fl_remove_range(&a->free_r[SFS_FREG_TAIL], a->cap, cap - a->cap);
+	a->cap = cap;
+}
+
+void sfs_falloc_reset_forward(struct sfs_falloc *a, u64 frontier)
+{
+	a->free_r[SFS_FREG_HEAD].n = 0;
+	a->free_r[SFS_FREG_LIVE].n = 0;
+	/* Who walked the container found also what these had lost. */
+	a->free_r[SFS_FREG_HEAD].lost = 0;
+	a->free_r[SFS_FREG_LIVE].lost = 0;
+	a->dead.lost = 0;
+	a->deferred.lost = 0;
+	a->deferred_live.lost = 0;
+	a->deferred_part.lost = 0;
+	a->frontier = frontier;
+	fa_pack_close_if_freed(a, frontier, ~(u64)0 - frontier);
+}
+
 void sfs_falloc_note_freed(struct sfs_falloc *a, u64 addr, u64 len)
 {
 	fl_insert(&a->disc_pend, addr, fa_round_up(len));   /* best-effort */
@@ -395,7 +604,7 @@ int sfs_falloc_take_discardable(struct sfs_falloc *a,
 				int (*cb)(void *ud, u64 addr, u64 len),
 				void *ud, u64 *bytes_out)
 {
-	u64 wend = (winlen == ~0ULL) ? ~0ULL : start + winlen;
+	u64 wend = winlen > ~0ULL - start ? ~0ULL : start + winlen;
 	u32 i = 0;
 	int r;
 

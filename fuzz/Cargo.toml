@@ -1,0 +1,94 @@
+# libFuzzer on every decoder that takes foreign bytes: a container from someone
+# else, entries of a relay, requests to the server.  They may refuse them, never
+# panic or take memory without bound.  Beside the proptest suites
+# (tests/decode_adversarial.rs), which run in every CI build.
+#
+#   cargo +nightly fuzz run <target> -- -max_total_time=60
+[package]
+name = "sfs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sfs-core = { path = "../crates/sfs-core", package = "zero-sfs-core" }
+sfs-sync = { path = "../crates/sfs-sync", package = "zero-sfs-sync" }
+sfs-saas = { path = "../crates/sfs-saas", package = "zero-sfs-saas" }
+sfs-nosql = { path = "../crates/sfs-nosql", package = "zero-sfs-nosql" }
+
+# Not part of the workspace: it needs nightly and a sanitizer.
+[workspace]
+
+[[bin]]
+name = "unit_record"
+path = "fuzz_targets/unit_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "before_v14"
+path = "fuzz_targets/before_v14.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "commit"
+path = "fuzz_targets/commit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "evicted_block"
+path = "fuzz_targets/evicted_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "writerset"
+path = "fuzz_targets/writerset.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keys"
+path = "fuzz_targets/keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "header"
+path = "fuzz_targets/header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ring"
+path = "fuzz_targets/ring.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nosql_record"
+path = "fuzz_targets/nosql_record.rs"
+test = false
+doc = false
+bench = false

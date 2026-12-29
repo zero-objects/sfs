@@ -2,12 +2,12 @@
 
 *Filedata graph with byte-exact superseding lineage, built for agentic time and many machines. — As of: 2026-06-23.*
 
-This document is a **complete solution strategy**. All Decision Points (D-0 through D-23) were discussed and decided jointly; the rationales are given alongside each. Section 12 is Addendum A (NoSQL surface), Section 13 is Addendum B (WASM execution model). Aligned with [Zero-Principle](../../../../../zero_concept/docs/groundwork/manifest/manifest-ai.md); positioned as **graph-based tool + substrate + standalone product** (owing to its own SaaS layer) at the same time.
+This document is a **complete solution strategy**. All Decision Points (D-0 through D-23) were discussed and decided jointly; the rationales are given alongside each. Section 12 is Addendum A (NoSQL surface), Section 13 is Addendum B (WASM execution model). Positioned as **graph-based tool + substrate + standalone product** (owing to its own SaaS layer) at the same time.
 
 > **Reality check (as of 2026-07-20).** This document is the *design*; where implementation and design diverge, the following facts hold (the details appear as *Amendments* at the affected places):
-> - **The kernel driver is the primary FS surface.** The design lists the native FS driver under "Open" (D-23); in reality a complete in-kernel driver exists (`sfs.ko`, ~22,500 lines of C, full VFS tables including in-kernel AEAD/XTS/Ed25519, page cache, xattr/ACL, NFS export). The FUSE mount (Section 8) remains the portable path; the performant path is the kernel driver.
-> - **Format is v12-only, no "arbitrary reader".** The Zero-Lock-In / self-describing claim holds conceptually; in practice the container is read only by the **exactly matching sfs reader** from `SFS_FORMAT_VERSION` 12 onward (clean cut: salt + **one** content key (D4c) + xattr streams (D3) + Argon2id KDF (D8c)). Older containers are **not** migrated.
-> - **POSIX metadata is further along than in the original design:** persistent hardlink aliases, nanosecond times, xattrs/ACL, and mount-side write batching are implemented. Still incomplete are chiefly `nlink` accounting / alias cache invalidation; on top of that the catalog remains expensive per file. Therefore still not a general-purpose filesystem.
+> - **The kernel driver is the primary FS surface.** The design lists the native FS driver under "Open" (D-23); in reality a complete in-kernel driver exists (`sfs.ko`, ~26,000 lines of C, full VFS tables including in-kernel AEAD/XTS/Ed25519, page cache, xattr/ACL, NFS export). The FUSE mount (Section 8) remains the portable path; the performant path is the kernel driver.
+> - **One format at a time, no "arbitrary reader".** The Zero-Lock-In / self-describing claim holds conceptually; in practice the container is read only by the **exactly matching sfs reader** from `SFS_FORMAT_VERSION` 12 onward (clean cut: salt + **one** content key (D4c) + xattr streams (D3) + Argon2id KDF (D8c)). Older containers are **not** migrated. Since 1.0.0-rc.3 the Rust core writes v14 and reads v12 and v13 (the first changing call or `sfs upgrade` lifts them to v14; see `docs/references/format-versioning.md`); the kernel driver takes v14 only.
+> - **POSIX metadata is further along than in the original design:** hard links, nanosecond times (also of directories), xattrs/ACL, and mount-side write batching are implemented. The catalog remains expensive per file. Therefore still not a general-purpose filesystem.
 > - **Internal `.sfs/` namespace:** internal engine keys are relative (`.sfs/...`), mounted user paths are absolute (`/...`). As a result the internal keys appear in neither the FUSE nor the kernel root scan; this is a namespace invariant, not an after-the-fact FUSE filter.
 
 ---
@@ -57,8 +57,12 @@ One core engine, several surfaces, a deliberately "dumb, blind" backend.
    └─ Sync engine (binary delta protocol, always encrypted in transit)
         │
         ├─ Local daemon: several clients/agents on the same container (no network)
-        └─ ZERO-KNOWLEDGE SaaS (blob store): knows only {encrypted blocks,
-           size, account mapping}. Passwordless ZK auth (SRP-6a). No plaintext, ever.
+        └─ SaaS (relay + account service), client-side-encrypted transport: the
+           relay forwards ring entries between the peers of a container and sees
+           {channel id, access secret, sizes, times, entry headers} and, in the
+           entries, unit uuids, version vectors, fragment versions and the signed,
+           unencrypted Writer-Set (SECURITY-MODEL §1). An optional reading client
+           stores the sealed entries. SRP-6a auth. No plaintext, no keys.
 ```
 
 **Core principle: storage is decoupled from the access form.** The same engine mounts a folder, runs in-memory in a cloud app, or serves as a session store. All the intelligence (deltas, merges, crypto, commits) lives in the client / in the engine. This fulfills Zero-Out-of-Band (everything relevant in the substrate, nothing hidden in the server) and Zero-Dependency (SaaS switchable off; runnable purely locally).
@@ -82,7 +86,7 @@ Five building blocks, modeled on Zero's vocabulary, made FS-concrete:
 - **File = ordered chunk list** (unit map), small files are packed. Enables partial reading/syncing.
 - **`fragsize` derived from the unit size at write time** (not from a fixed threshold table). *(Amendment 2026-07: the actually implemented derivation is an **exponent staircase**, not `clamp(next_pow2(size/n))`.)* The exponent grows as `10 + 2^k`, practically reachable are `exp ∈ {12, 14, 18, 22}` (4 KiB … 4 MiB), clamped to `[12, 22]`; the fragment count thus scales as **~√unit_size** instead of linearly — e.g. 5 MiB → 20 fragments, 300 MB → `exp 22` (4 MiB) → **~75 fragments** (not ~2500). Stored as a **1-byte exponent** (`fragsize = 1<<exp`); constant within a unit version → offset→index stays `offset >> exp` (O(1)). Byte authority: `block.rs` (core) / `sfs_format.h` (kernel, mirrored byte-exact).
 - **Consequence:** if a unit grows past a power-of-two boundary, `fragsize` changes → the unit is re-chunked (all chunk IDs new, no delta gain across the jump). Rare edge case; for size-stable files `fragsize` is stable and deltas apply normally.
-- **Re-chunk history semantics (Amendment 2026-07-12, decided with Sandra — Option B):** a re-chunk is a *re-fragmentation of the same logical version*, **not a new content version**. On the boundary jump the old fragments are therefore preserved as evictable history (D-17) in the eviction tail **only if** they are **commit-pinned** (named scope, cf. D-3 / "Nobody commits anything unless they want to draw a named scope"). **Non-pinned** old fragments are **released immediately** (back to the allocator), not copied as history. Rationale: without a named scope, the pre-rechunk fragmentation of identical bytes is not its own lineage point (D-3 would thin it out anyway) — preserving it would only transiently bloat the tail (measured ~3.2× write amplification with multi-band streaming appends: 8.2 GiB physical for 2.56 GiB logical → ENOSPC risk on tight containers, large-seqwrite loss against ext4). Commit-pinned checkpoints stay intact. Implementation (byte authority): `stage_rechunk` (core) / `cow_rechunk` (kernel) evicts **pinned** old fragments into history and releases **non-pinned** ones; on-disk bytes of the new geometry unchanged.
+- **Re-chunk history semantics (Amendment 2026-07-12):** a re-chunk is a *re-fragmentation of the same logical version*, **not a new content version**. On the boundary jump the old fragments are therefore preserved as evictable history (D-17) in the eviction tail **only if** they are **commit-pinned** (named scope, cf. D-3 / "Nobody commits anything unless they want to draw a named scope"). **Non-pinned** old fragments are **released immediately** (back to the allocator), not copied as history. Rationale: without a named scope, the pre-rechunk fragmentation of identical bytes is not its own lineage point (D-3 would thin it out anyway) — preserving it would only transiently bloat the tail (measured ~3.2× write amplification with multi-band streaming appends: 8.2 GiB physical for 2.56 GiB logical → ENOSPC risk on tight containers, large-seqwrite loss against ext4). Commit-pinned checkpoints stay intact. Implementation (byte authority): `stage_rechunk` (core) / `cow_rechunk` (kernel) evicts **pinned** old fragments into history and releases **non-pinned** ones; on-disk bytes of the new geometry unchanged.
 - **Trade-off balance (deliberately chosen):** the *first* write is somewhat more expensive — not through chunking CPU (fixed-size is cheaper than CDC, no rolling hash), but because the size must be known to pick `fragsize` (unbounded streams: provisional `fragsize` + one re-chunk at finalize). In return the **continuous sync is cheaper**: stable boundaries → only the changed fixed blocks travel, O(1) localized, version book per unit tiny. In the agentic/multi-machine workload (write once, sync a thousand times) this is the right balance.
 - **Exact EOF:** `last_frag_length` (≤4 B, since `< fragsize`) → total size = `(n-1) × fragsize + last_frag_length`.
 
@@ -134,6 +138,7 @@ The "filedata graph" is **not a fat object graph** but decomposes into decoupled
 - **ID catalog:** `uuid → Unit-Record-Adresse`. **Relocation writes only here** (D-14 overflow cheap).
 
 - **`uuid` = OS GUID (UUID128)**, generable coordination-free regardless of device → no central assignment, no collision. Fulfills offline-first/Zero-Dependency.
+- **Leaves hold many entries (1.0.0-rc.3):** a leaf is filled with neighbouring keys before it is split, so 10 000 files take some 200 nodes in the two catalogs, and a listing reads that many. One leaf per key, as before, cost 16 KiB per file.
 - **Trie nodes = blocks**, subtrees reference **absolute block addresses + backup copy** (crash/corruption-safe; fits the atomic commit).
 - **Hot-path resolve:** on *open* `path → key catalog → uuid → ID catalog → address` (2 trie walks, ~10 steps, cached thereafter); the byte read itself stays contiguous (D-14). UUID-native surfaces (e.g. doc store) skip the key catalog.
 - Hardlinks/aliases = multiple path keys → same `uuid`.
@@ -169,7 +174,7 @@ Central design decision from the speed dedication: **"current" and "history" are
 
 ### Container layout (D-14 — decided: segment-structured, media-agnostic)
 
-**Layout default (Amendment 2026-07-12, decided with Sandra): static 3-region layout — catalog-front.** `[Catalogs-Head (grows forward)][Live-Units (front-to-back)][Eviction-Tail (grows backward)]`. Rationale: sfs targets flash/NVMe (no seek penalty) + metadata-heavy agentic workloads; a front-clustered catalog keeps the hot trie nodes (prefix `ls`, rename, resolve) together and cache-warm, and the dual-random-UUID catalog does not fit cleanly onto a block-group segment model anyway. Designed for **gaps** (in-place growth) *and* **trimmable**. Principle: don't fight the hardware — aligned I/O, leave physical placement to the controller/FTL.
+**Layout default (Amendment 2026-07-12): static 3-region layout — catalog-front.** `[Catalogs-Head (grows forward)][Live-Units (front-to-back)][Eviction-Tail (grows backward)]`. Rationale: sfs targets flash/NVMe (no seek penalty) + metadata-heavy agentic workloads; a front-clustered catalog keeps the hot trie nodes (prefix `ls`, rename, resolve) together and cache-warm, and the dual-random-UUID catalog does not fit cleanly onto a block-group segment model anyway. Designed for **gaps** (in-place growth) *and* **trimmable**. Principle: don't fight the hardware — aligned I/O, leave physical placement to the controller/FTL.
 
 **Documented scaling path (not default): repeating segments** `[segment index for x units][linear space]…` (ext4 block-group-like) — sensible only once HDD/giant cold scale is targeted or catalog contention becomes the parallelism bottleneck. Deliberately deferred: the seek-avoidance advantage is an HDD matter that flash makes free, and it would sacrifice the catalog locality that the target workload needs.
 
@@ -210,6 +215,7 @@ Every **unit head has a strict structure with start magic + head + CRC**; evicte
 
 - **Scan recovery:** scan through unallocated/raw regions, check `Magic + Head + CRC` at each block start → lost entries (e.g. with a damaged catalog) are found and re-indexed.
 - Together with the **backup trie nodes (D-18)** and the self-describing evicted blocks, both the current state *and* the history are recoverable — even if catalogs/header are damaged. Robustness "deep at the FS level".
+- *(format v14)* A unit record names its directory and its name there, so a lost key catalog is rebuilt with the paths (`fsck.sfs -y`). Records from before v14 carry no name; those units go to `.sfs/lost+found/`. A container that cannot be rebuilt in place, because its key ring is lost, is copied into a new one with `sfs salvage`; the source is only read.
 
 ---
 
@@ -231,6 +237,7 @@ Binary, byte-oriented model — no line semantics (a UI may render bytes as text
 - Client and SaaS exchange **only encrypted blocks + minimal sync metadata** (version vectors + fragment versions `B`). "have/want" reconciliation on **versions** (block-granular via `B`) — the server learns nothing about content.
 - **Push:** upload missing encrypted blocks + encrypted superseding/strain structure. **Pull:** "what is new since vector-clock state X", load missing blocks, materialize head locally.
 - **Always encrypted in transit** (TLS) *and* at rest (blocks pre-encrypted client-side).
+- **Two paths since rc.3.** The incremental path is the ring at the relay (`RingClient::publish`/`pull`, entries `SFr1`); the full reconciliation above is F7 (`SyncEngine::sync`), run against the reading client, another replica (over a connection the relay arranges) or a directly reachable `sfs-peer` when the ring has a gap (relay restart, eviction, re-key) or carried a change without its blocks. Details: [`references/relay-protocol.md`](references/relay-protocol.md).
 
 **Crypto agility (D-7 — decided, pluggable backend):**
 - The **cipher mode is part of a per-container negotiable, swappable crypto backend** — not hardwired. *(Amendment: the suite stands as a **header field per container** (`cipher` / `content_cipher`) plus an optional **per-record override** (`content_suite`) — **not** as a per-block tag. Since v12/D4c the container derives **one** content key; uniqueness is carried by the per-fragment nonce, not per-block keys.)*
@@ -238,14 +245,15 @@ Binary, byte-oriented model — no line semantics (a UI may render bytes as text
 - **Integrity is a property of the cipher suite — no separate hash:** since content hashing was dropped (D-15/D-16), the *chosen* suite provides tamper evidence. **AEAD** (e.g. GCM, auth tag per fixed-size chunk) for multi-user/untrusted/P2P — tampering makes the decryption itself fail, no dangling hash that only says "does not match". **XTS** (fastest random access, no auth) for single-user/trusted, where medium ECC + TLS cover accidental corruption. Selectable per container (part of crypto agility).
 
 **Zero-Knowledge SaaS (D-8, D-9 — decided):**
-- **Role: blob store** (star-shaped) as base + **local daemon** for multiple clients/agents on the same container (no network). **P2P/relay** as a later extension.
-- Stores exclusively `{encrypted blocks, block sizes, account assignment, encrypted structure metadata}`. **No filenames, no paths, no plaintext** — paths/names are themselves encrypted fragments. Server function: availability + transport + billing by physical size. "Provably secure" literally: the operator *cannot* access cryptographically.
-- **Strictly only blobs per account.** **No cross-user dedup** (would leak equality → confirmation-of-file / fingerprinting attacks) — and also no cross-unit dedup *within* a container, since ≈0/pointless (D-15). **No server search.** Search = client-side index, synced as encrypted blobs.
-- **Auth: SRP-6a** (Secure Remote Password, as in the Ifyna backend). Server stores only a verifier, never sees the password. *(Amendment: SRP-6a authenticates the session; the **container root key** is wrapped by a **standalone Argon2id(password) KEK** (D8c) — both paths start at the password, but the wrap key is not the SRP session secret.)* A login unlocks the crypto locally, without the server ever seeing a key.
+- **Role: relay** (SaaS peering, 1.0.0-rc.3; replaces the per-account blob store of rc.1/rc.2) + **local daemon** for multiple clients/agents on the same container (no network). The server keeps **no sync data per account**. The peers of one container derive a channel from their root key and exchange their changes as entries in a bounded ring at the relay (`SFr1`, F-A3). The wire protocol is in [`references/relay-protocol.md`](references/relay-protocol.md). The relay also brings two replicas together that run at the same time (mediation over QUIC): directly where their NATs allow it, else it passes their stream on. Between them runs TLS 1.3 with a key derived from the root key, so the relay cannot read or stand in between.
+- **Reading client (F-A6, optional).** A server started with `SFS_READER_PATH` can run a client without keys that an account switches on (`PUT /v1/reader`). It stores every entry it sees (sealed records, blocks, version vectors, Writer-Set, key grants) under a key derived from account and channel id, and serves them under `/v1/ch/<id>/store/…` so that a replica that missed the ring catches up over F7. Without it, F7 needs another replica that is there at the same time.
+- The server sees `{channel id, access secret, entry sizes, times, entry headers}` and, in the entry bodies, `{unit uuids, version vectors, fragment numbers and versions, the grantee keys of key grants}` and the Writer-Set, which is signed but **not encrypted** (owner key, member and removed member keys, epochs; the same keys link containers). With the reading client on it also holds `{encrypted blocks and records, version vectors, Writer-Set, key grants, sizes}` at rest. **No filenames, no paths, no plaintext, no keys** — paths/names are themselves encrypted fragments. Server function: availability + transport. The operator cannot read contents cryptographically; it sees the metadata above and can withhold entries or, at the reading client, hide newer versions from F7 (`SECURITY-MODEL.md` sections 1 and 4). This is client-side-encrypted transport, not metadata-oblivious zero knowledge.
+- **No cross-user dedup** (would leak equality → confirmation-of-file / fingerprinting attacks) — and also no cross-unit dedup *within* a container, since ≈0/pointless (D-15). **No server search.** Search = client-side index, synced as encrypted blobs.
+- **Auth: SRP-6a** (Secure Remote Password). Server stores only a verifier, never sees the password. *(Amendment: SRP-6a authenticates the session; the **container root key** is wrapped by a **standalone Argon2id(password) KEK** (D8c) — both paths start at the password, but the wrap key is not the SRP session secret.)* A login unlocks the crypto locally, without the server ever seeing a key.
 
 **Key recovery (D-10 — decided):** **recovery code** (offline with the user) as default + optional **Shamir multi-device key shares** for power users. Both ZK-preserving (reconstruction client-side). **No server-held escrow** (would break ZK).
 
-**Multi-tenant isolation (D-11 — decided):** **per-account isolation** as default (server sees sizes per account → billing ok; without cross-account dedup a small correlation surface). **Optional padding** per strictly declared container. ORAM deliberately *not* the default.
+**Multi-tenant isolation (D-11 — decided):** **per-account isolation** as default (the relay keeps channels and rings per account, two accounts with the same channel id hold separate channels and, in the reading client, separate data; the server sees entry sizes per account; without cross-account dedup a small correlation surface). **Optional padding** per strictly declared container. ORAM deliberately *not* the default.
 
 ### Multi-user & access (D-12 — decided: shared container)
 
@@ -268,7 +276,7 @@ The base is **single-user** (multiple devices of one identity, one key space, "a
 
 **Revocation** = forward re-key (rotate content key + writer set). Inherent limit: already-read/cached data is not retrievable; a read-authorized party could always leak — only future exclusion is possible.
 
-**Optional ZK-preserving server help:** the blind server *can* reject unsigned/unauthorized writes by checking signatures against the public writer set — without ever seeing plaintext. Saves bandwidth/storage; correctness, however, comes from client verification.
+**Server-side signature checks are gone (rc.3).** The relay and the reading client do not verify writer signatures; the clients do (`WriterSet::accepts` for a Writer-Set container, the container's writer key in Signed mode), and the reading client keeps only a downgrade guard on the Writer-Set it stores and checks the owner signature of a key grant. Correctness comes from client verification.
 
 ---
 
@@ -277,20 +285,20 @@ The base is **single-user** (multiple devices of one identity, one key space, "a
 Instead of "everything forever" or hard pruning: **temporal thinning** of the unnamed history according to a time-machine-like plan, while **commits are fixed, never-purged points** (reachability pinning).
 
 Example plan (configurable):
-- **up to 1 h:** all changes (fine-grained)
+- **up to 1 h:** all changes, of each second the last
 - **up to 24 h:** hourly
 - **up to 14 days:** daily
 - **beyond:** monthly → yearly
 
 For fast-changing data (game assets, generated artifacts) this prevents autosave churn from blowing up the store; for everything deliberately pinned via **commit/scope**, the history stays gapless ("sourcesave" where it counts). Everything reachable from a commit or a living strain head survives every thinning.
 
-> *Amendment (as of 2026-07-20): the freely configurable, continuous time-machine plan above is the **target architecture**. Implemented and persisted currently are **three fixed eviction strategies** (in the header param, D-3/D-17); the thinning does **not run continuously in the background** but is **explicitly triggered via CLI (`sfsctl evict`)**. Physical **TRIM/hole-punch** (D-17) is deferred — freed regions return to the allocator but are not yet returned to the host FS/device. The reachability/commit-pinning semantics are fully implemented.*
+> *Amendment (as of 2026-07-20): the freely configurable, continuous time-machine plan above is the **target architecture**. Implemented and persisted currently are **three fixed eviction strategies** (in the header param, D-3/D-17); the thinning runs **once an hour in a FUSE or WinFsp mount** that has gained many old versions (since 1.0.0-rc.3), with the kernel driver **from a timer** (`sfs-maintain`, `sfsctl evict`), and with `sfs gc`; a program that uses the engine calls `Engine::evict` itself. Freed regions return to the allocator; since 1.0.0-rc.3 `sfs gc` (`Engine::gc`) moves what lies behind them forward and shortens the container file. A mount whose container is full and cannot grow does not wait for either: `Engine::make_room` releases the content of removed files, the one removed first in front, then old versions, the oldest in front. What a commit pins stays, and under KeepAll everything does. **TRIM** on a block device (D-17) is deferred. The reachability/commit-pinning semantics are fully implemented.*
 
 ### Commits & versions (D-19 — decided)
 
 A **commit** is an optional, named snapshot — the meta layer over the always-running versioning ("commit if you want").
 
-- **Commits are reserved units** under `.sfs/commits/<commitish>` → inherit **sync + signature + versioning for free** (self-similar). `git log` = prefix scan `.sfs/commits/`; commit DAG = commit units reference parent commits. `.sfs/` is a reserved system namespace (hidden in the FS mount).
+- **Commits are units** whose uuid is the commitish → they inherit **signature + versioning** (self-similar). Since 1.0.0-rc.3 a commit unit has **no path**: it is found through the id catalog, HEAD is the header field `commit_head`, `git log` = walk from HEAD over parent links; commit DAG = commit units reference parent commits. Before, commit units lived under `.sfs/commits/<commitish>` and HEAD in `.sfs/COMMIT_HEAD`; such commits are still read. The path cost one key-catalog node pair per shared path byte per commit. In the sync a commit has the key `.sfs/commits/<uuid>`, which is not in the catalog. HEAD stays local: after a round it moves to a received commit that descends from it (of several, the one with the greatest uuid); a commit on another line becomes a further head, and the next commit has all heads as parents. The receiver pins the states of the received commits that it has; a state a peer had replaced before the round is not transferred, and a read of it at that commit says so. `.sfs/` is a reserved system namespace (hidden in the FS mount).
 - **Content:** `{ title, message, commitish, parent(s) } + pro Unit (uuid, content_version, meta_version)` — snapshots both stream versions (D-4b).
 - **Lazy CoW pinning (solves eviction protection deep at the FS level):**
   1. *Create commit:* in the unit head a **commit-pin bitmap** (1 bit/block: "unchanged since commit"), all currently living blocks set — *no data copy* (128× smaller than a 128-bit slot/block).
@@ -308,11 +316,11 @@ A **commit** is an optional, named snapshot — the meta layer over the always-r
 | Zero-Hollow-Foundation | Engine + format + protocol as an open reference; commerce builds on the hosted SaaS, not inside it. |
 | Zero-Notation-Lock-In | The FS surface speaks normal file semantics; the graph API is optional. |
 | Zero-Imposed-Topology | No global namespace imposed; containers are local authority clusters. |
-| Zero-Implicit-Sharing | Server sees nothing; visibility is explicit (shared keys, encrypted structures). |
+| Zero-Implicit-Sharing | The relay sees channel id, access secret, sizes, times, unit uuids, version vectors, fragment numbers and versions, never keys or plaintext; the reading client, when an account switches it on, holds the sealed records and blocks. Visibility is explicit (shared keys, encrypted structures). |
 | Zero-Context-Loss | Superseding lineage + strains travel along; sync never strips off history. |
 | Zero-Out-of-Band | All state (versions, strains, commits) lies in the container, nothing hidden in the server. |
 | Zero-Overhead | The simple case = simple (mount folder, done); commits/strains only when wanted. |
-| Zero-Dependency | SaaS replaceable (blob-store interface), P2P/local-only operation possible. |
+| Zero-Dependency | SaaS replaceable (`Transport` and `RingTransport` interfaces), P2P/local-only operation possible. |
 
 Strictness position: **selectable per container** (Zero-vague to Zero-strict). Crypto agility, optional signing, and optional padding are the adjustment knobs on the spectrum.
 
@@ -343,8 +351,8 @@ One engine, four viewing angles onto the same container:
 | D-5 | Head strategy | **Inherently materialized** (contiguous head layout, no replay) |
 | D-6 | Block-store substrate | **Container file now + block-device backend later** |
 | D-7 | Crypto & integrity | **Pluggable cipher backend per container**: AEAD (multi-user/untrusted) / XTS (single-user/trusted). Integrity = cipher suite, **no content hash** |
-| D-8 | SaaS role | **Blob store + local daemon**, P2P later |
-| D-9 | Blind server services | **Strictly only blobs per account**, no cross-user dedup, no server search |
+| D-8 | SaaS role | **Relay (channel + ring, mediation between replicas over QUIC) + optional reading client + local daemon** (rc.3; before: blob store) |
+| D-9 | Blind server services | **No sync data per account** (accounts only); no cross-user dedup, no server search; with the reading client on, sealed data per channel |
 | D-10 | Key recovery | **Recovery code + optional Shamir key shares**, no server escrow |
 | D-11 | Multi-tenant isolation | **Per-account + optional padding**, ORAM not default |
 | D-12 | Multi-user & access | **Shared container**, binary container access, roles read/read-write cryptographic (content key + writer-set signature); signing then mandatory |
@@ -354,7 +362,7 @@ One engine, four viewing angles onto the same container:
 | D-16 | Persistence store | **Versioning system** (MVCC, `(uuid,frag#,versionid)→Block-Version`); inherent version control, separate from the signed unit map |
 | D-17 | Live/history segregation | **Live head contiguous (in-place, bare bytes), history append-only + self-describing**; evicted block `{uuid,frag#,length,ts,A=commitish,B}` |
 | D-18 | Identity & catalogs | **`uuid` (OS GUID) ≠ `path_key`**; two sparse byte radix tries: key catalog **`raw_path_bytes→uuid`** (Amendment 2026-07-12, was `hash128(path)` — raw bytes for D-13 prefix locality), ID catalog `uuid→address`; subtree→absolute+backup |
-| D-19 | Commits & versions | **Commits as `.sfs/commits/` units** (sync/sign free); lazy CoW pinning via commit bitmap + `A` stamp |
+| D-19 | Commits & versions | **Commits as units** (uuid = commitish; path-less since rc.3, earlier under `.sfs/commits/`); lazy CoW pinning via commit bitmap + `A` stamp |
 | D-20 | Container header | Magic + encryption marker + params (max fragsize, eviction) + catalog roots + writer set; **double-buffered atomic commit point** |
 | D-21 | Allocation & online defrag | **3 regions** (Catalogs-Head / Live-Units / Eviction-Tail); extension via first-fit + temp head + vtable; defrag: atomic base-address switch then temp removal, **only ID catalog**; **emergent** gradient (stale front, hot back), no active key clustering (surface agnosticism) |
 | D-22 | Self-describing & recovery | Unit head **Magic + Head + CRC** → **scan recovery** from raw data; with backup trie nodes (D-18) + self-describing evicted blocks (D-17) fully reconstructible |
@@ -367,7 +375,7 @@ One engine, four viewing angles onto the same container:
 
 **First implementation slice (proposal):** core engine with container-file backend (D-6), fixed-size chunk store size-tiered (D-1/D-2/D-2b), inherently materialized head (D-5), version-vector lineage per unit (D-4), **local-only without SaaS** — i.e. a fast, versioning local container without sync. This makes "speed" and "inherent version control" experienceable early, before the distribution complexity comes on top.
 
-**Second slice:** sync engine + Zero-Knowledge blob store + SRP-6a auth + crypto agility + strain-split/resolution surface.
+**Second slice:** sync engine + Zero-Knowledge server (rc.1/rc.2: blob store, rc.3: relay) + SRP-6a auth + crypto agility + strain-split/resolution surface.
 
 **Third slice:** FS mount surface (FUSE/NFS), time-machine retention, recovery mechanisms.
 

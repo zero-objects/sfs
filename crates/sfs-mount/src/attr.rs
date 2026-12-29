@@ -5,8 +5,7 @@
 //! A unit's **metadata stream** (Stream 1) carries a compact, versioned,
 //! little-endian byte record whose layout is defined here.  This module
 //! encodes/decodes that record and translates to/from the OS-agnostic
-//! [`FsAttr`] struct used by getattr / setattr (T4) and the FUSE bindings
-//! (T6/T7).
+//! [`FsAttr`] struct used by getattr / setattr and the FUSE bindings.
 //!
 //! # Metadata-stream byte layout  (version 1)
 //!
@@ -55,14 +54,14 @@
 //! the kernel's fixed ceiling.
 //!
 //! **All multi-byte integers are little-endian.**
-//! **Times are Unix seconds (i64); sub-second precision is deferred to T4.**
+//! **Times are Unix seconds (i64); the nanoseconds are separate fields (version 2).**
 //!
 //! # Directory representation (D-13)
 //!
 //! A directory is a **meta-only unit** (no Content stream).  Its metadata
 //! stream carries `kind = Dir`, `mode` with S_IFDIR bits set (e.g. 0o40755),
-//! `nlink ≥ 2` (`.` + parent), and `size = 0` (content_size is 0 for a
-//! meta-only unit).  `blocks` is derived as `ceil(size / 512) = 0`.
+//! and `size = 0` (content_size is 0 for a meta-only unit).  `nlink` is
+//! reported as 1, "not counted": the number of subdirectories is not kept.  `blocks` is derived as `ceil(size / 512) = 0`.
 //!
 //! # Size and blocks
 //!
@@ -86,7 +85,7 @@ const ATTR_MAGIC: [u8; 4] = *b"sfsa";
 /// Format version stored in the record.
 /// Legacy codec version (seconds-only timestamps).
 const ATTR_VERSION_V1: u8 = 0x01;
-/// v1 + trailing nanosecond fields (P8.9b).
+/// v1 + trailing nanosecond fields.
 const ATTR_VERSION: u8 = 0x02;
 /// v2 + trailing extended-attribute section (D3 / v12).
 const ATTR_VERSION_V3: u8 = 0x03;
@@ -122,8 +121,8 @@ pub enum FileKind {
 /// # Time representation
 ///
 /// `atime`, `mtime`, and `ctime` are **Unix seconds** (seconds since
-/// 1970-01-01T00:00:00Z, i64).  Sub-second precision is not stored in
-/// Phase 2; T4 may extend to nanoseconds.
+/// 1970-01-01T00:00:00Z, i64).  The part below a second is in the
+/// `*_nsec` fields.
 ///
 /// # `size` and `blocks`
 ///
@@ -157,7 +156,7 @@ pub struct FsAttr {
     pub kind: FileKind,
     /// Number of hard links.  Directories start at 2 (`.` + parent link).
     pub nlink: u32,
-    /// Sub-second part of `atime` (nanoseconds, 0..1e9) — ATTR v2 (P8.9b).
+    /// Sub-second part of `atime` (nanoseconds, 0..1e9) — ATTR v2.
     pub atime_nsec: u32,
     /// Sub-second part of `mtime` (nanoseconds).
     pub mtime_nsec: u32,
@@ -236,7 +235,7 @@ pub fn blocks_for_size(size: u64) -> u64 {
 /// byte format.
 ///
 /// The resulting bytes are what gets stored in a unit's Meta stream (Stream 1).
-/// The record is self-describing: it starts with [`ATTR_MAGIC`] and a version
+/// The record is self-describing: it starts with `ATTR_MAGIC` and a version
 /// byte, ends with a CRC32 checksum.
 ///
 /// `symlink_target` must be `Some` iff `attr.kind == FileKind::Symlink`.
@@ -370,7 +369,7 @@ pub fn decode_meta_xattrs(buf: &[u8]) -> Result<(FsAttr, Option<String>, BTreeMa
         return Err(Error::Integrity(format!(
             "attr decode: bad magic {:?}, expected {:?}",
             &buf[0..4],
-            &ATTR_MAGIC
+            ATTR_MAGIC
         )));
     }
 
@@ -549,7 +548,7 @@ fn decode_xattr_section(
 /// | Kind | mode | nlink | atime/mtime/ctime |
 /// |------|------|-------|-------------------|
 /// | File (content stream present) | 0o100644 | 1 | 0 |
-/// | Dir (meta-only, content_size==0) | 0o040755 | 2 | 0 |
+/// | Dir (meta-only, content_size==0) | 0o040755 | 1 | 0 |
 ///
 /// Kind is inferred: if `content_size == 0` and `meta_stream` is `None`,
 /// the unit is treated as a directory (meta-only).  Otherwise it is a file.
@@ -585,10 +584,10 @@ pub fn attr_from_unit(
 fn synthesise_default(content_size: u64, default_uid: u32, default_gid: u32) -> FsAttr {
     // If content_size == 0 and no meta: treat as directory.
     // Otherwise treat as a regular file.
-    let (kind, mode, nlink) = if content_size == 0 {
-        (FileKind::Dir, 0o040_755u32, 2u32)
+    let (kind, mode) = if content_size == 0 {
+        (FileKind::Dir, 0o040_755u32)
     } else {
-        (FileKind::File, 0o100_644u32, 1u32)
+        (FileKind::File, 0o100_644u32)
     };
     FsAttr {
         size: 0,   // overridden by caller
@@ -600,7 +599,7 @@ fn synthesise_default(content_size: u64, default_uid: u32, default_gid: u32) -> 
         mtime: 0,
         ctime: 0,
         kind,
-        nlink,
+        nlink: 1,
         atime_nsec: 0,
         mtime_nsec: 0,
         ctime_nsec: 0,
@@ -655,10 +654,10 @@ pub fn attr_from_unit_kind(
 
 /// Synthesise a default [`FsAttr`] from stream presence (not content_size).
 fn synthesise_default_kind(has_content: bool, default_uid: u32, default_gid: u32) -> FsAttr {
-    let (kind, mode, nlink) = if has_content {
-        (FileKind::File, 0o100_644u32, 1u32)
+    let (kind, mode) = if has_content {
+        (FileKind::File, 0o100_644u32)
     } else {
-        (FileKind::Dir, 0o040_755u32, 2u32)
+        (FileKind::Dir, 0o040_755u32)
     };
     FsAttr {
         size: 0,
@@ -670,7 +669,7 @@ fn synthesise_default_kind(has_content: bool, default_uid: u32, default_gid: u32
         mtime: 0,
         ctime: 0,
         kind,
-        nlink,
+        nlink: 1,
         atime_nsec: 0,
         mtime_nsec: 0,
         ctime_nsec: 0,
@@ -918,7 +917,7 @@ mod tests {
         let attr = attr_from_unit(None, 0, 1000, 1000);
         assert_eq!(attr.kind, FileKind::Dir);
         assert_eq!(attr.mode, 0o040_755);
-        assert_eq!(attr.nlink, 2);
+        assert_eq!(attr.nlink, 1);
         assert_eq!(attr.uid, 1000);
         assert_eq!(attr.gid, 1000);
         assert_eq!(attr.size, 0);

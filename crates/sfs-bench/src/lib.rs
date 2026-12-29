@@ -1,4 +1,4 @@
-//! `sfs-bench` — sfs workload and observability CLI (Phase 4 / Task 3).
+//! `sfs-bench` — sfs workload and observability CLI.
 //!
 //! Provides eight benchmark workloads ([`SeqRead`], [`RandRead`], [`SeqWrite`],
 //! [`RandWrite`], [`ManySmallFiles`], [`LargeFile`], [`DirListing`], [`Mixed`]),

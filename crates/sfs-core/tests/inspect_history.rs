@@ -1,4 +1,4 @@
-//! Integration tests for Phase 3 / Task 4: inspect::history + inspect::commits.
+//! Integration tests: inspect::history + inspect::commits.
 
 use sfs_core::inspect;
 use sfs_core::version::store::Engine;
@@ -21,12 +21,12 @@ fn history_and_commits() {
     e.write("/f", 0, b"v2").unwrap();
 
     // history must be non-empty after writes.
-    let h = inspect::history(&e, "/f");
+    let h = inspect::history(&e, "/f").unwrap();
     assert!(!h.is_empty(), "expected version history for /f; got: {h:?}");
 
     // After a commit, commits() must include a CommitInfo with that title.
     let _c = e.commit(&["/f"], "first", "msg").unwrap();
-    let commits = inspect::commits(&e);
+    let commits = inspect::commits(&e).unwrap().items;
     assert!(
         commits.iter().any(|ci| ci.title == "first"),
         "expected a CommitInfo with title 'first'; got: {commits:?}"
@@ -39,7 +39,7 @@ fn history_versions_are_u64() {
     e.create_unit("/g").unwrap();
     e.write("/g", 0, b"hello").unwrap();
 
-    let h = inspect::history(&e, "/g");
+    let h = inspect::history(&e, "/g").unwrap();
     assert!(!h.is_empty(), "history must be non-empty after a write");
     // version must be a non-zero u64 (the block version counter).
     assert!(h[0].version > 0, "version must be > 0");
@@ -56,7 +56,7 @@ fn history_commitish_links_to_commit() {
     // Write v2 after commit so we have both a committed and uncommitted version.
     e.write("/h", 0, b"data2").unwrap();
 
-    let h = inspect::history(&e, "/h");
+    let h = inspect::history(&e, "/h").unwrap();
     assert!(
         h.len() >= 2,
         "expected ≥2 history entries after write+commit+write; got: {h:?}"
@@ -79,7 +79,7 @@ fn commits_sorted_deterministically() {
     e.write("/a", 0, b"v2").unwrap();
     e.commit(&["/a"], "beta", "").unwrap();
 
-    let commits = inspect::commits(&e);
+    let commits = inspect::commits(&e).unwrap().items;
     assert!(commits.len() >= 2, "expected ≥2 commits; got: {commits:?}");
 
     // Must be sorted by commitish string.

@@ -65,16 +65,23 @@ jobs:
       - name: Clippy (no FUSE)
         run: cargo clippy ${{ matrix.pkgargs || '--workspace' }} --all-targets -- -D warnings
 
+      # A link that leads nowhere is an error: docs.rs shows these pages.
+      - name: API documentation
+        if: runner.os == 'Linux'
+        run: cargo doc --workspace --lib --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
       # ── FUSE feature build (Linux only, libfuse3 installed) ───────────────
       # Builds sfs-mount with --features fuse to verify the fuser dep resolves
       # and the cfg-gated fuse_unix module compiles when fuser is available.
       # This step does NOT run a real mount (FUSE E2E requires kernel FUSE
-      # support + privilege; deferred to Task 8).
+      # support + privilege).
       #
       # macFUSE and WinFsp feature-builds + real mounts run on dedicated test
       # systems (macOS with macFUSE 4.x, Windows with WinFsp 2.x), not in
-      # standard GH-Actions CI — tracked as manual gates in
-      # docs/RELEASE-CHECKLIST.md.
+      # standard GH-Actions CI (manual gates).  The one for Linux:
+      # crates/sfs-mount/tests/practice/run.sh.
       - name: Install libfuse3-dev (Linux only)
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y libfuse3-dev
@@ -128,6 +135,22 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+  wasm-browser:
+    name: wasm in Chrome and Firefox
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-bindgen in the version of Cargo.lock
+        run: |
+          version=$(grep -A1 'name = "wasm-bindgen"' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')
+          cargo install wasm-bindgen-cli --locked --version "$version"
+      - name: Make, keep and read containers in the browser
+        run: python3 crates/sfs-wasm/tests/browser/run.py chrome firefox
 
   paper:
     name: Paper PDF

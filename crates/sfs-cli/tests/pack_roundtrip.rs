@@ -1,7 +1,6 @@
-//! Integrationstest für `sfs-pack`: Verzeichnis packen, Inhalt über
-//! `Engine::open` zurücklesen (byte-identisch), nachweisen, dass das Image
-//! exakt am live_hwm endet (seal_to_fit-Garantie) und kleiner ist als die
-//! --slack-Variante.
+//! `sfs-pack` packs a directory: the content reads back through
+//! `Engine::open`, the image ends where the content does (`seal_to_fit`), and
+//! it is smaller than one with `--slack`.
 
 use std::path::Path;
 use std::process::Command;
@@ -27,7 +26,7 @@ fn packs_directory_reads_back_and_seals_to_hwm() {
 
     let a = vec![0xABu8; 20_000];
     let b: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-    let c = b"kleiner text".to_vec();
+    let c = b"small text".to_vec();
     write_file(&src.join("a.bin"), &a);
     write_file(&src.join("nested/b.bin"), &b);
     write_file(&src.join("nested/deep/c.txt"), &c);
@@ -40,7 +39,7 @@ fn packs_directory_reads_back_and_seals_to_hwm() {
 
     let packed_len = std::fs::metadata(&out).unwrap().len();
 
-    // Inhalt byte-identisch zurücklesen.
+    // The content reads back.
     {
         let eng = Engine::open(&out).unwrap();
         assert_eq!(eng.read_at("/a.bin", 0, a.len()).unwrap(), a);
@@ -48,23 +47,19 @@ fn packs_directory_reads_back_and_seals_to_hwm() {
         assert_eq!(eng.read_at("/nested/deep/c.txt", 0, c.len()).unwrap(), c);
     }
 
-    // Seal-Garantie direkt: das Image endet exakt am aufgerundeten live_hwm
-    // (kein Tail-Slack). Deterministisch — unabhängig davon, wie viele
-    // Trie-Node-Paare die OS-zufälligen UUIDs diesmal gekostet haben.
+    // The image ends at the end of the content, however many catalog nodes
+    // the random uuids took this time.
     {
         let eng = Engine::open(&out).unwrap();
         let hwm = eng.alloc_live_hwm().next_multiple_of(4096);
         assert_eq!(
             packed_len, hwm,
-            "gesealtes Image ({packed_len}) muss exakt am live_hwm ({hwm}) enden"
+            "the image ({packed_len}) ends at live_hwm ({hwm})"
         );
     }
 
-    // Vergleichs-Referenz: dieselbe Quelle mit --slack 4M gepackt. Die alte
-    // Referenz (Engine::create + Writes, voller Allocator-Slack) lag nur
-    // ~12 KiB über dem gesealten Image — die ID-Trie-Form variiert mit den
-    // OS-zufälligen UUIDs aber um einige 8-KiB-Node-Paare pro Prozess, was
-    // ~2 % der Läufe riss. 4 MiB Slack macht die Marge deterministisch.
+    // The same source with 4 MiB of slack: more than the catalogs of two runs
+    // differ by.
     let slacked_len = {
         let slacked = dir.path().join("slacked.sfs");
         let status = Command::new(pack_bin())
@@ -83,6 +78,38 @@ fn packs_directory_reads_back_and_seals_to_hwm() {
 
     assert!(
         packed_len < slacked_len,
-        "gesealt ({packed_len}) muss kleiner sein als mit Slack ({slacked_len})"
+        "without slack ({packed_len}), with slack ({slacked_len})"
     );
+}
+
+/// Files above 64 MiB have fragments of 4 MiB. Written in smaller pieces they
+/// left old versions behind: the image was twice as large as the content, or
+/// `sfs-pack` ended with "EvictionTail is not empty".
+#[test]
+fn large_files_leave_no_history() {
+    let dir = tempfile::tempdir().unwrap();
+    for cipher in ["none", "gcm", "xts"] {
+        let mut content = 0;
+        let src = dir.path().join("src");
+        let sizes = [(1 << 20) + 1, (64 << 20) - 1, 64 << 20, (65 << 20), (70 << 20) + 123];
+        for (i, &len) in sizes.iter().enumerate() {
+            let bytes: Vec<u8> = (0..len).map(|b: usize| (b >> 12) as u8 ^ b as u8 ^ i as u8).collect();
+            write_file(&src.join(i.to_string()), &bytes);
+            content += len as u64;
+        }
+        let out = dir.path().join(format!("{cipher}.sfs"));
+        let run = Command::new(pack_bin())
+            .args(["--insecure-test-key", "--cipher", cipher, src.to_str().unwrap(), out.to_str().unwrap()])
+            .output()
+            .expect("run sfs-pack");
+        assert!(run.status.success(), "{cipher}: {}", String::from_utf8_lossy(&run.stderr));
+
+        let image = std::fs::metadata(&out).unwrap().len();
+        assert!(image < content + (1 << 20), "{cipher}: {content} bytes of content, an image of {image}");
+        let eng = Engine::open(&out).unwrap();
+        for (i, &len) in sizes.iter().enumerate() {
+            let (read, file) = (eng.read_at(&format!("/{i}"), 0, len + 1).unwrap(), std::fs::read(src.join(i.to_string())).unwrap());
+            assert!(read == file, "{cipher}: /{i} differs");
+        }
+    }
 }

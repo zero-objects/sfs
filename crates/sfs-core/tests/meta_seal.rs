@@ -1,4 +1,4 @@
-//! P8.7b — sealed meta streams (encrypted FS metadata at rest), hardened by
+//! Sealed meta streams (encrypted FS metadata at rest), hardened by
 //! Security-Fix #5.
 //!
 //! In v10 EVERY container seals every unit's Meta-stream block (`nonce ‖ ct ‖
@@ -14,6 +14,7 @@
 //!   4. **Address binding (#5)** — a sealed meta block relocated to a different
 //!      address (AAD address mismatch) fails the tag check on open.
 
+use sfs_core::crypto::write_suite;
 use sfs_core::version::store::Engine;
 use tempfile::TempDir;
 
@@ -138,11 +139,11 @@ fn meta_block_relocated_to_other_address_fails_open() {
     let head_a = eng.head_record_addr("/a").unwrap();
     let rec_a = eng.read_record_at(head_a).unwrap();
     let sm_a = rec_a.streams[StreamKind::Meta as usize].as_ref().unwrap().clone();
-    let loc_a = sm_a.locations[0];
+    let loc_a = sm_a.frags[0].loc;
 
     let head_b = eng.head_record_addr("/b").unwrap();
     let rec_b = eng.read_record_at(head_b).unwrap();
-    let loc_b = rec_b.streams[StreamKind::Meta as usize].as_ref().unwrap().locations[0];
+    let loc_b = rec_b.streams[StreamKind::Meta as usize].as_ref().unwrap().frags[0].loc;
     assert_eq!(loc_a.len, loc_b.len, "equal-length payloads → equal block lengths");
 
     // Relocate: copy /a's sealed ciphertext verbatim into /b's block address,
@@ -155,7 +156,7 @@ fn meta_block_relocated_to_other_address_fails_open() {
     let mut rec_a_moved = rec_a.clone();
     {
         let sm = rec_a_moved.streams[StreamKind::Meta as usize].as_mut().unwrap();
-        sm.locations[0].addr = loc_b.addr; // moved to a DIFFERENT address
+        sm.frags[0].loc.addr = loc_b.addr; // moved to a DIFFERENT address
     }
     eng.debug_reseal_record_at(head_a, &rec_a_moved).unwrap();
 
@@ -187,7 +188,7 @@ fn content_ciphers_roundtrip_with_gcm_metadata() {
         {
             let mut eng = Engine::create_with_cipher(&path, content_cipher).unwrap();
             assert_eq!(eng.header().cipher, CIPHER_AES256_GCM, "{name}: meta GCM");
-            assert_eq!(eng.header().content_cipher, content_cipher, "{name}: content set");
+            assert_eq!(eng.header().content_cipher, write_suite(content_cipher), "{name}: content set");
             eng.create_unit("/doc").unwrap();
             eng.write("/doc", 0, &payload).unwrap();
             eng.write_meta("/doc", NEEDLE).unwrap();

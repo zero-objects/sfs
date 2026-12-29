@@ -1,431 +1,399 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * sfs data read path — address_space_operations (.read_folio/.readahead) and
- * the regular-file file_operations. Decrypts content fragments on demand.
+ * sfs file content: the read side of the page cache (.read_folio, .readahead)
+ * and the operations of a file on a read-only mount.
  *
- * Model follows docs/kernel-driver/05-vfs-blueprint.md §3 (squashfs-style:
- * read the whole fragment, decrypt, scatter into the folio) and docs 03 §5
- * (read path: start_frag = offset >> fragsize_exp; per fragment hole → zeros,
- * else read loc.len ciphertext, open under the per-fragment suite, truncate the
- * last fragment to last_frag_length).
+ * Content is stored in fragments of 4 KiB to 4 MiB, each sealed as one unit. An
+ * inode keeps where they are (struct sfs_geom, sfs_inode.c), so a read never
+ * looks at the record. There are three ways into the page cache:
  *
- * The UnitRecord geometry (fragment size, locations, unit_map, per-fragment
- * suites) is parsed ONCE at inode read and cached in struct sfs_inode_info
- * (inode.c). The data path builds a lightweight struct sfs_record from that
- * cache — no per-folio record re-read/re-parse — and only reads+decrypts the
- * ciphertext fragments a folio actually overlaps. read_folio serves one folio;
- * readahead reuses the fragment scratch buffers across the whole window.
+ *   sfs_aops_none   read-only mount, plaintext, whole blocks: mpage maps a file
+ *                   block to a block of the container;
+ *   sfs_aops_par    everything else: runs of fragments that follow each other on
+ *                   disk are read into the folios with one bio and opened in
+ *                   place on a workqueue, so one stream uses all CPUs. What does
+ *                   not fit that (a fragment that shares its block, a window
+ *                   that begins inside a fragment) takes the third way;
+ *   sfs_aops        one fragment after the other through a buffer. All of a file
+ *                   with pending WAL writes, and every single folio.
+ *
+ * A fragment without a block is a hole and reads as zeros if its version is 0.
+ * With a version it is one a sync has not delivered yet: its bytes are unknown,
+ * so the read fails with -EIO.
+ *
+ * A reader takes its view of the inode (struct sfs_view) when its folios are in
+ * the page cache and locked. So none of them can be one that a commit writes at
+ * that time: the view shows what they have to hold, whatever is committed later.
+ * Only the blocks may change under the reader; that is what sfs_view_stands() is
+ * asked for after every read, and -EAGAIN stands for in here.
  */
-
 #include "sfs_fs.h"
-#include "sfs_internal.h"       /* sfs_read_wq, sfs_aops_enc, sg decrypt */
 
-#include <linux/slab.h>
-#include <linux/migrate.h>
-#include <linux/pagemap.h>
-#include <linux/buffer_head.h>   /* sb_breadahead, map_bh */
-#include <linux/mpage.h>         /* mpage_read_folio, mpage_readahead */
-#include <linux/highmem.h>
-#include <linux/math.h>
-#include <linux/minmax.h>
-#include <linux/string.h>
-#include <linux/kernel.h>
+#include <linux/bio.h>
+#include <linux/blkdev.h>
+#include <linux/buffer_head.h>
 #include <linux/errno.h>
-#include <linux/bio.h>           /* bio_alloc, bio_add_folio, folio_iter */
-#include <linux/scatterlist.h>   /* sg_set_folio */
+#include <linux/gfp.h>
+#include <linux/highmem.h>
+#include <linux/kernel.h>
+#include <linux/math.h>
+#include <linux/migrate.h>
+#include <linux/minmax.h>
+#include <linux/mpage.h>
+#include <linux/pagemap.h>
+#include <linux/scatterlist.h>
+#include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
-#include <linux/gfp.h>           /* alloc_page / __free_page (GCM tag-spill) */
 
-/* Bound the content fragment-size exponent so 1<<fexp stays kmalloc-able. */
-#define SFS_DATA_FEXP_MIN 12   /* FRAGSIZE_FLOOR_EXP (docs 03) */
-#define SFS_DATA_FEXP_MAX 25   /* 32 MiB ceiling; real containers use <= 17 */
-
-/*
- * The lightweight record view of an inode's cached geometry is built by
- * sfs_geom_get (inode.c): it SNAPSHOTS the refcounted array owner under the
- * leaf lock so a concurrent WS3 commit can swap the inode to its successor
- * record without pulling the arrays out from under an in-flight fill.
- */
-
-/*
- * Allocate the reused per-fragment ciphertext + plaintext scratch buffers,
- * sized from the content stream's fragment geometry. kvmalloc (see the alloc
- * site): the crypto backend COPIES these buffers into its own internal scratch
- * before touching a scatterlist (sfs_decrypt_fragment → gcm_open/xts_decrypt),
- * and the bio reader is vmalloc-aware, so a vmalloc fallback is safe. If the
- * stream is empty/absent we return NULL buffers (the fill loop is a no-op and
- * just zero-fills). Caller kvfree's both.
- */
-static int sfs_alloc_frag_bufs(const struct sfs_record *rec,
-			       u8 **ctbuf, u32 *ctcap,
-			       u8 **plainbuf, u32 *plaincap)
+static u64 geom_frag_len(const struct sfs_geom *g, u32 frag)
 {
-	u8 fexp;
-	u64 frag_bytes;
-
-	*ctbuf = NULL;
-	*plainbuf = NULL;
-	*ctcap = 0;
-	*plaincap = 0;
-
-	if (!rec->content.present || rec->content.nfrags == 0)
-		return 0;
-
-	fexp = rec->content.fragsize_exp;
-	if (fexp < SFS_DATA_FEXP_MIN || fexp > SFS_DATA_FEXP_MAX)
-		return -EUCLEAN;
-
-	frag_bytes = 1ULL << fexp;
-	/* +16 headroom so both XTS (out=in_len) and GCM (out=in_len-16) fit. */
-	*plaincap = (u32)frag_bytes + SFS_GCM_TAG_LEN;
-	*ctcap = round_up(*plaincap, SFS_BASE_BLOCK);
-
-	/* kvmalloc, not kmalloc: at the max fragsize band (exp 22 → 4 MiB) the
-	 * block-rounded ctcap is 4 MiB + 4 KiB, a > MAX_PAGE_ORDER (order-11)
-	 * request that a plain kmalloc cannot satisfy — every read of a file
-	 * whose stream sits at the top band (≳ 8 GiB) failed -ENOMEM. kvmalloc
-	 * falls back to vmalloc; the ciphertext buffer is page-aligned and
-	 * sfs_read_bytes_bio already handles a vmapped buffer (vmalloc_to_page),
-	 * matching the evict/scan read sites. */
-	*ctbuf = kvmalloc(*ctcap, GFP_NOFS);
-	if (!*ctbuf)
-		return -ENOMEM;
-	*plainbuf = kvmalloc(*plaincap, GFP_NOFS);
-	if (!*plainbuf) {
-		kvfree(*ctbuf);
-		*ctbuf = NULL;
-		return -ENOMEM;
-	}
-	return 0;
+	return frag == g->nfrags - 1 ? g->last_frag_len
+				     : 1ULL << g->fragsize_exp;
 }
 
 /*
- * Fill one (order-0) folio from the already-parsed record. Zero the whole folio
- * first, then overwrite the byte ranges backed by real fragment plaintext.
- * Holes and regions past i_size / past the last fragment stay zero. On success
- * the folio is marked uptodate; the caller always unlocks. Returns 0 or a
- * negative errno (folio left non-uptodate).
+ * How many bytes of a fragment are stored. That may be fewer than it is long:
+ * a file that got longer behind it does not write it again. What follows them in
+ * its last block can be another fragment, also of another file.
  */
-static int sfs_fill_folio(struct folio *folio, loff_t isize,
-			  struct sfs_sb_info *sbi, struct super_block *sb,
-			  const struct sfs_record *rec,
-			  u8 *ctbuf, u8 *plainbuf, u32 plaincap,
-			  u64 *cache_f, u32 *cache_len)
+static u64 geom_stored_len(const struct sfs_geom *g, u32 frag)
 {
-	loff_t fpos = folio_pos(folio);
-	size_t fsize = folio_size(folio);
-	u8 fexp = rec->content.fragsize_exp;
-	u64 frag_bytes = 1ULL << fexp;
-	u32 nfrags = rec->content.nfrags;
-	u64 folio_end = (u64)fpos + fsize;
-	u64 data_end = min_t(u64, (u64)isize, folio_end);
-	u64 f;
+	const struct sfs_frag *f = &g->frags[frag];
+	u32 tag = f->suite == SFS_CIPHER_GCM ? SFS_GCM_TAG_LEN : 0;
+
+	return f->len > tag ? min(geom_frag_len(g, frag), (u64)f->len - tag) :
+			      0;
+}
+
+static void folio_fill_zero(struct folio *folio)
+{
+	folio_zero_range(folio, 0, folio_size(folio));
+	folio_mark_uptodate(folio);
+}
+
+/* ── One fragment after the other ───────────────────────────────────────── */
+
+/* Buffers for one fragment, and which one `plain` holds: a fragment can back
+ * 1024 folios, which come in order. */
+struct sfs_scratch {
+	u8 *stored, *plain;
+	u64 frag;		/* U64_MAX: none */
+	u32 len;
+	u32 cap;		/* of each buffer */
+};
+
+#define SFS_SCRATCH_NONE ((struct sfs_scratch){ .frag = U64_MAX })
+
+static void scratch_free(struct sfs_scratch *s)
+{
+	kvfree(s->stored);
+	kvfree(s->plain);
+	*s = SFS_SCRATCH_NONE;
+}
+
+/* The plaintext of fragment `frag`, which has a block, into s->plain. Whether the
+ * block still belonged to it is for the caller to say. */
+static int scratch_load(struct super_block *sb, const struct sfs_geom *g,
+			u32 frag, struct sfs_scratch *s)
+{
+	const struct sfs_frag *f = &g->frags[frag];
+	u32 cap = (1u << g->fragsize_exp) + SFS_GCM_TAG_LEN;
+	u32 off = f->addr % SFS_BASE_BLOCK;
 	int err;
 
-	folio_zero_range(folio, 0, fsize);
+	if (s->frag == frag)
+		return 0;
+	/* A commit may have cut the file anew since the last view: into larger
+	 * fragments than the buffers were made for. */
+	if (s->cap < cap) {
+		scratch_free(s);
+		s->stored = kvmalloc(cap, GFP_NOFS);
+		s->plain = kvmalloc(cap, GFP_NOFS);
+		if (!s->stored || !s->plain)
+			return -ENOMEM;
+		s->cap = cap;
+	}
+	/* One that shares its block lies in that block. */
+	if (f->len == 0 || f->len > cap ||
+	    (off && off + f->len > SFS_BASE_BLOCK))
+		return -EUCLEAN;
+	s->frag = U64_MAX;
+	err = sfs_read_direct(sb, f->addr - off, s->stored, off + f->len);
+	if (!err)
+		err = sfs_open_frag(&SFS_SB(sb)->crypto, g->uuid, frag, f,
+				    s->stored + off, s->plain, &s->len);
+	if (!err)
+		s->frag = frag;
+	return err;
+}
 
-	if (!rec->content.present || nfrags == 0)
-		goto done;
+int sfs_read_old_frag(struct super_block *sb, const struct sfs_geom *g,
+		      u32 frag, u64 cut, u8 *out, u32 len)
+{
+	struct sfs_scratch s = SFS_SCRATCH_NONE;
+	u64 start = (u64)frag << g->fragsize_exp;
+	u32 n = 0;
+	int err = 0;
 
-	/* docs 03 §5: start_frag = offset >> fragsize_exp, iterate overlaps. A
-	 * single 4 KiB folio overlaps exactly one fragment (frag_bytes >= 4096,
-	 * both aligned) — the loop stays general in case that ever changes. */
-	for (f = (u64)fpos >> fexp; ; f++) {
-		u64 frag_start = f << fexp;
-		u64 fraglen, ov_start, ov_end;
-		struct sfs_bloc loc;
-		struct sfs_blockctx ctx;
-		size_t folio_off, copy_len, frag_off;
-		u16 suite;
-		u32 out_len, ctlen, in_block;
-		u64 blk_base;
-		const u8 *ct;
+	if (frag < g->nfrags && start < cut) {
+		const struct sfs_frag *f = &g->frags[frag];
 
-		if (frag_start >= data_end || f >= nfrags)
-			break;
-
-		fraglen = (f == (u64)nfrags - 1) ? rec->content.last_frag_len
-						 : frag_bytes;
-
-		ov_start = max_t(u64, frag_start, (u64)fpos);
-		ov_end = min_t(u64, frag_start + fraglen, data_end);
-		if (ov_start >= ov_end)
-			continue;
-
-		folio_off = ov_start - (u64)fpos;
-		copy_len = ov_end - ov_start;
-		frag_off = ov_start - frag_start;
-
-		err = sfs_stream_loc(&rec->content, f, &loc);
-		if (err)
-			return err;
-
-		if (loc.addr == 0 && loc.len == 0)
-			continue;   /* hole: already zeroed */
-
-		if (loc.len == 0 || loc.len > (u32)frag_bytes + SFS_GCM_TAG_LEN)
-			return -EUCLEAN;
-
-		/* Fragment-plaintext cache across a readahead window: a large
-		 * fragment (4 MiB for a >=64-MiB file) backs up to 1024 order-0
-		 * folios. The caller serves folios in ascending order sharing the
-		 * SAME ctbuf/plainbuf; when this folio's fragment is already the
-		 * one decoded into plainbuf, skip the bio read AND the decrypt —
-		 * otherwise every folio re-reads and re-decrypts the whole
-		 * fragment (O(fragsize/folio) read+CPU amplification, ~1000x on a
-		 * cold 1-GiB read). *cache_f == f means plainbuf still holds it
-		 * (*cache_len = its produced plaintext length). */
-		if (cache_f && *cache_f == f) {
-			out_len = *cache_len;
-		} else {
-			/* Read the fragment's ciphertext in ONE bio, device-
-			 * authoritative (sfs_internal.h): content may be bio-
-			 * written around the buffer cache, and the buffered bdev
-			 * is polluted by external probes (udev/blkid) — sb_bread
-			 * here served stale pre-write images of freshly committed
-			 * content. The single bio also replaces the old per-4-KiB
-			 * sb_bread loop's readahead dance.
-			 *
-			 * Sub-block packing (D-2/D-15): a packed content
-			 * fragment's ciphertext lives at an arbitrary sub-block
-			 * offset inside a shared BASE_BLOCK-aligned block. bio I/O
-			 * cannot express a sub-block offset, so read the
-			 * CONTAINING aligned block and decrypt from the in-block
-			 * offset. For an unpacked (aligned) fragment in_block == 0
-			 * and this is byte-identical to the old whole-block read.
-			 * The packer guarantees used + len <= BASE_BLOCK, so a
-			 * packed slot never spans past its block and ctlen never
-			 * exceeds the largest-fragment ctbuf capacity. */
-			blk_base = loc.addr & ~((u64)SFS_BASE_BLOCK - 1);
-			in_block = (u32)(loc.addr - blk_base);
-			/* Read-time guard for the packer invariant (used + len <=
-			 * BASE_BLOCK): a loc that places a sub-block fragment so that
-			 * in_block + len exceeds the ctbuf capacity would make
-			 * sfs_read_bytes_bio write round_up(in_block+len) bytes past
-			 * the ctcap-sized buffer (heap OOB). loc is GCM-authenticated,
-			 * so this only fires on a writer bug — fail closed rather than
-			 * corrupt kernel memory. ctcap == round_up(plaincap, BASE_BLOCK). */
-			if ((u64)in_block + loc.len > round_up(plaincap, SFS_BASE_BLOCK))
-				return -EUCLEAN;
-			ctlen = round_up(in_block + loc.len, SFS_BASE_BLOCK);
-			err = sfs_read_bytes_bio(sb, blk_base, ctbuf, ctlen);
-			if (err)
-				return err;
-			ct = ctbuf + in_block;
-
-			/* BlockCtx = uuid ‖ frag(u32) ‖ version(u64=unit_map[f])
-			 * ‖ key_epoch(u64) — ctx36 (#4). docs 04. */
-			memcpy(ctx.uuid, rec->uuid, SFS_UUID_LEN);
-			ctx.frag = (u32)f;
-			ctx.version = sfs_le64(rec->content.unit_map + f * 8);
-			ctx.key_epoch = sbi->crypto.key_epoch;
-
-			suite = sfs_record_frag_suite(&sbi->crypto, rec, f);
-			out_len = plaincap;
-			err = sfs_decrypt_fragment(&sbi->crypto, suite, &ctx,
-						   ct, loc.len, plainbuf, &out_len);
-			if (err)
-				return err;
-			if (cache_f) {
-				*cache_f = f;
-				*cache_len = out_len;
-			}
-		}
-
-		/* Copy the folio-overlapping slice, clamped to produced plaintext;
-		 * anything short stays zero (covers last-fragment truncation). */
-		if (frag_off < out_len) {
-			size_t avail = min_t(size_t, out_len - frag_off, copy_len);
-
-			memcpy_to_folio(folio, folio_off,
-					(const char *)(plainbuf + frag_off), avail);
+		if (sfs_frag_is_missing(f))
+			return -EIO;
+		if (!sfs_frag_is_hole(f)) {
+			err = scratch_load(sb, g, frag, &s);
+			n = min3((u64)min(s.len, len), cut - start,
+				 geom_frag_len(g, frag));
+			if (!err)
+				memcpy(out, s.plain, n);
 		}
 	}
+	memset(out + n, 0, len - n);
+	scratch_free(&s);
+	return err;
+}
 
-done:
-	/* WS9 pending-WAL overlay FIRST (it predates every op of this mount),
-	 * then the WS3 staging overlay (staged dirty fragments +
-	 * pending-truncate zeroing are newer and override). Both no-ops when
-	 * inactive. */
-	sfs_wal_overlay_folio(SFS_I(folio->mapping->host), folio);
-	sfs_min_size_clamp_folio(SFS_I(folio->mapping->host), folio);
+/* Writes that wait in the WAL, in the order they were made. */
+static void wal_apply_folio(const struct sfs_wal_unit *u, struct folio *folio)
+{
+	u64 pos = folio_pos(folio), end = pos + folio_size(folio);
+	u32 i;
+
+	for (i = 0; u && i < u->n; i++) {
+		const struct sfs_wal_write *w = &u->w[i];
+		u64 from = max(w->off, pos), to = min(w->off + w->len, end);
+
+		if (from < to)
+			memcpy_to_folio(folio, from - pos,
+					(const char *)w->data + (from - w->off),
+					to - from);
+	}
+}
+
+/*
+ * Fill a folio of any size and mark it uptodate; the caller unlocks it. Zeros
+ * where the file has no fragment, or a hole, or was cut. -EAGAIN: the view does
+ * not stand any more.
+ */
+static int sfs_fill_folio(struct folio *folio, const struct sfs_view *v,
+			  struct sfs_scratch *s)
+{
+	struct inode *inode = folio->mapping->host;
+	const struct sfs_geom *g = v->geom;
+	u64 pos = folio_pos(folio);
+	u64 end = min(pos + folio_size(folio), v->cut);
+	u64 i;
+	int err;
+
+	folio_zero_range(folio, 0, folio_size(folio));
+	for (i = g ? pos >> g->fragsize_exp : 0; g && i < g->nfrags; i++) {
+		const struct sfs_frag *f = &g->frags[i];
+		u64 start = i << g->fragsize_exp;
+		u64 from = max(start, pos);
+		u64 to = min(start + geom_frag_len(g, i), end);
+
+		if (start >= end)
+			break;
+		if (from >= to)
+			continue;
+		if (sfs_frag_is_hole(f)) {
+			if (sfs_frag_is_missing(f))
+				return -EIO;
+			continue;
+		}
+		if (s->frag != i) {
+			err = scratch_load(inode->i_sb, g, i, s);
+			if (!sfs_view_stands(SFS_I(inode), v, i)) {
+				s->frag = U64_MAX;
+				return -EAGAIN;
+			}
+			if (err)
+				return err;
+		}
+		/* What a fragment stores may end before its length does. */
+		if (to > start + s->len)
+			to = start + s->len;
+		if (from < to)
+			memcpy_to_folio(folio, from - pos,
+					(const char *)s->plain + (from - start),
+					to - from);
+	}
+	wal_apply_folio(SFS_I(inode)->wal, folio);
 	folio_mark_uptodate(folio);
 	return 0;
 }
 
-/* Map decrypt/format failures to what userspace should see (-EIO), keeping
- * corruption of the record geometry as -EUCLEAN. */
-static int sfs_fill_errno(int err)
+/*
+ * The other folios of the fragment `folio` lies in, new and locked, as far as
+ * they are not there. A fragment is opened as one: who takes pages in no order
+ * (mmap, a write of part of a page) would open it again for each of them. Waits
+ * for nothing, as the caller has `folio` locked.
+ */
+static unsigned int grab_fragment(struct folio *folio, u8 exp,
+				  struct folio ***out)
 {
-	if (err == -EBADMSG)
-		return -EIO;
-	return err;
+	struct address_space *mapping = folio->mapping;
+	u64 pos = folio_pos(folio), start = pos >> exp << exp;
+	u64 end = min_t(u64, start + (1ULL << exp),
+			round_up(i_size_read(mapping->host), PAGE_SIZE));
+	pgoff_t i = start >> PAGE_SHIFT, stop = end >> PAGE_SHIFT;
+	unsigned int n = 0;
+	struct folio **v;
+
+	*out = NULL;
+	if (exp <= PAGE_SHIFT || folio_size(folio) >= 1ULL << exp || i >= stop)
+		return 0;
+	v = kvmalloc_array(stop - i, sizeof(*v),
+			   GFP_NOFS | __GFP_NORETRY | __GFP_NOWARN);
+	if (!v)
+		return 0;
+	*out = v;
+	for (; i < stop; i++) {
+		struct folio *f;
+
+		if (folio_contains(folio, i))
+			continue;
+		f = __filemap_get_folio(mapping, i, FGP_LOCK | FGP_CREAT |
+					FGP_NOFS | FGP_NOWAIT,
+					mapping_gfp_mask(mapping));
+		if (f == ERR_PTR(-ENOMEM))
+			break;
+		if (IS_ERR(f))
+			continue;
+		if (!folio_test_uptodate(f) && folio_nr_pages(f) == 1) {
+			v[n++] = f;
+			continue;
+		}
+		i = folio_next_index(f) - 1;
+		folio_unlock(f);
+		folio_put(f);
+	}
+	return n;
 }
 
-/* .read_folio — v6.12 include/linux/fs.h:399 (docs 05 §3.3). */
+/* Fill those that lie in the fragment `s` holds (none: `s` is NULL), and let all
+ * of them go. */
+static void put_fragment(struct folio **f, unsigned int n,
+			 const struct sfs_view *v, struct sfs_scratch *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		if (s && folio_pos(f[i]) >> v->geom->fragsize_exp == s->frag)
+			sfs_fill_folio(f[i], v, s);
+		folio_unlock(f[i]);
+		folio_put(f[i]);
+	}
+}
+
 static int sfs_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
-	struct super_block *sb = inode->i_sb;
-	struct sfs_sb_info *sbi = SFS_SB(sb);
 	struct sfs_inode_info *si = SFS_I(inode);
-	loff_t isize = i_size_read(inode);
-	u8 *ctbuf = NULL, *plainbuf = NULL;
-	u32 ctcap = 0, plaincap = 0;
-	struct sfs_record rec;
-	struct sfs_geom *g = NULL;
-	int err;
+	struct sfs_scratch s = SFS_SCRATCH_NONE;
+	struct folio **more = NULL;
+	unsigned int n = 0;
+	struct sfs_view v;
+	int err = 0;
 
-	/* Whole folio beyond EOF → all zeros. */
-	if (folio_pos(folio) >= isize) {
-		folio_zero_range(folio, 0, folio_size(folio));
-		folio_mark_uptodate(folio);
-		folio_unlock(folio);
-		return 0;
+	if (folio_pos(folio) >= i_size_read(inode)) {
+		folio_fill_zero(folio);
+		goto out;
 	}
-
-	/* Pinned geometry snapshot (WS3 item 8): a concurrent commit may swap
-	 * the inode to its successor record mid-fill; the snapshot's arrays
-	 * stay alive until the put below. NULL = no committed geometry. */
-	g = sfs_geom_get(si, &rec);
-	if (!g) {
-		if (si->rec_addr == 0) {
-			/* write-25: a FRESH (never committed) file has no
-			 * geometry — every non-cached byte reads as zero
-			 * (holes; the dirty folios themselves carry the
-			 * written truth). */
-			folio_zero_range(folio, 0, folio_size(folio));
-			folio_mark_uptodate(folio);
-			err = 0;
-			goto out;
+	/* The view has to be younger than all of them (readahead_view). */
+	n = grab_fragment(folio, READ_ONCE(si->frag_exp), &more);
+	do {
+		err = sfs_view_get(si, &v);
+		if (err) {
+			put_fragment(more, n, NULL, NULL);
+			break;
 		}
-		err = -EIO;
-		goto out;
-	}
-
-	err = sfs_alloc_frag_bufs(&rec, &ctbuf, &ctcap, &plainbuf, &plaincap);
+		err = sfs_fill_folio(folio, &v, &s);
+		put_fragment(more, n, &v,
+			     err || s.frag == U64_MAX ? NULL : &s);
+		n = 0;
+		if (err == -EAGAIN)
+			sfs_view_wait(si, &v);
+		sfs_view_put(&v);
+	} while (err == -EAGAIN);
+	kvfree(more);
+	scratch_free(&s);
 	if (err)
-		goto out;
-
-	/* Single folio: no cross-folio fragment reuse to exploit (NULL cache). */
-	err = sfs_fill_folio(folio, isize, sbi, sb, &rec, ctbuf, plainbuf,
-			     plaincap, NULL, NULL);
-
+		pr_err_ratelimited("sfs: inode %llu: read at %lld: %d\n",
+				   (u64)inode->i_ino, folio_pos(folio), err);
 out:
-	sfs_geom_put(g);
-	kvfree(plainbuf);
-	kvfree(ctbuf);
-
-	if (err) {
-		pr_err_ratelimited("sfs: read_folio ino=%lu off=%lld failed: %d\n",
-				   inode->i_ino, folio_pos(folio), err);
-		folio_unlock(folio);
-		return sfs_fill_errno(err);
-	}
 	folio_unlock(folio);
-	return 0;
+	return err == -EBADMSG ? -EIO : err;
 }
 
-/* .readahead — v6.12 include/linux/fs.h:407 (docs 05 §3.4). Build the record
- * from the inode geometry cache once, then serve every folio in the window from
- * the shared scratch buffers. Best-effort: on error a folio is left
- * non-uptodate so a later read_folio reports it synchronously. */
+/* Whole fragments: each is opened as one. */
+static void sfs_readahead_whole(struct readahead_control *ractl,
+				const struct sfs_geom *g)
+{
+	u64 mask = (1ULL << g->fragsize_exp) - 1;
+	u64 pos = readahead_pos(ractl), end = pos + readahead_length(ractl);
+	u64 from = pos & ~mask;
+	u64 to = min((end + mask) & ~mask,
+		     (u64)round_up(i_size_read(ractl->mapping->host),
+				   PAGE_SIZE));
+
+	if (from < to && (from < pos || to > end))
+		readahead_expand(ractl, from, to - from);
+}
+
+/* What stays not uptodate here is read again by read_folio, which reports the
+ * error. */
+static void fill_and_unlock(struct folio *folio, const struct sfs_view *v,
+			    struct sfs_scratch *s)
+{
+	int err = sfs_fill_folio(folio, v, s);
+
+	if (err && err != -EAGAIN)
+		pr_err_ratelimited("sfs: inode %llu: readahead at %lld: %d\n",
+				   (u64)folio->mapping->host->i_ino,
+				   folio_pos(folio), err);
+	folio_unlock(folio);
+}
+
+/* Extend the window, then take the view: it has to be younger than all folios of
+ * the window. An error: read_folio will meet it again. */
+static int readahead_view(struct readahead_control *ractl, struct sfs_view *v)
+{
+	struct sfs_inode_info *si = SFS_I(ractl->mapping->host);
+	int err = sfs_view_get(si, v);
+
+	if (err || !v->geom)
+		return err;
+	sfs_readahead_whole(ractl, v->geom);
+	sfs_view_put(v);
+	return sfs_view_get(si, v);
+}
+
+static void readahead_serial(struct readahead_control *ractl,
+			     const struct sfs_view *v)
+{
+	struct sfs_scratch s = SFS_SCRATCH_NONE;
+	struct folio *folio;
+
+	while ((folio = readahead_folio(ractl)) != NULL)
+		fill_and_unlock(folio, v, &s);
+	scratch_free(&s);
+}
+
 static void sfs_readahead(struct readahead_control *ractl)
 {
-	struct inode *inode = ractl->mapping->host;
-	struct super_block *sb = inode->i_sb;
-	struct sfs_sb_info *sbi = SFS_SB(sb);
-	struct sfs_inode_info *si = SFS_I(inode);
-	loff_t isize = i_size_read(inode);
-	u8 *ctbuf = NULL, *plainbuf = NULL;
-	u32 ctcap = 0, plaincap = 0;
-	struct sfs_record rec;
-	struct sfs_geom *g;
-	struct folio *folio;
-	int err;
+	struct sfs_view v;
 
-	g = sfs_geom_get(si, &rec);
-	if (!g) {
-		if (si->rec_addr == 0) {
-			/* write-25: FRESH file, no committed geometry — every
-			 * non-cached byte reads as zero (mmap fault readahead
-			 * on a just-created mapping lands here). Quiet. */
-			while ((folio = readahead_folio(ractl)) != NULL) {
-				folio_zero_range(folio, 0, folio_size(folio));
-				folio_mark_uptodate(folio);
-				folio_unlock(folio);
-			}
-			return;
-		}
-		err = -EIO;
-		goto out_drain;
-	}
-
-	err = sfs_alloc_frag_bufs(&rec, &ctbuf, &ctcap, &plainbuf, &plaincap);
-	if (err)
-		goto out_drain;
-
-	/* Grow the window to whole fragments (mirrors the encrypted fast path):
-	 * the per-folio fragment cache (cache_f) only amortises WITHIN one
-	 * readahead call, so without this a large fragment (4 MiB for a >=64-MiB
-	 * file) spanning many default ~128-KiB windows is re-read once per window.
-	 * Aligning each call to fragment bounds lets the cache read+fill it once.
-	 * Only expands; clamp the tail to EOF. */
-	{
-		u64 frag_bytes = 1ULL << rec.content.fragsize_exp;
-		u64 upos = (u64)readahead_pos(ractl);
-		size_t rlen = readahead_length(ractl);
-		u64 astart = upos & ~(frag_bytes - 1);
-		u64 aend = (upos + rlen + frag_bytes - 1) & ~(frag_bytes - 1);
-		u64 clamp = ((u64)isize + PAGE_SIZE - 1) & ~((u64)PAGE_SIZE - 1);
-
-		if (aend > clamp)
-			aend = clamp;
-		if (astart < aend && (astart < upos || aend > upos + rlen))
-			readahead_expand(ractl, astart, (size_t)(aend - astart));
-	}
-
-	/* readahead_folio() returns each folio locked with the readahead ref
-	 * already dropped; we must unlock it and must not put it (docs 05 §3.4).
-	 * The folios arrive in ascending order, so a fragment decoded for one
-	 * folio is reused by every following folio it backs — cache_f/cache_len
-	 * track the fragment currently in plainbuf (U64_MAX = none). */
-	u64 cache_f = U64_MAX;
-	u32 cache_len = 0;
-
-	while ((folio = readahead_folio(ractl)) != NULL) {
-		if (folio_pos(folio) >= isize) {
-			folio_zero_range(folio, 0, folio_size(folio));
-			folio_mark_uptodate(folio);
-		} else {
-			err = sfs_fill_folio(folio, isize, sbi, sb, &rec,
-					     ctbuf, plainbuf, plaincap,
-					     &cache_f, &cache_len);
-			if (err)
-				pr_err_ratelimited("sfs: readahead ino=%lu failed: %d\n",
-						   inode->i_ino, err);
-		}
-		folio_unlock(folio);
-	}
-	goto out;
-
-out_drain:
-	/* Setup failed: unlock the remaining folios, leaving them non-uptodate. */
-	while ((folio = readahead_folio(ractl)) != NULL)
-		folio_unlock(folio);
-	pr_err_ratelimited("sfs: readahead setup ino=%lu failed: %d\n",
-			   inode->i_ino, err);
-out:
-	sfs_geom_put(g);
-	kvfree(plainbuf);
-	kvfree(ctbuf);
+	if (readahead_view(ractl, &v))
+		return;
+	readahead_serial(ractl, &v);
+	sfs_view_put(&v);
 }
 
-/* docs 05 §3.1: read_folio+readahead give mmap/splice/plaintext-cache for free. */
 const struct address_space_operations sfs_aops = {
 	.read_folio  = sfs_read_folio,
 	.readahead   = sfs_readahead,
-	/* write-25 page-cache write plumbing (sfs_write.c). */
 	.write_begin = sfs_write_begin,
 	.write_end   = sfs_write_end,
 	.dirty_folio = sfs_dirty_folio,
@@ -433,556 +401,330 @@ const struct address_space_operations sfs_aops = {
 	.migrate_folio = filemap_migrate_folio,
 };
 
-/* ── Parallel bio + workqueue decrypt path (fscrypt model, XTS content) ───────
- *
- * The serial sfs_readahead above reads each fragment's ciphertext with sb_bread
- * and decrypts it INLINE on the reading CPU, so one read stream is capped at a
- * single core's XTS throughput. LUKS/dm-crypt beat that by reading ciphertext
- * via bio and decrypting on per-CPU workers. We do the same. sfs' crypto unit
- * is the whole FRAGMENT (one XTS sector with ciphertext stealing), and real
- * containers often use tiny (4 KiB, one-page) fragments, so — exactly like
- * ext4_mpage_readpages — we COALESCE a run of disk-contiguous fragments into
- * one bio (efficient I/O), read the ciphertext straight into the target
- * page-cache folios, and on I/O completion queue ONE decrypt work for the bio.
- * That work decrypts each fragment in the run in place under its own tweak
- * (fscrypt_decrypt_bio decrypts each fs-block; we decrypt each fragment). Many
- * bios in flight ⇒ many decrypt works ⇒ the stream fans out across all CPUs;
- * the per-mount keyed tfm makes each decrypt lock-free.
- *
- * Correctness rests on order-0 folios (inode.c): one fragment maps to exactly
- * DIV_ROUND_UP(fraglen,4096) contiguous single-page folios and no folio crosses
- * a fragment. The readahead window is expanded to whole-fragment boundaries so
- * each fragment is fully covered (XTS/CTS needs the entire fragment). Anything
- * that can't take the fast path (partial coverage, holes, alloc failure) falls
- * back to the byte-identical synchronous sfs_fill_folio.
- */
-
-/* I/O-coalescing target: grow each bio to at least this many pages when the
- * fragments are smaller, trading a little I/O size for more parallel decrypt
- * works. A single fragment larger than this still gets its own bio. */
-#define SFS_ENC_TARGET_PAGES 16
+/* ── Many fragments at once ─────────────────────────────────────────────── */
 
 /*
- * Derive the raw per-fragment XTS tweak (16 B) exactly as sfs_crypto.c's XTS
- * branch does: HKDF(root, salt="sfs-xts-tweak-salt-v1",
- * info="sfs-xts-tweak-v1" ‖ ctx28). Kept here (not reaching into the frozen
- * suite layer) using only its public helpers.
+ * Folios are of one page here (sfs_set_aops), so a folio belongs to one
+ * fragment. A bio has at least this many pages if the fragments are smaller and
+ * follow each other: larger requests, but still enough work items for all CPUs.
  */
-static int sfs_frag_tweak(struct sfs_crypto *c, const u8 uuid[SFS_UUID_LEN],
-			  u32 frag, u64 version, u8 tweak[16])
-{
-	struct sfs_blockctx bctx;
-	u8 ctx28[SFS_BLOCKCTX_LEN];
-	const u32 plen = (u32)(sizeof(SFS_XTS_TWEAK_INFO) - 1);
-	u8 info[(sizeof(SFS_XTS_TWEAK_INFO) - 1) + SFS_BLOCKCTX_LEN];
+#define SFS_RUN_PAGES 16
 
-	memcpy(bctx.uuid, uuid, SFS_UUID_LEN);
-	bctx.frag = frag;
-	bctx.version = version;
-	bctx.key_epoch = c->key_epoch;   /* ctx36 (#4) */
-	sfs_blockctx_bytes(&bctx, ctx28);
-
-	memcpy(info, SFS_XTS_TWEAK_INFO, plen);
-	memcpy(info + plen, ctx28, SFS_BLOCKCTX_LEN);
-	return sfs_hkdf_sha256(c->be,
-			       (const u8 *)SFS_XTS_TWEAK_SALT,
-			       (u32)(sizeof(SFS_XTS_TWEAK_SALT) - 1),
-			       c->root_key, 32,
-			       info, plen + SFS_BLOCKCTX_LEN,
-			       tweak, 16);
-}
-
-/* One fragment inside a coalesced bio: where its pages sit and how to decrypt. */
-struct sfs_fdesc {
-	u32 frag;          /* fragment index (→ tweak) */
-	u32 crypt_len;     /* loc.len — bytes XTS covers (native CTS at the end) */
-	u32 npages;        /* pages this fragment occupies in the bio, in order */
-	u64 version;       /* unit_map[frag] (→ tweak) */
-	u64 valid_end;     /* file offset; folio bytes >= this are zeroed */
+struct sfs_run_frag {
+	u32 frag;
+	u32 npages;		/* of the file */
+	u32 nextra;		/* behind them: the tag of suite 1, or padding */
+	u64 end;		/* of what is stored, as an offset in the file */
+	u8 aad[SFS_BLOCKCTX_LEN];
+	u8 tag[SFS_GCM_TAG_LEN];
 };
 
-/* One in-flight coalesced bio: its fragments, the folios in bio order, and a
- * reusable scatterlist. Allocated when the run is flushed, freed once the
- * decrypt work (or the I/O-error path) has ended every folio. */
-struct sfs_read_ctx {
+/* Fragments that follow each other on disk; the context of their bio. */
+struct sfs_run {
 	struct work_struct work;
 	struct bio *bio;
-	struct sfs_crypto *c;
-	struct folio **folios;      /* total_pages, in bio order */
-	struct sfs_fdesc *desc;     /* ndesc fragments */
-	struct scatterlist *sg;     /* sized to the largest fragment's npages */
-	unsigned int ndesc;
-	unsigned int total_pages;
-	u8 uuid[SFS_UUID_LEN];
+	struct super_block *sb;
+	struct sfs_inode_info *si;	/* there as long as folios are locked */
+	struct sfs_geom *geom;		/* a reference */
+	u64 seq;			/* the rest of the view */
+	struct page **pages;		/* in the order of the disk */
+	struct sfs_run_frag *frags;
+	struct scatterlist *sg;
+	unsigned int npages, nfrags, cap;
+	u64 addr;			/* of the first block */
 };
 
-static void sfs_read_ctx_free(struct sfs_read_ctx *ctx)
+static void run_free(struct sfs_run *r)
 {
-	kfree(ctx->sg);
-	kfree(ctx->desc);
-	kfree(ctx->folios);
-	kfree(ctx);
+	if (!r)
+		return;
+	sfs_geom_put(r->geom);
+	kvfree(r->pages);
+	kvfree(r->frags);
+	kvfree(r->sg);
+	kfree(r);
 }
 
-/* Workqueue: decrypt each fragment of the bio in place, zero last-fragment
- * tails, then end (unlock) every folio. */
-static void sfs_decrypt_work(struct work_struct *work)
+static struct sfs_run *run_new(struct inode *inode, const struct sfs_view *v)
 {
-	struct sfs_read_ctx *ctx = container_of(work, struct sfs_read_ctx, work);
-	unsigned int d, idx = 0;
+	struct sfs_run *r = kzalloc(sizeof(*r), GFP_NOFS);
+	struct sfs_geom *g = v->geom;
 
-	for (d = 0; d < ctx->ndesc; d++) {
-		struct sfs_fdesc *fd = &ctx->desc[d];
-		u8 tweak[16];
-		unsigned int p;
-		int err;
+	if (!r)
+		return NULL;
+	/* One page more for the tag of a fragment of suite 1. */
+	r->cap = max_t(unsigned int, SFS_RUN_PAGES,
+		       (1u << (g->fragsize_exp - PAGE_SHIFT)) + 1);
+	r->pages = kvmalloc_array(r->cap, sizeof(*r->pages), GFP_NOFS);
+	r->frags = kvmalloc_array(SFS_RUN_PAGES, sizeof(*r->frags), GFP_NOFS);
+	r->sg = kvmalloc_array(r->cap + 2, sizeof(*r->sg), GFP_NOFS);
+	if (!r->pages || !r->frags || !r->sg) {
+		run_free(r);
+		return NULL;
+	}
+	r->sb = inode->i_sb;
+	r->si = SFS_I(inode);
+	refcount_inc(&g->ref);
+	r->geom = g;
+	r->seq = v->seq;
+	return r;
+}
 
-		sg_init_table(ctx->sg, fd->npages);
-		for (p = 0; p < fd->npages; p++)
-			sg_set_folio(&ctx->sg[p], ctx->folios[idx + p],
-				     PAGE_SIZE, 0);
+/* Open a fragment in the pages it was read into. */
+static int run_open_frag(struct sfs_run *r, struct sfs_run_frag *rf,
+			 struct page **pages)
+{
+	const struct sfs_frag *f = &r->geom->frags[rf->frag];
+	struct sfs_crypto *c = &SFS_SB(r->sb)->crypto;
+	struct sfs_blockctx ctx = {
+		.frag = rf->frag, .version = f->version,
+		.key_epoch = c->key_epoch,
+	};
+	u8 iv[16];
+	u32 left = f->len, n = 0, i;
+	int gcm = f->suite == SFS_CIPHER_GCM_NT ||
+		  f->suite == SFS_CIPHER_GCM_RT;
+	int err = 0;
 
-		err = sfs_frag_tweak(ctx->c, ctx->uuid, fd->frag, fd->version,
-				     tweak);
-		if (!err)
-			err = sfs_kcrypto_xts_decrypt_sg(ctx->c, tweak, ctx->sg,
-							 fd->crypt_len);
-		if (err)
-			pr_err_ratelimited("sfs: parallel xts decrypt frag=%u failed: %d\n",
-					   fd->frag, err);
+	if (f->suite == SFS_CIPHER_NONE)
+		return 0;
+	memcpy(ctx.uuid, r->geom->uuid, SFS_UUID_LEN);
+	sfs_blockctx_bytes(&ctx, rf->aad);
+	/* Suite 4 binds the place of the fragment as additional data. */
+	sg_init_table(r->sg, rf->npages + rf->nextra + (gcm ? 1 : 0) +
+			     (f->suite == SFS_CIPHER_GCM_NT ? 1 : 0));
+	if (f->suite == SFS_CIPHER_GCM_NT)
+		sg_set_buf(&r->sg[n++], rf->aad, sizeof(rf->aad));
+	for (i = 0; i < rf->npages + rf->nextra; i++) {
+		u32 part = min_t(u32, left, PAGE_SIZE);
 
-		for (p = 0; p < fd->npages; p++) {
-			struct folio *folio = ctx->folios[idx + p];
+		sg_set_page(&r->sg[n++], pages[i], part, 0);
+		left -= part;
+	}
+	if (gcm) {
+		memcpy(rf->tag, f->tag + f->tag_len - SFS_GCM_TAG_LEN,
+		       SFS_GCM_TAG_LEN);
+		sg_set_buf(&r->sg[n++], rf->tag, sizeof(rf->tag));
+	}
 
-			if (!err) {
-				u64 fpos = folio_pos(folio);
-				size_t fsize = folio_size(folio);
+	switch (f->suite) {
+	case SFS_CIPHER_XTS:
+		err = sfs_xts_tweak(c, rf->aad, iv);
+		return err ? err : sfs_kcrypto_xts_decrypt_sg(c, iv, r->sg,
+							      f->len);
+	case SFS_CIPHER_GCM_NT:
+		return sfs_kcrypto_gcm_open_mount_sg(c, f->tag, r->sg,
+						     sizeof(rf->aad), f->len);
+	case SFS_CIPHER_GCM_RT:
+	case SFS_CIPHER_GCM:
+		err = sfs_gcm_derived_nonce(c, rf->aad, iv);
+		return err ? err : sfs_kcrypto_gcm_open_mount_sg(c, iv, r->sg,
+				0, f->suite == SFS_CIPHER_GCM ?
+				f->len - SFS_GCM_TAG_LEN : f->len);
+	default:
+		return -EUCLEAN;
+	}
+}
 
-				if (fpos + fsize > fd->valid_end) {
-					size_t zoff = (fd->valid_end > fpos)
-						? (size_t)(fd->valid_end - fpos)
-						: 0;
+static void run_work(struct work_struct *work)
+{
+	struct sfs_run *r = container_of(work, struct sfs_run, work);
+	int io_err = blk_status_to_errno(r->bio->bi_status);
+	const struct sfs_view v = { .geom = r->geom, .seq = r->seq };
+	struct page **pages = r->pages;
+	unsigned int i, k;
 
-					folio_zero_range(folio, zoff,
-							 fsize - zoff);
-				}
+	for (i = 0; i < r->nfrags; i++) {
+		struct sfs_run_frag *rf = &r->frags[i];
+		int err = io_err ? io_err : run_open_frag(r, rf, pages);
+
+		if (!sfs_view_stands(r->si, &v, rf->frag))
+			err = -EAGAIN;	/* read_folio takes over */
+		else if (err)
+			pr_err_ratelimited("sfs: fragment %u at %llu: %d\n",
+					   rf->frag,
+					   r->geom->frags[rf->frag].addr, err);
+		for (k = 0; k < rf->npages; k++) {
+			struct folio *folio = page_folio(pages[k]);
+			u64 pos = folio_pos(folio);
+
+			if (!err && pos + PAGE_SIZE > rf->end) {
+				size_t from = rf->end > pos ? rf->end - pos : 0;
+
+				folio_zero_range(folio, from, PAGE_SIZE - from);
 			}
 			folio_end_read(folio, !err);
 		}
-		idx += fd->npages;
+		for (; k < rf->npages + rf->nextra; k++)
+			__free_page(pages[k]);
+		pages += rf->npages + rf->nextra;
 	}
-
-	bio_put(ctx->bio);
-	sfs_read_ctx_free(ctx);
+	bio_put(r->bio);
+	run_free(r);
 }
 
-/* bio completion: on I/O error end the folios now; else hand off to the wq. */
-static void sfs_bio_end_io(struct bio *bio)
+static void run_end_io(struct bio *bio)
 {
-	struct sfs_read_ctx *ctx = bio->bi_private;
+	struct sfs_run *r = bio->bi_private;
 
-	if (bio->bi_status) {
-		unsigned int i;
-
-		for (i = 0; i < ctx->total_pages; i++)
-			folio_end_read(ctx->folios[i], false);
-		bio_put(bio);
-		sfs_read_ctx_free(ctx);
-		return;
-	}
-	queue_work(sfs_read_wq, &ctx->work);
+	queue_work(sfs_read_wq, &r->work);
 }
 
-/*
- * Accumulator for a run of disk-contiguous fragments that will become one bio.
- * folios/desc are bounded by cap (<= BIO_MAX_VECS); heap-allocated once per
- * readahead so the run struct stays off the (small) kernel stack.
- */
-struct sfs_run {
-	struct inode *inode;
-	struct super_block *sb;
-	struct sfs_sb_info *sbi;
-	const struct sfs_record *rec;
-	loff_t isize;
-	u8 *ctbuf, *plainbuf;         /* scratch for the synchronous fallback */
-	u32 plaincap;
-
-	unsigned int cap;             /* max pages per bio */
-	unsigned int max_fpages;      /* largest fragment's page count (sg size) */
-
-	struct folio **folios;        /* [cap] accumulated folios, in order */
-	struct sfs_fdesc *desc;       /* [cap] one per accumulated fragment */
-	unsigned int npages;          /* pages accumulated so far */
-	unsigned int ndesc;
-	u64 start_addr;               /* disk byte addr of the run start */
-	u64 next_addr;                /* expected disk addr of the next fragment */
-};
-
-/* Synchronous whole-fragment fill for `cnt` folios (byte-identical to the
- * read_folio path); always unlocks them. Used for every non-fast case. */
-/* Lazily allocate the serial-fallback scratch (ctbuf/plainbuf, up to 4 MiB each
- * via kvmalloc ⇒ vmalloc) on first use. The multi-bio fast path decrypts in
- * place over the folio sg and NEVER touches these, so a normal large-fragment
- * read must not pay the per-readahead-window vmalloc (measured ~23% of CPU at
- * bs=1g). Allocated once per readahead call, reused across its fallbacks. */
-static int sfs_run_ensure_bufs(struct sfs_run *r)
+/* Read *run; the work frees it. More than BIO_MAX_VECS pages (4 MiB have 1024)
+ * go into several bios, of which the last completes when all have. */
+static void run_submit(struct sfs_run **run)
 {
-	u32 ctcap;
-
-	if (r->ctbuf)
-		return 0;
-	return sfs_alloc_frag_bufs(r->rec, &r->ctbuf, &ctcap,
-				   &r->plainbuf, &r->plaincap);
-}
-
-static void sfs_fallback_fill(struct sfs_run *r, struct folio **ff,
-			      unsigned int cnt)
-{
-	unsigned int i;
-	u64 cache_f = U64_MAX;   /* fragment currently decoded in r->plainbuf */
-	u32 cache_len = 0;
-
-	if (sfs_run_ensure_bufs(r)) {
-		/* OOM: leave the folios non-uptodate so a later read_folio retries
-		 * synchronously instead of serving zeros. */
-		for (i = 0; i < cnt; i++)
-			folio_unlock(ff[i]);
-		return;
-	}
-	for (i = 0; i < cnt; i++) {
-		int e = sfs_fill_folio(ff[i], r->isize, r->sbi, r->sb, r->rec,
-				       r->ctbuf, r->plainbuf, r->plaincap,
-				       &cache_f, &cache_len);
-		if (e)
-			pr_err_ratelimited("sfs: enc readahead fallback ino=%lu failed: %d\n",
-					   r->inode->i_ino, e);
-		folio_unlock(ff[i]);
-	}
-}
-
-/* Flush the accumulated run: build one bio + decrypt ctx and submit it. On any
- * allocation failure, fall back to synchronous fills so no folio is stranded.
- * Resets the run to empty. */
-static void sfs_run_flush(struct sfs_run *r)
-{
-	struct sfs_read_ctx *ctx;
+	struct sfs_run *r = *run;
+	struct bio *bio = NULL;
 	unsigned int i;
 
-	if (r->npages == 0)
+	*run = NULL;
+	if (!r)
 		return;
+	for (i = 0; i < r->npages; i++) {
+		if (i % BIO_MAX_VECS == 0) {
+			struct bio *next = bio_alloc(r->sb->s_bdev,
+				min_t(unsigned int, r->npages - i,
+				      BIO_MAX_VECS),
+				REQ_OP_READ | REQ_RAHEAD, GFP_NOFS);
 
-	ctx = kmalloc(sizeof(*ctx), GFP_NOFS);
-	if (!ctx)
-		goto fallback;
-	ctx->folios = kmalloc_array(r->npages, sizeof(*ctx->folios), GFP_NOFS);
-	ctx->desc = kmalloc_array(r->ndesc, sizeof(*ctx->desc), GFP_NOFS);
-	ctx->sg = kmalloc_array(r->max_fpages, sizeof(*ctx->sg), GFP_NOFS);
-	if (!ctx->folios || !ctx->desc || !ctx->sg) {
-		sfs_read_ctx_free(ctx);
-		goto fallback;
-	}
-
-	/* A run may exceed BIO_MAX_VECS pages (a 4-MiB fexp=22 fragment = 1024
-	 * vecs). Read it over ceil(npages / BIO_MAX_VECS) contiguous bios chained
-	 * into ONE completion: every earlier bio is chained into the LAST (which
-	 * carries sfs_bio_end_io + ctx), so the decrypt work is queued once, after
-	 * every page is in. The chain bio_puts each child on completion; the last
-	 * (ctx->bio) is put by the decrypt/end_io path. */
-	{
-		unsigned int nbios = DIV_ROUND_UP(r->npages,
-						  (unsigned int)BIO_MAX_VECS);
-		struct bio **bios = kmalloc_array(nbios, sizeof(*bios), GFP_NOFS);
-		unsigned int k;
-
-		if (!bios) {
-			sfs_read_ctx_free(ctx);
-			goto fallback;
-		}
-		for (k = 0; k < nbios; k++) {
-			unsigned int base = k * BIO_MAX_VECS;
-			unsigned int chunk = min_t(unsigned int,
-						   r->npages - base, BIO_MAX_VECS);
-			unsigned int j;
-
-			bios[k] = bio_alloc(r->sb->s_bdev, chunk, REQ_OP_READ,
-					    GFP_NOFS);
-			if (!bios[k]) {
-				while (k-- > 0)
-					bio_put(bios[k]);
-				kfree(bios);
-				sfs_read_ctx_free(ctx);
-				goto fallback;
+			next->bi_iter.bi_sector =
+				(r->addr + ((u64)i << PAGE_SHIFT)) >> 9;
+			if (bio) {
+				bio_chain(bio, next);
+				submit_bio(bio);
 			}
-			bios[k]->bi_iter.bi_sector =
-				(r->start_addr + (u64)base * PAGE_SIZE) >> 9;
-			bios[k]->bi_opf |= REQ_RAHEAD;
-			for (j = 0; j < chunk; j++)
-				bio_add_folio(bios[k], r->folios[base + j],
-					      PAGE_SIZE, 0);
+			bio = next;
 		}
-
-		for (i = 0; i < r->npages; i++)
-			ctx->folios[i] = r->folios[i];
-		memcpy(ctx->desc, r->desc, r->ndesc * sizeof(*r->desc));
-		memcpy(ctx->uuid, r->rec->uuid, SFS_UUID_LEN);
-		ctx->c = &r->sbi->crypto;
-		ctx->bio = bios[nbios - 1];
-		ctx->ndesc = r->ndesc;
-		ctx->total_pages = r->npages;
-		INIT_WORK(&ctx->work, sfs_decrypt_work);
-
-		for (k = 0; k + 1 < nbios; k++)
-			bio_chain(bios[k], bios[nbios - 1]);
-		bios[nbios - 1]->bi_private = ctx;
-		bios[nbios - 1]->bi_end_io = sfs_bio_end_io;
-		for (k = 0; k < nbios; k++)
-			submit_bio(bios[k]);
-		kfree(bios);
+		__bio_add_page(bio, r->pages[i], PAGE_SIZE, 0);
 	}
-
-	r->npages = 0;
-	r->ndesc = 0;
-	return;
-
-fallback:
-	sfs_fallback_fill(r, r->folios, r->npages);
-	r->npages = 0;
-	r->ndesc = 0;
-}
-
-/* Append one clean whole-fragment XTS location to the run, flushing first if it
- * would break disk-contiguity or overflow the cap. */
-static void sfs_run_append(struct sfs_run *r, u64 f, const struct sfs_bloc *loc,
-			   struct folio **ff, unsigned int cnt, u64 valid_end)
-{
-	u32 ctlen = round_up(loc->len, SFS_BASE_BLOCK);
-	unsigned int np = ctlen >> 12;               /* == cnt */
-	struct sfs_fdesc *fd;
-	unsigned int i;
-
-	if (r->npages &&
-	    (loc->addr != r->next_addr ||
-	     r->npages + np > r->cap ||
-	     r->ndesc == r->cap))
-		sfs_run_flush(r);
-
-	if (r->npages == 0)
-		r->start_addr = loc->addr;
-
-	for (i = 0; i < cnt; i++)
-		r->folios[r->npages + i] = ff[i];
-
-	fd = &r->desc[r->ndesc++];
-	fd->frag = (u32)f;
-	fd->crypt_len = loc->len;
-	fd->npages = np;
-	fd->version = sfs_le64(r->rec->content.unit_map + f * 8);
-	fd->valid_end = valid_end;
-
-	r->npages += np;
-	r->next_addr = loc->addr + ctlen;
-
-	if (r->npages >= r->cap)
-		sfs_run_flush(r);
-}
-
-/* Route one fully/partially collected fragment: fast run-append, hole/EOF zero,
- * or synchronous fallback. */
-static void sfs_process_frag(struct sfs_run *r, u64 f, struct folio **ff,
-			     unsigned int cnt)
-{
-	u8 fexp = r->rec->content.fragsize_exp;
-	u64 frag_bytes = 1ULL << fexp;
-	u32 nfrags = r->rec->content.nfrags;
-	u64 frag_start = f << fexp;
-	struct sfs_bloc loc;
-	u32 ctlen, np;
-	u64 valid_end;
-	unsigned int i;
-	int err;
-
-	if (f >= nfrags || frag_start >= (u64)r->isize)
-		goto zero_out;
-
-	err = sfs_stream_loc(&r->rec->content, f, &loc);
-	if (err)
-		goto fallback;
-	if (loc.addr == 0 && loc.len == 0)           /* hole */
-		goto zero_out;
-
-	/* Fast path only for a clean whole-fragment XTS location fully covered. */
-	if (loc.len < 16 || loc.len > (u32)frag_bytes + SFS_GCM_TAG_LEN)
-		goto fallback;
-	/* Sub-block packing (D-2/D-15): a packed fragment at a non-BASE_BLOCK-
-	 * aligned address cannot be expressed by bi_sector (>>9 loses the
-	 * sub-block offset) — route it to the offset-aware serial fill. An
-	 * aligned sub-slot (first slot in a pack block) is safe here: the run
-	 * reads its whole containing block and valid_end zeroes the tail. */
-	if (loc.addr & ((u64)SFS_BASE_BLOCK - 1))
-		goto fallback;
-	ctlen = round_up(loc.len, SFS_BASE_BLOCK);
-	np = ctlen >> 12;
-	if (np != cnt)                               /* partial window coverage */
-		goto fallback;
-
-	valid_end = min_t(u64, frag_start + loc.len, (u64)r->isize);
-	sfs_run_append(r, f, &loc, ff, cnt, valid_end);
-	return;
-
-zero_out:
-	sfs_run_flush(r);
-	for (i = 0; i < cnt; i++) {
-		folio_zero_range(ff[i], 0, folio_size(ff[i]));
-		folio_end_read(ff[i], true);
-	}
-	return;
-
-fallback:
-	sfs_run_flush(r);
-	sfs_fallback_fill(r, ff, cnt);
+	INIT_WORK(&r->work, run_work);
+	r->bio = bio;
+	bio->bi_private = r;
+	bio->bi_end_io = run_end_io;
+	submit_bio(bio);
 }
 
 /*
- * .readahead for XTS content. Expand the window to whole-fragment boundaries,
- * group folios by fragment, and feed each fragment to the run accumulator which
- * coalesces disk-contiguous fragments into async bios with queued parallel
- * decrypt. Falls back to the serial sfs_readahead for anything outside the
- * clean per-mount-keyed XTS whole-fragment case.
+ * The `n` folios of the window that belong to fragment `frag`, in order: into
+ * the run, or through the buffer if the fragment is none for a run.
  */
-static void sfs_readahead_enc(struct readahead_control *ractl)
+static void run_add(struct sfs_run **run, const struct sfs_view *v, u64 frag,
+		    struct folio **folios, unsigned int n, loff_t isize,
+		    struct sfs_scratch *s)
 {
-	struct inode *inode = ractl->mapping->host;
-	struct super_block *sb = inode->i_sb;
-	struct sfs_sb_info *sbi = SFS_SB(sb);
-	struct sfs_inode_info *si = SFS_I(inode);
-	loff_t isize = i_size_read(inode);
-	u8 fexp = si->fragsize_exp;
-	u32 blocks_per_frag;
-	u64 frag_bytes;
-	struct sfs_record rec;
-	struct sfs_geom *g;
-	struct folio **fbatch = NULL;
-	struct sfs_run run;
-	unsigned int batch = 0;
-	u64 cur_f = 0;
-	struct folio *folio;
+	const struct sfs_geom *g = v->geom;
+	const struct sfs_frag *f;
+	struct sfs_run_frag *rf;
+	unsigned int blocks, extra, i;
+	struct sfs_run *r = *run;
+	struct page *spare = NULL;
+	u64 start = frag << g->fragsize_exp;
 
-	/* Only the per-mount-keyed XTS whole-fragment case is fast; anything
-	 * else — including a live WS3 staging window (uncommitted overlay) —
-	 * is served by the always-correct serial path. (kctx alone is not
-	 * enough since D4c: every mount carries a GCM tfm — gate on XTS.) */
-	if (!si->frag_ready || !sfs_kcrypto_xts_active(&sbi->crypto) ||
-	    sfs_cow_overlay_active(si) ||
-	    fexp < SFS_DATA_FEXP_MIN || fexp > SFS_DATA_FEXP_MAX) {
-		sfs_readahead(ractl);
-		return;
-	}
-	blocks_per_frag = 1u << (fexp - 12);
-	/* A fragment larger than one bio (fexp >= 20 => > BIO_MAX_VECS vecs; the
-	 * schedule uses 4-MiB fexp=22 = 1024 vecs for every >=64-MiB file) is read
-	 * over multiple bio_chain-linked bios in sfs_run_flush. fexp is bounded by
-	 * SFS_DATA_FEXP_MAX above (<= 8192 vecs => <= 32 bios). */
-	frag_bytes = 1ULL << fexp;
-
-	g = sfs_geom_get(si, &rec);
-	if (!g || rec.content.fragsize_exp != fexp) {
-		sfs_geom_put(g);
-		sfs_readahead(ractl);           /* nothing consumed yet */
-		return;
+	if (frag >= g->nfrags)
+		goto single;
+	f = &g->frags[frag];
+	blocks = DIV_ROUND_UP(f->len, PAGE_SIZE);
+	if (sfs_frag_is_hole(f) || f->addr % SFS_BASE_BLOCK || f->len == 0 ||
+	    f->len > (1u << g->fragsize_exp) + SFS_GCM_TAG_LEN ||
+	    (u64)folio_pos(folios[0]) != start ||
+	    n != DIV_ROUND_UP(geom_frag_len(g, frag), PAGE_SIZE) ||
+	    blocks < n || blocks > n + 1)
+		goto single;
+	extra = blocks - n;
+	if (extra) {
+		spare = alloc_page(GFP_NOFS);
+		if (!spare)
+			goto single;
 	}
 
-	memset(&run, 0, sizeof(run));
-	run.inode = inode;
-	run.sb = sb;
-	run.sbi = sbi;
-	run.rec = &rec;
-	run.isize = isize;
-	/* run.ctbuf/plainbuf stay NULL — allocated lazily by sfs_run_ensure_bufs
-	 * only if a serial fallback (hole/packed/unaligned fragment) is hit. The
-	 * fast path never uses them, so no per-window 4 MiB kvmalloc. */
-	run.max_fpages = blocks_per_frag;
-	/* cap holds at least one whole fragment; large fragments (> BIO_MAX_VECS
-	 * pages) are split into chained bios at flush — no BIO_MAX_VECS clamp. */
-	run.cap = max_t(unsigned int, blocks_per_frag, SFS_ENC_TARGET_PAGES);
-
-	fbatch = kmalloc_array(blocks_per_frag, sizeof(*fbatch), GFP_NOFS);
-	run.folios = kmalloc_array(run.cap, sizeof(*run.folios), GFP_NOFS);
-	run.desc = kmalloc_array(run.cap, sizeof(*run.desc), GFP_NOFS);
-	if (!fbatch || !run.folios || !run.desc) {
-		kfree(run.desc);
-		kfree(run.folios);
-		kfree(fbatch);
-		sfs_geom_put(g);
-		sfs_readahead(ractl);           /* nothing consumed yet */
-		return;
+	if (r && (r->addr + ((u64)r->npages << PAGE_SHIFT) != f->addr ||
+		  r->npages + blocks > r->cap || r->npages >= SFS_RUN_PAGES)) {
+		run_submit(run);
+		r = NULL;
 	}
+	if (!r) {
+		r = *run = run_new(folios[0]->mapping->host, v);
+		if (!r) {
+			if (spare)
+				__free_page(spare);
+			goto single;
+		}
+		r->addr = f->addr;
+	}
+	for (i = 0; i < n; i++)
+		r->pages[r->npages++] = folio_page(folios[i], 0);
+	if (extra)
+		r->pages[r->npages++] = spare;
+	rf = &r->frags[r->nfrags++];
+	rf->frag = frag;
+	rf->npages = n;
+	rf->nextra = extra;
+	rf->end = min_t(u64, start + geom_stored_len(g, frag), isize);
+	return;
 
-	/* Grow the window to whole fragments so each is fully covered (CTS needs
-	 * the entire fragment). Clamp the tail to EOF. Only expands; a fragment
-	 * left partial still fills correctly via the per-folio fallback. */
-	{
-		u64 upos = (u64)readahead_pos(ractl);
-		size_t rlen = readahead_length(ractl);
-		u64 astart = upos & ~(frag_bytes - 1);
-		u64 aend = (upos + rlen + frag_bytes - 1) & ~(frag_bytes - 1);
-		u64 clamp = ((u64)isize + PAGE_SIZE - 1) & ~((u64)PAGE_SIZE - 1);
+single:
+	for (i = 0; i < n; i++)
+		fill_and_unlock(folios[i], v, s);
+}
 
-		if (aend > clamp)
-			aend = clamp;
-		if (astart < aend && (astart < upos || aend > upos + rlen))
-			readahead_expand(ractl, astart, (size_t)(aend - astart));
+static void sfs_readahead_par(struct readahead_control *ractl)
+{
+	loff_t isize = i_size_read(ractl->mapping->host);
+	struct sfs_scratch s = SFS_SCRATCH_NONE;
+	struct folio **batch = NULL, *folio;
+	struct sfs_run *run = NULL;
+	const struct sfs_geom *g;
+	struct sfs_view v;
+	unsigned int n = 0;
+	u64 frag = 0;
+
+	if (readahead_view(ractl, &v))
+		return;
+	g = v.geom;
+	/* Behind a cut that waits for its commit, what is stored is not what the
+	 * file holds. */
+	if (g && v.cut == U64_MAX)
+		batch = kvmalloc_array(1u << (g->fragsize_exp - PAGE_SHIFT),
+				       sizeof(*batch), GFP_NOFS);
+	if (!batch) {
+		readahead_serial(ractl, &v);
+		sfs_view_put(&v);
+		return;
 	}
 
 	while ((folio = readahead_folio(ractl)) != NULL) {
-		u64 fpos = folio_pos(folio);
-		u64 f, fraglen;
-		unsigned int need;
+		u64 pos = folio_pos(folio);
 
-		if (fpos >= (u64)isize) {       /* past EOF: not a data fragment */
-			if (batch) {
-				sfs_process_frag(&run, cur_f, fbatch, batch);
-				batch = 0;
-			}
-			sfs_run_flush(&run);
-			folio_zero_range(folio, 0, folio_size(folio));
-			folio_end_read(folio, true);
+		if (n && pos >> g->fragsize_exp != frag) {
+			run_add(&run, &v, frag, batch, n, isize, &s);
+			n = 0;
+		}
+		if (pos >= (u64)isize) {
+			folio_fill_zero(folio);
+			folio_unlock(folio);
 			continue;
 		}
-
-		f = fpos >> fexp;
-		if (batch && f != cur_f) {
-			sfs_process_frag(&run, cur_f, fbatch, batch);
-			batch = 0;
+		frag = pos >> g->fragsize_exp;
+		/* A file that grew has zeros behind its last fragment. */
+		if (frag < g->nfrags &&
+		    pos >= (frag << g->fragsize_exp) + geom_frag_len(g, frag)) {
+			fill_and_unlock(folio, &v, &s);
+			continue;
 		}
-		cur_f = f;
-		fbatch[batch++] = folio;
-
-		fraglen = (f == (u64)rec.content.nfrags - 1)
-			  ? rec.content.last_frag_len : frag_bytes;
-		need = (unsigned int)DIV_ROUND_UP(fraglen, PAGE_SIZE);
-		if (need == 0)
-			need = 1;
-		if (batch >= need) {
-			sfs_process_frag(&run, cur_f, fbatch, batch);
-			batch = 0;
-		}
+		batch[n++] = folio;
 	}
-	if (batch)
-		sfs_process_frag(&run, cur_f, fbatch, batch);
-	sfs_run_flush(&run);
-
-	kfree(run.desc);
-	kfree(run.folios);
-	kfree(fbatch);
-	kvfree(run.plainbuf);   /* NULL unless a fallback lazily allocated them */
-	kvfree(run.ctbuf);
-	sfs_geom_put(g);
+	if (n)
+		run_add(&run, &v, frag, batch, n, isize, &s);
+	run_submit(&run);
+	kvfree(batch);
+	scratch_free(&s);
+	sfs_view_put(&v);
 }
 
-const struct address_space_operations sfs_aops_enc = {
-	.read_folio  = sfs_read_folio,    /* synchronous single-folio / fallback */
-	.readahead   = sfs_readahead_enc, /* parallel bio + workqueue decrypt */
-	/* write-25 page-cache write plumbing (sfs_write.c). */
+const struct address_space_operations sfs_aops_par = {
+	.read_folio  = sfs_read_folio,
+	.readahead   = sfs_readahead_par,
 	.write_begin = sfs_write_begin,
 	.write_end   = sfs_write_end,
 	.dirty_folio = sfs_dirty_folio,
@@ -990,557 +732,55 @@ const struct address_space_operations sfs_aops_enc = {
 	.migrate_folio = filemap_migrate_folio,
 };
 
-/* ── Parallel bio + workqueue decrypt path (GCM content) ─────────────────────
- *
- * GCM differs from XTS in two ways that shape this path:
- *   1. Since v12/D4c GCM content is keyed like XTS: ONE container key
- *      (K_content_gcm, c->gcm_ckey), set ONCE on the per-mount gcm(aes) tfm.
- *      Only the 12-byte nonce varies per fragment, so decrypt works issue bare
- *      requests (sfs_kcrypto_gcm_open_mount_sg) — no setkey, no lock, fanning
- *      out across cores.
- *   2. Authenticated ciphertext is LONGER than plaintext. Stored blob =
- *      ciphertext(pt_len) ‖ tag(16), so loc.len = pt_len + 16 and the on-disk
- *      footprint is round_up(loc.len, 4096) — up to ONE 4 KiB block more than
- *      the plaintext's page count. We read ciphertext straight into the
- *      destination page-cache folios (in place, exactly like XTS) and spill only
- *      the 16-byte tag tail into a single scratch page when it crosses the last
- *      plaintext page boundary. GCM decrypts in place (src == dst sg over
- *      folios ‖ tail) and writes pt_len plaintext bytes back into the folios; the
- *      stale tag bytes in the last folio are then zeroed with the EOF tail.
- *
- * Unlike the XTS path this does NOT coalesce disk-contiguous fragments into one
- * bio: GCM's tag overhead forces containers to use large fragments (a 1 GiB unit
- * chunks to 256 KiB fragments), so one bio per fragment is already a large I/O,
- * and each fragment becomes its own decrypt work ⇒ ample parallelism. Anything
- * off the clean whole-fragment fast path (partial coverage, holes, unexpected
- * geometry, alloc failure) falls back to the byte-identical serial fill.
- */
+/* ── Plaintext on a read-only mount ─────────────────────────────────────── */
 
 /*
- * Derive the per-fragment GCM nonce(12) exactly as sfs_crypto.c's GCM branch
- * does (v12, D4c — the key is the mount-constant K_content_gcm, c->gcm_ckey):
- *   nonce = HKDF(K_content_gcm, "sfs-gcm-nonce-salt-v1",
- *                "sfs-gcm-nonce-v1"‖ctx36)
- * Kept here (not reaching into the frozen suite layer) using only its public
- * helpers — the parallel twin of sfs_frag_tweak for XTS.
- */
-static int sfs_frag_gcm_nonce(struct sfs_crypto *c, const u8 uuid[SFS_UUID_LEN],
-			      u32 frag, u64 version, u8 nonce[12])
-{
-	struct sfs_blockctx bctx;
-	u8 ctx28[SFS_BLOCKCTX_LEN];
-	const u32 npl = (u32)(sizeof(SFS_GCM_NONCE_INFO) - 1);
-	u8 ninfo[(sizeof(SFS_GCM_NONCE_INFO) - 1) + SFS_BLOCKCTX_LEN];
-
-	if (!c->gcm_ckey_ready)
-		return -EINVAL;
-
-	memcpy(bctx.uuid, uuid, SFS_UUID_LEN);
-	bctx.frag = frag;
-	bctx.version = version;
-	bctx.key_epoch = c->key_epoch;   /* ctx36 (#4) */
-	sfs_blockctx_bytes(&bctx, ctx28);
-
-	memcpy(ninfo, SFS_GCM_NONCE_INFO, npl);
-	memcpy(ninfo + npl, ctx28, SFS_BLOCKCTX_LEN);
-	return sfs_hkdf_sha256(c->be,
-			       (const u8 *)SFS_GCM_NONCE_SALT,
-			       (u32)(sizeof(SFS_GCM_NONCE_SALT) - 1),
-			       c->gcm_ckey, 32,
-			       ninfo, npl + SFS_BLOCKCTX_LEN, nonce, 12);
-}
-
-/* One in-flight GCM fragment: its destination folios (plaintext, in bio order),
- * the tag-spill scratch page(s), a matching scatterlist, and the tweak inputs.
- * Allocated when the fragment is submitted, freed once the decrypt work (or the
- * I/O-error path) has ended every folio. */
-struct sfs_gcm_read_ctx {
-	struct work_struct work;
-	struct bio *bio;
-	struct sfs_crypto *c;
-	struct folio **folios;      /* nfolios destination folios, in order */
-	struct page **tail;         /* ntail tag-spill scratch pages (freed here) */
-	struct scatterlist *sg;     /* nfolios + ntail entries */
-	unsigned int nfolios;
-	unsigned int ntail;
-	u32 frag;
-	u32 crypt_len;              /* loc.len — ct body ‖ tag16 (GCM reads this) */
-	u64 version;               /* unit_map[frag] (→ key/nonce) */
-	u64 valid_end;             /* file offset; folio bytes >= this are zeroed */
-	u8 uuid[SFS_UUID_LEN];
-};
-
-/* NULL-safe teardown; frees the tag-spill pages, sg, folio array and the ctx.
- * Does NOT touch ->bio (the caller bio_put()s it on its own path). */
-static void sfs_gcm_ctx_free(struct sfs_gcm_read_ctx *g)
-{
-	unsigned int i;
-
-	if (!g)
-		return;
-	if (g->tail) {
-		for (i = 0; i < g->ntail; i++)
-			if (g->tail[i])
-				__free_page(g->tail[i]);
-		kfree(g->tail);
-	}
-	kfree(g->sg);
-	kfree(g->folios);
-	kfree(g);
-}
-
-/* Workqueue: decrypt one GCM fragment in place on the per-mount keyed tfm,
- * zero the last-fragment / EOF tail, then end (unlock) every destination
- * folio. */
-static void sfs_gcm_decrypt_work(struct work_struct *work)
-{
-	struct sfs_gcm_read_ctx *g = container_of(work, struct sfs_gcm_read_ctx,
-						  work);
-	unsigned int total = g->nfolios + g->ntail;
-	u8 nonce[12];
-	unsigned int p;
-	int err;
-
-	/* sg = [destination folios in order] ‖ [tag-spill page(s)]. GCM decrypts
-	 * crypt_len bytes in place and writes crypt_len-16 plaintext back into the
-	 * folios; the tag (last 16 bytes) is consumed for verification only. */
-	sg_init_table(g->sg, total);
-	for (p = 0; p < g->nfolios; p++)
-		sg_set_folio(&g->sg[p], g->folios[p], PAGE_SIZE, 0);
-	for (p = 0; p < g->ntail; p++)
-		sg_set_page(&g->sg[g->nfolios + p], g->tail[p], PAGE_SIZE, 0);
-
-	err = sfs_frag_gcm_nonce(g->c, g->uuid, g->frag, g->version, nonce);
-	if (!err)
-		err = sfs_kcrypto_gcm_open_mount_sg(g->c, nonce, g->sg,
-						    g->crypt_len);
-	memzero_explicit(nonce, sizeof(nonce));
-	if (err)
-		pr_err_ratelimited("sfs: parallel gcm decrypt frag=%u failed: %d\n",
-				   g->frag, err);
-
-	for (p = 0; p < g->nfolios; p++) {
-		struct folio *folio = g->folios[p];
-
-		if (!err) {
-			u64 fpos = folio_pos(folio);
-			size_t fsize = folio_size(folio);
-
-			/* Zero the trailing region past valid plaintext: the
-			 * last-fragment truncation AND the stale 16-byte tag that
-			 * shares the final plaintext folio when it did not spill. */
-			if (fpos + fsize > g->valid_end) {
-				size_t zoff = (g->valid_end > fpos)
-					? (size_t)(g->valid_end - fpos) : 0;
-
-				folio_zero_range(folio, zoff, fsize - zoff);
-			}
-		}
-		folio_end_read(folio, !err);
-	}
-
-	bio_put(g->bio);
-	sfs_gcm_ctx_free(g);
-}
-
-/* bio completion: on I/O error end the folios now; else hand off to the wq. */
-static void sfs_gcm_bio_end_io(struct bio *bio)
-{
-	struct sfs_gcm_read_ctx *g = bio->bi_private;
-
-	if (bio->bi_status) {
-		unsigned int i;
-
-		for (i = 0; i < g->nfolios; i++)
-			folio_end_read(g->folios[i], false);
-		bio_put(bio);
-		sfs_gcm_ctx_free(g);
-		return;
-	}
-	queue_work(sfs_read_wq, &g->work);
-}
-
-/* Per-fragment context shared by the GCM readahead loop and its helpers. */
-struct sfs_gcm_ra {
-	struct inode *inode;
-	struct super_block *sb;
-	struct sfs_sb_info *sbi;
-	const struct sfs_record *rec;
-	loff_t isize;
-	u8 *ctbuf, *plainbuf;         /* scratch for the synchronous fallback */
-	u32 plaincap;
-};
-
-/* Synchronous whole-fragment fill for `cnt` folios (byte-identical to the
- * read_folio path); always unlocks them. Used for every non-fast case. */
-static void sfs_gcm_fallback_fill(struct sfs_gcm_ra *r, struct folio **ff,
-				  unsigned int cnt)
-{
-	unsigned int i;
-	u64 cache_f = U64_MAX;   /* fragment currently decoded in r->plainbuf */
-	u32 cache_len = 0;
-
-	/* Lazily allocate the serial-fallback scratch on first use — the multi-bio
-	 * fast path decrypts in place and never needs it, so a normal read pays no
-	 * per-window 4 MiB kvmalloc (see sfs_run_ensure_bufs). */
-	if (!r->ctbuf) {
-		u32 ctcap;
-
-		if (sfs_alloc_frag_bufs(r->rec, &r->ctbuf, &ctcap,
-					&r->plainbuf, &r->plaincap)) {
-			for (i = 0; i < cnt; i++)
-				folio_unlock(ff[i]);
-			return;
-		}
-	}
-	for (i = 0; i < cnt; i++) {
-		int e = sfs_fill_folio(ff[i], r->isize, r->sbi, r->sb, r->rec,
-				       r->ctbuf, r->plainbuf, r->plaincap,
-				       &cache_f, &cache_len);
-		if (e)
-			pr_err_ratelimited("sfs: gcm readahead fallback ino=%lu failed: %d\n",
-					   r->inode->i_ino, e);
-		folio_unlock(ff[i]);
-	}
-}
-
-/*
- * Route one fully collected fragment (its `cnt` folios, in order): submit an
- * async bio + parallel GCM decrypt for the clean whole-fragment case, zero-fill
- * a hole / past-EOF fragment, or fall back to the synchronous serial fill. On
- * any allocation failure it falls back so no folio is ever stranded.
- */
-static void sfs_gcm_process_frag(struct sfs_gcm_ra *r, u64 f,
-				 struct folio **ff, unsigned int cnt)
-{
-	u8 fexp = r->rec->content.fragsize_exp;
-	u64 frag_bytes = 1ULL << fexp;
-	u32 nfrags = r->rec->content.nfrags;
-	u64 frag_start = f << fexp;
-	struct sfs_bloc loc;
-	struct sfs_gcm_read_ctx *g = NULL;
-	u64 fraglen, valid_end;
-	u32 pt_len, pt_pages, disk_len, disk_pages, ntail;
-	unsigned int i;
-	int err;
-
-	if (f >= nfrags || frag_start >= (u64)r->isize)
-		goto zero_out;
-
-	err = sfs_stream_loc(&r->rec->content, f, &loc);
-	if (err)
-		goto fallback;
-	if (loc.addr == 0 && loc.len == 0)           /* hole */
-		goto zero_out;
-
-	/* GCM stored blob = plaintext ‖ tag16, so loc.len == fraglen + 16 for a
-	 * clean fragment. Anything else is unexpected geometry ⇒ serial fill. */
-	fraglen = (f == (u64)nfrags - 1) ? r->rec->content.last_frag_len
-					 : frag_bytes;
-	if (loc.len <= SFS_GCM_TAG_LEN)
-		goto fallback;
-	pt_len = loc.len - SFS_GCM_TAG_LEN;
-	if ((u64)pt_len != fraglen)
-		goto fallback;
-	/* Sub-block packing (D-2/D-15): a packed fragment at a non-BASE_BLOCK-
-	 * aligned address cannot be expressed by bi_sector — route it to the
-	 * offset-aware serial fill (an aligned sub-slot is safe here). */
-	if (loc.addr & ((u64)SFS_BASE_BLOCK - 1))
-		goto fallback;
-
-	pt_pages = (u32)DIV_ROUND_UP(fraglen, PAGE_SIZE);
-	if (pt_pages == 0 || pt_pages != cnt)        /* partial window coverage */
-		goto fallback;
-
-	disk_len = round_up(loc.len, SFS_BASE_BLOCK);
-	disk_pages = disk_len >> 12;
-	/* disk_pages may exceed BIO_MAX_VECS (4-MiB fragment = 1024(+1) vecs); read
-	 * over chained bios below instead of bailing to the serial path. */
-	ntail = disk_pages - pt_pages;               /* 0 or 1 (tag tail spill) */
-
-	g = kzalloc(sizeof(*g), GFP_NOFS);
-	if (!g)
-		goto fallback;
-	g->folios = kmalloc_array(cnt, sizeof(*g->folios), GFP_NOFS);
-	g->sg = kmalloc_array(disk_pages, sizeof(*g->sg), GFP_NOFS);
-	if (!g->folios || !g->sg)
-		goto fallback;
-	if (ntail) {
-		g->tail = kcalloc(ntail, sizeof(*g->tail), GFP_NOFS);
-		if (!g->tail)
-			goto fallback;
-		g->ntail = ntail;                    /* set before alloc: free path */
-		for (i = 0; i < ntail; i++) {
-			g->tail[i] = alloc_page(GFP_NOFS);
-			if (!g->tail[i])
-				goto fallback;
-		}
-	}
-
-	for (i = 0; i < cnt; i++)
-		g->folios[i] = ff[i];
-	valid_end = min_t(u64, frag_start + pt_len, (u64)r->isize);
-	g->nfolios = cnt;
-	g->c = &r->sbi->crypto;
-	g->frag = (u32)f;
-	g->crypt_len = loc.len;
-	g->version = sfs_le64(r->rec->content.unit_map + f * 8);
-	g->valid_end = valid_end;
-	memcpy(g->uuid, r->rec->uuid, SFS_UUID_LEN);
-	INIT_WORK(&g->work, sfs_gcm_decrypt_work);
-
-	/* disk_pages (cnt content folios + ntail tag-tail pages, contiguous from
-	 * loc.addr) may exceed BIO_MAX_VECS for a 4-MiB fragment — read it over
-	 * ceil(disk_pages / BIO_MAX_VECS) chained bios, the last carrying the
-	 * decrypt ctx (sfs_gcm_bio_end_io), so the GCM auth+decrypt runs once every
-	 * page (incl. the tag) is in. Page k<cnt is folio ff[k]; k>=cnt is the
-	 * tail page g->tail[k-cnt]. */
-	{
-		unsigned int nbios = DIV_ROUND_UP(disk_pages, (unsigned int)BIO_MAX_VECS);
-		struct bio **bios = kmalloc_array(nbios, sizeof(*bios), GFP_NOFS);
-		unsigned int k, p;
-
-		if (!bios)
-			goto fallback;
-		for (k = 0; k < nbios; k++) {
-			unsigned int base = k * BIO_MAX_VECS;
-			unsigned int chunk = min_t(unsigned int,
-						   disk_pages - base, BIO_MAX_VECS);
-
-			bios[k] = bio_alloc(r->sb->s_bdev, chunk, REQ_OP_READ,
-					    GFP_NOFS);
-			if (!bios[k]) {
-				while (k-- > 0)
-					bio_put(bios[k]);
-				kfree(bios);
-				goto fallback;
-			}
-			bios[k]->bi_iter.bi_sector =
-				(loc.addr + (u64)base * PAGE_SIZE) >> 9;
-			bios[k]->bi_opf |= REQ_RAHEAD;
-			for (p = 0; p < chunk; p++) {
-				unsigned int idx = base + p;
-
-				if (idx < cnt)
-					bio_add_folio(bios[k], ff[idx],
-						      PAGE_SIZE, 0);
-				else
-					bio_add_page(bios[k], g->tail[idx - cnt],
-						     PAGE_SIZE, 0);
-			}
-		}
-		g->bio = bios[nbios - 1];
-		for (k = 0; k + 1 < nbios; k++)
-			bio_chain(bios[k], bios[nbios - 1]);
-		bios[nbios - 1]->bi_private = g;
-		bios[nbios - 1]->bi_end_io = sfs_gcm_bio_end_io;
-		for (k = 0; k < nbios; k++)
-			submit_bio(bios[k]);
-		kfree(bios);
-	}
-	return;
-
-zero_out:
-	for (i = 0; i < cnt; i++) {
-		folio_zero_range(ff[i], 0, folio_size(ff[i]));
-		folio_end_read(ff[i], true);
-	}
-	return;
-
-fallback:
-	sfs_gcm_ctx_free(g);                         /* NULL-safe; frees tail pages */
-	sfs_gcm_fallback_fill(r, ff, cnt);
-}
-
-/*
- * .readahead for GCM content. Expand the window to whole-fragment boundaries,
- * group folios by fragment, and submit one async bio + parallel decrypt per
- * fragment. Falls back to the serial sfs_readahead for anything outside the
- * clean per-CPU-pool whole-fragment GCM case.
- */
-static void sfs_readahead_gcm(struct readahead_control *ractl)
-{
-	struct inode *inode = ractl->mapping->host;
-	struct super_block *sb = inode->i_sb;
-	struct sfs_sb_info *sbi = SFS_SB(sb);
-	struct sfs_inode_info *si = SFS_I(inode);
-	loff_t isize = i_size_read(inode);
-	u8 fexp = si->fragsize_exp;
-	u32 blocks_per_frag;
-	u64 frag_bytes;
-	struct sfs_record rec;
-	struct sfs_geom *g;
-	struct folio **fbatch = NULL;
-	struct sfs_gcm_ra r;
-	unsigned int batch = 0;
-	u64 cur_f = 0;
-	struct folio *folio;
-
-	/* Only the whole-fragment GCM case with a live mount tfm is fast;
-	 * anything else — including a live WS3 staging window (uncommitted
-	 * overlay) — is served by the always-correct serial path. */
-	if (!si->frag_ready || !sfs_kcrypto_gcm_active(&sbi->crypto) ||
-	    sfs_cow_overlay_active(si) ||
-	    fexp < SFS_DATA_FEXP_MIN || fexp > SFS_DATA_FEXP_MAX) {
-		sfs_readahead(ractl);
-		return;
-	}
-	blocks_per_frag = 1u << (fexp - 12);
-	/* A 4-MiB fragment (blocks_per_frag+1 tag-tail vecs > BIO_MAX_VECS) is read
-	 * over chained bios in sfs_gcm_process_frag — no bail to the serial path. */
-	frag_bytes = 1ULL << fexp;
-
-	g = sfs_geom_get(si, &rec);
-	if (!g || rec.content.fragsize_exp != fexp) {
-		sfs_geom_put(g);
-		sfs_readahead(ractl);           /* nothing consumed yet */
-		return;
-	}
-
-	memset(&r, 0, sizeof(r));
-	r.inode = inode;
-	r.sb = sb;
-	r.sbi = sbi;
-	r.rec = &rec;
-	r.isize = isize;
-	/* r.ctbuf/plainbuf stay NULL — allocated lazily on the first serial
-	 * fallback (sfs_gcm_fallback_fill); the fast path never needs them. */
-
-	fbatch = kmalloc_array(blocks_per_frag, sizeof(*fbatch), GFP_NOFS);
-	if (!fbatch) {
-		sfs_geom_put(g);
-		sfs_readahead(ractl);           /* nothing consumed yet */
-		return;
-	}
-
-	/* Grow the window to whole fragments so each is fully covered. Clamp the
-	 * tail to EOF. Only expands; a fragment left partial still fills correctly
-	 * via the per-folio fallback. */
-	{
-		u64 upos = (u64)readahead_pos(ractl);
-		size_t rlen = readahead_length(ractl);
-		u64 astart = upos & ~(frag_bytes - 1);
-		u64 aend = (upos + rlen + frag_bytes - 1) & ~(frag_bytes - 1);
-		u64 clamp = ((u64)isize + PAGE_SIZE - 1) & ~((u64)PAGE_SIZE - 1);
-
-		if (aend > clamp)
-			aend = clamp;
-		if (astart < aend && (astart < upos || aend > upos + rlen))
-			readahead_expand(ractl, astart, (size_t)(aend - astart));
-	}
-
-	while ((folio = readahead_folio(ractl)) != NULL) {
-		u64 fpos = folio_pos(folio);
-		u64 f, fraglen;
-		unsigned int need;
-
-		if (fpos >= (u64)isize) {       /* past EOF: not a data fragment */
-			if (batch) {
-				sfs_gcm_process_frag(&r, cur_f, fbatch, batch);
-				batch = 0;
-			}
-			folio_zero_range(folio, 0, folio_size(folio));
-			folio_end_read(folio, true);
-			continue;
-		}
-
-		f = fpos >> fexp;
-		if (batch && f != cur_f) {
-			sfs_gcm_process_frag(&r, cur_f, fbatch, batch);
-			batch = 0;
-		}
-		cur_f = f;
-		fbatch[batch++] = folio;
-
-		fraglen = (f == (u64)rec.content.nfrags - 1)
-			  ? rec.content.last_frag_len : frag_bytes;
-		need = (unsigned int)DIV_ROUND_UP(fraglen, PAGE_SIZE);
-		if (need == 0)
-			need = 1;
-		if (batch >= need) {
-			sfs_gcm_process_frag(&r, cur_f, fbatch, batch);
-			batch = 0;
-		}
-	}
-	if (batch)
-		sfs_gcm_process_frag(&r, cur_f, fbatch, batch);
-
-	kfree(fbatch);
-	kvfree(r.plainbuf);   /* NULL unless a fallback lazily allocated them */
-	kvfree(r.ctbuf);
-	sfs_geom_put(g);
-}
-
-const struct address_space_operations sfs_aops_gcm = {
-	.read_folio  = sfs_read_folio,    /* synchronous single-folio / fallback */
-	.readahead   = sfs_readahead_gcm, /* parallel bio + workqueue decrypt */
-	/* write-25 page-cache write plumbing (sfs_write.c). */
-	.write_begin = sfs_write_begin,
-	.write_end   = sfs_write_end,
-	.dirty_folio = sfs_dirty_folio,
-	.writepages  = sfs_writepages,
-	.migrate_folio = filemap_migrate_folio,
-};
-
-/* ── Fast path for UNENCRYPTED (CIPHER_NONE) content ─────────────────────────
+ * The bytes of a block of the file are those of a block of the container, so
+ * mpage can do the rest. Nothing changes the geometry without a commit.
  *
- * When the content stream is plaintext (NONE, no per-fragment suites), a file
- * block's bytes ARE the container block's bytes (seal == memcpy), so we can map
- * file block -> container block and hand the whole read to the generic mpage
- * machinery — exactly the fat/ext4 model (fs/fat/inode.c: fat_get_block +
- * mpage_read_folio/mpage_readahead). This replaces the per-4 KiB sb_bread loop
- * with bio-based readahead that coalesces each fragment's contiguous blocks into
- * one large async I/O.  Encrypted content still needs the decrypt path above
- * (the page cache must hold plaintext), so it keeps sfs_aops.
+ * Except for a block that is not filled: what else is in it can belong to another
+ * file. It is an error here, so readahead leaves its folio alone, and read_folio
+ * fills that through a buffer.
  */
 static int sfs_get_block(struct inode *inode, sector_t iblock,
-			 struct buffer_head *bh_result, int create)
+			 struct buffer_head *bh, int create)
 {
-	struct sfs_inode_info *si = SFS_I(inode);
-	u32 fexp = si->fragsize_exp;
-	u32 blocks_per_frag, frag, blk_in_frag, run;
-	u64 loc_addr;
-	const u8 *lp;
+	const struct sfs_geom *g = SFS_I(inode)->geom;
+	u32 shift, in_frag, blocks, stored;
+	const struct sfs_frag *f;
+	u64 frag;
 
 	if (create)
-		return -EROFS;                 /* read-only filesystem */
-	if (!si->frag_ready || fexp < SFS_DATA_FEXP_MIN)
-		return -EIO;
-
-	/* Blocksize is BASE_BLOCK (4096) => i_blkbits == 12; iblock counts 4 KiB. */
-	blocks_per_frag = 1u << (fexp - 12);
-	frag = (u32)(iblock >> (fexp - 12));
-	blk_in_frag = (u32)iblock & (blocks_per_frag - 1);
-
-	/* Past the last fragment => leave unmapped: mpage zero-fills and i_size
-	 * clamps what userspace sees. */
-	if (frag >= si->nfrags)
+		return -EROFS;
+	if (!g)
 		return 0;
-
-	lp = si->locations + (u64)frag * 12;
-	loc_addr = sfs_le64(lp);
-	if (loc_addr == 0)                     /* sparse hole => unmapped/zero */
+	shift = g->fragsize_exp - 12;
+	frag = (u64)iblock >> shift;
+	/* Not mapped: zeros. */
+	if (frag >= g->nfrags)
 		return 0;
-
-	/* Sub-block packing (D-2/D-15): a packed fragment's block cannot be
-	 * mapped 1:1 to a file block. sfs_content_has_packed routes any
-	 * packed-bearing NONE inode to the serial fill, so this path must never
-	 * see an unaligned (packed) address — fail loud if the routing is ever
-	 * bypassed rather than leak co-resident bytes into the page cache. */
-	if (loc_addr & ((u64)SFS_BASE_BLOCK - 1))
+	f = &g->frags[frag];
+	if (sfs_frag_is_hole(f))
+		return sfs_frag_is_missing(f) ? -EIO : 0;
+	in_frag = (u32)iblock & ((1u << shift) - 1);
+	stored = geom_stored_len(g, frag);
+	blocks = stored / SFS_BASE_BLOCK;
+	if (f->addr % SFS_BASE_BLOCK)
 		return -EIO;
-
-	/* loc.addr is BASE_BLOCK-aligned (docs 03 §1); container block index. */
-	map_bh(bh_result, inode->i_sb, (sector_t)(loc_addr >> 12) + blk_in_frag);
-	/* Contiguous run to the fragment's end; mpage re-calls us at the next
-	 * fragment (a different, possibly non-adjacent container block). */
-	run = blocks_per_frag - blk_in_frag;
-	bh_result->b_size = (size_t)run << 12;
+	if (in_frag >= blocks)
+		return in_frag == blocks && stored % SFS_BASE_BLOCK ? -EAGAIN :
+								      0;
+	map_bh(bh, inode->i_sb, (sector_t)(f->addr >> 12) + in_frag);
+	bh->b_size = (size_t)(blocks - in_frag) << 12;
 	return 0;
 }
 
 static int sfs_read_folio_none(struct file *file, struct folio *folio)
 {
+	struct buffer_head bh = { .b_size = SFS_BASE_BLOCK };
+
+	if (sfs_get_block(folio->mapping->host, folio->index, &bh, 0) == -EAGAIN)
+		return sfs_read_folio(file, folio);
 	return mpage_read_folio(folio, sfs_get_block);
 }
 
@@ -1552,19 +792,15 @@ static void sfs_readahead_none(struct readahead_control *rac)
 const struct address_space_operations sfs_aops_none = {
 	.read_folio = sfs_read_folio_none,
 	.readahead  = sfs_readahead_none,
+	/* mpage gives a folio it cannot map buffers. */
+	.invalidate_folio = block_invalidate_folio,
 };
 
-/*
- * Regular-file ops routed entirely through the page cache / a_ops. Per the
- * task: generic_file_read_iter (buffered read/pread), read-only mmap, generic
- * llseek, and filemap_splice_read for sendfile/splice. All are the generic
- * helpers backed by sfs_aops above (equivalent to generic_ro_fops, docs 05 §3.1).
- */
-const struct file_operations sfs_file_ops = {
+const struct file_operations sfs_file_ro_ops = {
 	.llseek		= generic_file_llseek,
 	.read_iter	= generic_file_read_iter,
 	.mmap		= generic_file_readonly_mmap,
 	.splice_read	= filemap_splice_read,
-	.unlocked_ioctl	= sfs_fs_ioctl,		/* WS11 maintenance (fs-wide) */
+	.unlocked_ioctl	= sfs_fs_ioctl,
 	.compat_ioctl	= sfs_fs_ioctl,
 };

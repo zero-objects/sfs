@@ -1,4 +1,4 @@
-//! Integration tests for the `CIPHER_NONE` identity cipher suite (Phase 4 / Task 4).
+//! Integration tests for the `CIPHER_NONE` identity cipher suite.
 //!
 //! # Test plan
 //!

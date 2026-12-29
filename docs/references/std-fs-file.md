@@ -2,7 +2,7 @@
 
 Source: https://doc.rust-lang.org/stable/std/fs/struct.File.html
 
-## Key facts used in Task 2 (Backend)
+## Key facts used by the backend
 
 ### File::create vs OpenOptions
 - `File::create(path)` is shorthand for `OpenOptions::new().write(true).create(true).truncate(true).open(path)`.

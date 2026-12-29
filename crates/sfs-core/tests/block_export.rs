@@ -1,4 +1,4 @@
-//! Phase 5 Task 1: Opaque encrypted-block export/import integration tests.
+//! Opaque encrypted-block export/import integration tests.
 //!
 //! Verifies the two sync primitives:
 //!
@@ -67,8 +67,8 @@ fn export_block_returns_ciphertext_not_plaintext() {
 // ── Test 2: Cross-container portability ──────────────────────────────────────
 //
 // This is the core sync test.  Container A writes "/a" = b"hello world".
-// Container B is created with the same key (Phase-1 fixed key shared by all
-// containers).  The test:
+// Container B is created with the same key (the public Phase-1
+// constant).  The test:
 //   1. Exports each fragment from A.
 //   2. Registers the path "/a" on B at A's uuid (via register_unit_uuid).
 //   3. Imports each block into B at the same (uuid, frag, version).
@@ -116,8 +116,8 @@ fn cross_container_import_decrypts_correctly() {
     );
 
     // ── Container B: import ─────────────────────────────────────────────────
-    // B is created with Engine::create → same PHASE1_KEY as A (both use the
-    // fixed Phase-1 key; Phase 5 key management will generalize this).
+    // B is created with Engine::create → same PHASE1_KEY as A (the
+    // public Phase-1 constant).
     let mut eng_b = Engine::create(&path_b).expect("create B");
 
     // Register the same uuid/path on B — this is the sync layer's job.
@@ -257,4 +257,33 @@ fn register_unit_uuid_conflict_errors() {
     // Registering "/a" again with the SAME uuid_X must still return Ok (idempotent).
     eng.register_unit_uuid("/a", uuid_x)
         .expect("register_unit_uuid with the same uuid must be idempotent (Ok)");
+}
+
+// ── Test 7: a version no head names ──────────────────────────────────────────
+
+/// A unit with a write of its own takes a block only for a version one of its
+/// heads names: any other is refused, for a fragment it has and for one past
+/// its end, and nothing of the unit changes.  The version it names stays
+/// importable (the block is there already).
+#[test]
+fn import_block_refuses_a_version_no_head_names() {
+    let dir = tempdir().unwrap();
+    let mut eng = Engine::create(&dir.path().join("a.sfs")).expect("create");
+    eng.create_unit("/a").expect("create_unit");
+    eng.write("/a", 0, b"own content").expect("write");
+    let uuid = eng.uuid_for_path("/a").expect("uuid");
+    let version = eng.unit_summary("/a").expect("summary").version;
+    let (block, suite) = eng.export_block(uuid, 0, version).expect("export");
+    let head = eng.head_record_addr("/a").expect("head");
+
+    for (frag, version) in [(0, version + 5), (7, version), (7, version + 5)] {
+        match eng.import_block(uuid, frag, version, &block, 11, suite) {
+            Err(sfs_core::Error::NotFound(why)) => assert!(why.contains("import its record first"), "{why}"),
+            other => panic!("fragment {frag}, version {version}: {other:?}"),
+        }
+    }
+    assert_eq!(eng.head_record_addr("/a").expect("head"), head, "no new record");
+    assert_eq!(eng.read("/a").expect("read"), b"own content");
+    eng.import_block(uuid, 0, version, &block, 11, suite).expect("the version it has");
+    assert_eq!(eng.read("/a").expect("read"), b"own content");
 }

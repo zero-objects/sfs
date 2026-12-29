@@ -5,16 +5,14 @@
 //! field) and builds the document/KV semantics — typed values, records, a `Db`
 //! API, secondary indexes, and queries — entirely on top of the existing
 //! engine primitives (streams, trie/keyspace, MVCC, commit).  The core engine
-//! stays surface-agnostic; the only core change is the optional `db` head
-//! (Phase 8.3 DB8-1).
+//! stays surface-agnostic; all it knows of this one is the optional `db`
+//! head.
 //!
-//! Build-out order (each an independently reviewable checkpoint):
-//! - **8-2 value** — typed value model + `type:value` codec (this file's `value` module).
-//! - 8-3 record — `Record { store, pk, props }` ⇄ unit content.
-//! - 8-4 Db — `put`/`get`/`patch`/`delete` over the engine.
-//! - 8-5 index — secondary `(store, property, value) -> pk` index.
-//! - 8-6 query — equality + range queries.
-//! - 8-7 txn — atomic changeset via the commit primitive.
+//! - [`value`]: typed value model + `type:value` codec.
+//! - [`record`]: `Record { store, pk, props }` ⇄ unit content.
+//! - [`db`]: `put`/`get`/`patch`/`delete` over the engine, and atomic changesets.
+//! - [`index`]: secondary `(store, property, value) -> pk` index.
+//! - [`query`]: equality + range queries.
 #![forbid(unsafe_code)]
 
 pub mod db;

@@ -1,4 +1,4 @@
-# sfs local daemon (WS12 12.6) — socket-activated.
+# sfs local daemon — socket-activated.
 #
 # Configure the served container and key in /etc/sfs/sfsd.conf, e.g.:
 #   SFSD_CONTAINER=/dev/disk/by-uuid/....
@@ -17,9 +17,13 @@ EnvironmentFile=-/etc/sfs/sfsd.conf
 ExecStart=/usr/local/sbin/sfsd --container ${SFSD_CONTAINER} $SFSD_ARGS
 Restart=on-failure
 RestartSec=2
-# Hardening — the daemon needs the container device and /run/sfs only.
-RuntimeDirectory=sfs
-RuntimeDirectoryMode=0700
+# Hardening — the daemon needs the container device only.  /run/sfs belongs to
+# sfsd.socket: as RuntimeDirectory= it would go with every restart, and with it the
+# socket.  A container or a mirror that is a file needs its directory in
+# ReadWritePaths= (systemctl edit sfsd.service), under /home also ProtectHome=false.
+# /var/lib/sfs is for --state-dir.
+StateDirectory=sfs
+StateDirectoryMode=0700
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

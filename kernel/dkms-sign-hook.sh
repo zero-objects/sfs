@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DKMS POST_BUILD hook — MOK-sign sfs.ko for Secure Boot hosts (WS12 12.5).
+# DKMS POST_BUILD hook — MOK-sign sfs.ko for Secure Boot hosts.
 #
 # DKMS runs this from the build directory right after `make`, so ./sfs.ko is
 # present.  Signing is OPT-IN and best-effort: if no MOK key is configured the

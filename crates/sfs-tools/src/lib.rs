@@ -4,14 +4,11 @@
 use std::path::Path;
 use sfs_core::version::store::Engine;
 
-// ── Sync lib: factored logic used by both sfs-sync bin and tests ─────────────
-pub mod sync_lib;
-
 /// Open a container read-only (Engine::open does not take a write lock at the
 /// API level; tools simply never call mutating methods).
 pub fn open_ro(path: &Path) -> std::io::Result<Engine> {
     let mut engine = Engine::open(path).map_err(|e| std::io::Error::other(e.to_string()))?;
-    // WS10: a WriterSet container is only READABLE with its owner-verified
+    // A WriterSet container is only READABLE with its owner-verified
     // Writer-Set loaded (record signatures verify against writers ∪ removed).
     // Verify-only load — no signing key is installed (writes still fail, G4).
     engine
@@ -49,7 +46,7 @@ impl Parsed {
 }
 
 impl Args {
-    /// Parse an argv iterator (including argv[0]).
+    /// Parse an argv iterator (including argv0).
     pub fn parse(argv: impl Iterator<Item = String>) -> Parsed {
         let mut json = false;
         let (mut long, mut recursive) = (false, false);
@@ -71,6 +68,16 @@ impl Args {
 /// Print a JSON value followed by a newline.
 pub fn print_json(v: &serde_json::Value) {
     println!("{}", serde_json::to_string_pretty(v).expect("json"));
+}
+
+/// Reports the entries of a listing that do not read; the exit code of the
+/// tool that lists them.
+#[must_use]
+pub fn report_unreadable(tool: &str, unreadable: &[sfs_core::inspect::Unreadable]) -> std::process::ExitCode {
+    for u in unreadable {
+        eprintln!("{tool}: {}: {}", u.name, u.error);
+    }
+    if unreadable.is_empty() { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
 }
 
 #[cfg(test)]

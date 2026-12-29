@@ -1,9 +1,9 @@
-//! Wireup + E2E tests for Task 7: Version Vector (D-4).
+//! Tests: Version Vector (D-4).
 //!
 //! Test levels:
 //!   Unit:   inline in version/vector.rs
 //!   Wireup: here — exercises multi-step scenarios; no I/O dependencies
-//!   E2E:    #[ignore] — deferred to Phase 5 (sync path); Phase 1 is single-host only
+//!   E2E:    in `sfs-sync` (`tests/`), over real containers
 
 use sfs_core::version::vector::{PeerRegistry, VersionVector};
 
@@ -15,7 +15,7 @@ fn wireup_sequential_bumps_chain() {
     let mut vv = VersionVector::new();
     let mut prev = vv.clone();
     for _ in 0..10 {
-        vv.bump(0);
+        vv.bump(0).unwrap();
         assert!(vv.dominates(&prev), "each new vv must dominate the previous");
         assert!(!prev.dominates(&vv), "previous must NOT dominate the new");
         assert!(!vv.concurrent_with(&prev), "sequential bumps are never concurrent");
@@ -27,16 +27,16 @@ fn wireup_sequential_bumps_chain() {
 #[test]
 fn wireup_fork_yields_concurrent() {
     let mut base = VersionVector::new();
-    base.bump(0);
-    base.bump(0); // {0→2}
+    base.bump(0).unwrap();
+    base.bump(0).unwrap(); // {0→2}
 
     // Host A branches and bumps alias 0
     let mut fork_a = base.clone();
-    fork_a.bump(0); // {0→3}
+    fork_a.bump(0).unwrap(); // {0→3}
 
     // Host B branches and bumps alias 1 (different host)
     let mut fork_b = base.clone();
-    fork_b.bump(1); // {0→2, 1→1}
+    fork_b.bump(1).unwrap(); // {0→2, 1→1}
 
     assert!(
         fork_a.concurrent_with(&fork_b),
@@ -53,11 +53,11 @@ fn wireup_fork_yields_concurrent() {
 #[test]
 fn wireup_serialize_preserves_relations() {
     let mut a = VersionVector::new();
-    a.bump(0);
-    a.bump(0); // {0→2}
+    a.bump(0).unwrap();
+    a.bump(0).unwrap(); // {0→2}
 
     let mut b = VersionVector::new();
-    b.bump(1); // {1→1}  — concurrent with a
+    b.bump(1).unwrap(); // {1→1}  — concurrent with a
 
     // Roundtrip both
     let a2 = VersionVector::from_bytes(&a.to_bytes()).expect("a roundtrip");
@@ -76,9 +76,9 @@ fn wireup_peer_registry_local_alias() {
     let r2 = PeerRegistry::local();
     assert_eq!(r1.local_alias(), 0);
     assert_eq!(r2.local_alias(), 0);
-    // Phase 1: always alias 0
+    // Always alias 0
     let mut vv = VersionVector::new();
-    vv.bump(r1.local_alias());
+    vv.bump(r1.local_alias()).unwrap();
     assert_eq!(vv.get(0), 1);
 }
 
@@ -88,11 +88,11 @@ fn wireup_multihost_scenario() {
     let p: u16 = 8;
     let mut vv = VersionVector::new();
     for alias in 0..p {
-        vv.bump(alias);
+        vv.bump(alias).unwrap();
     }
     // The combined vv should dominate any single-host vv built from a subset
     let mut single = VersionVector::new();
-    single.bump(3);
+    single.bump(3).unwrap();
     assert!(vv.dominates(&single));
     assert!(!single.dominates(&vv));
 
@@ -101,15 +101,4 @@ fn wireup_multihost_scenario() {
     assert_eq!(bytes.len(), 2 + 8 * 10); // 82 bytes
     let vv2 = VersionVector::from_bytes(&bytes).expect("deserialize 8-host vv");
     assert_eq!(vv, vv2);
-}
-
-// ── E2E tests (deferred to Phase 5) ──────────────────────────────────────────
-
-/// VV in the real sync path (P2P anti-entropy, cursor-based delta fetch).
-/// Deferred: Phase 5 implements the sync engine and multi-host daemon.
-#[test]
-#[ignore = "E2E: requires Phase 5 sync engine — single-host Phase 1 only"]
-fn e2e_vv_in_sync_path() {
-    // Phase 5: mount two containers, let them sync, assert VV convergence.
-    unimplemented!("Phase 5 sync E2E")
 }

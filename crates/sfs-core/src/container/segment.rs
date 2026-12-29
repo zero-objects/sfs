@@ -1,6 +1,6 @@
 //! Segment-layout primitives: `BlockLoc` and the three allocation regions.
 //!
-//! These types are the shared vocabulary between the allocator (Task 4) and
+//! These types are the shared vocabulary between the allocator and
 //! every higher-level subsystem (catalog, live-block writer, eviction tail).
 //!
 //! ## Region layout (D-21)
@@ -27,7 +27,7 @@
 //! The free-extent state tracked by `Allocator` lives **only in RAM for the
 //! current session**.  Reconstructing the freelist after a re-open is handled
 //! by `rebuild_allocator` / `set_forward_frontier` in `version::store`
-//! (implemented in Task 9).  Do **not** add persistence here (YAGNI).
+//! from the live set.
 
 use crate::container::header::BlockAddr;
 
@@ -37,7 +37,7 @@ use crate::container::header::BlockAddr;
 ///
 /// `addr` is always `BASE_BLOCK`-aligned. `len` is the *logical* byte count
 /// requested by the caller; the **allocated space** is rounded up to the next
-/// `BASE_BLOCK` multiple (see [`Allocator::alloc_aligned`]).
+/// `BASE_BLOCK` multiple (see `Allocator::alloc_aligned`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockLoc {
     /// Byte offset of the first byte of this allocation within the container.

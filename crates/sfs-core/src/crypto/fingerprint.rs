@@ -1,4 +1,4 @@
-//! Human-verifiable identity fingerprints (Phase 8.1).
+//! Human-verifiable identity fingerprints.
 //!
 //! sfs identities are raw 32-byte Ed25519 / X25519 public keys.  A raw key is
 //! unreadable and error-prone to compare by eye, which is exactly the classic
