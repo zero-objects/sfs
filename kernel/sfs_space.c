@@ -351,7 +351,7 @@ static int sp_forward(const struct sfs_falloc *fa, u64 frontier,
 {
 	/* The dead parts of pack blocks with what is left of the open ones. */
 	struct sfs_fext rest[SFS_PACK_N];
-	struct sfs_flist open = { rest, 0, SFS_PACK_N };
+	struct sfs_flist open = { .v = rest, .cap = SFS_PACK_N };
 	const struct sfs_flist *lists[4] = {
 		&fa->free_r[SFS_FREG_HEAD], &fa->free_r[SFS_FREG_LIVE],
 		&fa->dead, &open,
