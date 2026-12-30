@@ -607,7 +607,19 @@ static void names(void)
 	      sfs_mut_publish(&m) == 0, "mkdir");
 	load("/new", &a, &head_a);
 	CHECK(a.has_entries_changed && !a.has_parent, "the new directory");
+
+	/* The clock was set back: the directory keeps the later time, also when
+	 * its attributes change in the same commit. */
+	m.c.clock -= 3600;
+	CHECK(sfs_mut_create(&m, "/new/late", 10, 4) == 0 &&
+	      sfs_mut_chmod(&m, "/new", 0700) == 0 &&
+	      sfs_mut_publish(&m) == 0, "a commit with an earlier clock");
+	m.c.clock += 3600;
+	load("/new", &z, &head_z);
+	CHECK(z.has_entries_changed && z.ec_secs == a.ec_secs &&
+	      z.ec_nsec == a.ec_nsec, "the time of its entries went back");
 	sfs_record_free(&a);
+	sfs_record_free(&z);
 
 	/* An empty file gets its first content: the record takes the place of
 	 * the one it was created with, once. Small metadata shares a block. */

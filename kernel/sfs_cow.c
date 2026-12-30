@@ -505,6 +505,14 @@ static int run_meta(struct cow_run *r)
 			      r->ch->attr, r->ch->attr_len, &r->meta);
 }
 
+/* Whether this time is later than the one `rec` has for its entries. That one
+ * never goes back: the clock may have, or another machine wrote it. */
+static int ec_is_later(const struct sfs_record *rec, s64 secs, u32 nsec)
+{
+	return !rec->has_entries_changed || secs > rec->ec_secs ||
+	       (secs == rec->ec_secs && nsec > rec->ec_nsec);
+}
+
 /*
  * Write the record: the old one with the new streams, `content` (NULL: none).
  * `replaces`: in the place of the head, whose predecessor becomes its own.
@@ -520,7 +528,8 @@ static int run_put(struct cow_run *r, const struct sfs_stream *content,
 		rec.content = *content;
 	if (ch->attr)
 		rec.meta = r->meta;
-	if (ch->has_ec && !content) {
+	if (ch->has_ec && !content &&
+	    ec_is_later(&rec, ch->ec_secs, ch->ec_nsec)) {
 		rec.has_entries_changed = 1;
 		rec.ec_secs = ch->ec_secs;
 		rec.ec_nsec = ch->ec_nsec;
@@ -1289,10 +1298,7 @@ int sfs_cow_set_entries_changed(const struct sfs_cow_io *io, u64 head,
 	err = sfs_cow_load_record(io, head, &rec);
 	if (err)
 		return err;
-	if (rec.content.present ||
-	    (rec.has_entries_changed &&
-	     (rec.ec_secs > secs ||
-	      (rec.ec_secs == secs && rec.ec_nsec >= nsec))))
+	if (rec.content.present || !ec_is_later(&rec, secs, nsec))
 		goto out;
 	rec.has_entries_changed = 1;
 	rec.ec_secs = secs;
