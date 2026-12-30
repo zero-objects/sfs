@@ -11,9 +11,9 @@
 //! (Linux / macFUSE).  The filesystem runs on a background session while the
 //! main thread waits for a termination signal; on `SIGINT` (Ctrl-C) /
 //! `SIGTERM` / `SIGHUP` the signal handler wakes the main thread, which calls
-//! `umount_and_join()` on the background session — unmount plus JOIN of the
-//! FS thread, so the adapter's final write-batch commit is guaranteed to have
-//! finished before the process exits.  (fuser's
+//! `unmount()` on the background session.  That waits for the FS threads, so
+//! the adapter's final write-batch commit is guaranteed to have finished before
+//! the process exits.  (fuser's
 //! blocking mount does not return on `SIGINT` by itself, which is why the
 //! binary uses the background-session + signal-handler design.)
 //!
@@ -124,7 +124,11 @@ Signing key (OPTIONAL — only for WriterSet/Signed multi-user containers):
   --sign-insecure-test-seed   Public test identity seed — tests/benches ONLY.
   (omit both)                 A WriterSet/Signed container mounts read-ONLY.
 
-Unmount with Ctrl-C, or `fusermount3 -u <mountpoint>` from another shell.";
+Unmount with Ctrl-C, or from another shell with `fusermount3 -u <mountpoint>`
+(macOS: `umount <mountpoint>`).
+
+macOS needs macOS 27 and macFUSE 5.5, with the file system extensions of macFUSE
+enabled in System Settings > General > Login Items & Extensions.";
 
 /// Parse an argument vector (excluding argv[0]) into a [`Parsed`] outcome.
 ///
@@ -434,12 +438,12 @@ fn run(args: Args) -> ExitCode {
     }) {
         eprintln!("sfs-mount: failed to install signal handler: {e}");
         // Without a handler we cannot wait for Ctrl-C cleanly; unmount and exit.
-        if let Err(e) = session.umount_and_join() {
+        if let Err(e) = session.unmount() {
             eprintln!("sfs-mount: unmount: {e}");
         }
         return ExitCode::FAILURE;
     }
-    // Poll the session thread itself rather than Linux-only mount tables.  This
+    // Poll the session itself rather than Linux-only mount tables.  This
     // handles external unmount on Linux and macFUSE alike, and avoids parsing
     // escaped mountpoint names from `/proc/self/mountinfo`.
     let externally_unmounted = loop {
@@ -447,7 +451,7 @@ fn run(args: Args) -> ExitCode {
             Ok(()) => break false, // signal: this process must unmount
             Err(mpsc::RecvTimeoutError::Disconnected) => break false,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if session.guard.is_finished() {
+                if session.has_ended() {
                     break true; // external unmount: event loop already stopped
                 }
             }
@@ -459,16 +463,14 @@ fn run(args: Args) -> ExitCode {
     } else {
         println!("\nsfs-mount: unmounting…");
     }
-    // umount_and_join — NOT drop(session): fuser's BackgroundSession has no
-    // Drop-join, so a bare drop only unmounts and DETACHES the FS thread.  The
-    // durability point (FsAdapter::drop → commit of the open write batch) runs
-    // on that thread; exiting main before joining it races process death
-    // against the commit and loses staged writes.  Joining first
-    // guarantees the commit finished before the process exits.
+    // unmount — NOT drop(session): a drop waits only some seconds for a file
+    // system in use.  The durability point (FsAdapter::drop → commit of the open
+    // write batch) runs on an FS thread; exiting main before it is done races
+    // process death against the commit and loses staged writes.
     let finish_result = if externally_unmounted {
         session.join()
     } else {
-        session.umount_and_join()
+        session.unmount()
     };
     if let Err(e) = finish_result {
         eprintln!("sfs-mount: unmount: {e}");

@@ -19,6 +19,9 @@
 //!
 //! on a Unix host that has `/dev/fuse` (a Linux CI container with `features: fuse=1`,
 //! a privileged CI runner, or a macFUSE Mac).
+//!
+//! `SFS_TEST_MOUNT_DIR=<directory>` mounts in that directory instead of the one for
+//! temporary files.
 
 #![cfg(all(unix, feature = "fuse"))]
 
@@ -53,34 +56,25 @@ fn list_names(dir: &Path) -> Vec<String> {
 
 /// Whether `mp` currently appears as a mount target.
 ///
-/// `Some(bool)` on Linux (authoritative, via `/proc/mounts`); `None` where that
-/// file is unavailable (e.g. macOS), so callers fall back to a fixed wait.
-fn mountpoint_present(mp: &Path) -> Option<bool> {
-    let canon = fs::canonicalize(mp).ok()?;
-    let mounts = fs::read_to_string("/proc/mounts").ok()?;
-    Some(
-        mounts
+/// On Linux as `/proc/mounts` says; elsewhere a mount is another device than the
+/// directory it lies in.
+fn mountpoint_present(mp: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(canon) = fs::canonicalize(mp) else { return false };
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        return mounts
             .lines()
             .filter_map(|l| l.split_whitespace().nth(1))
-            .any(|t| Path::new(t) == canon),
-    )
+            .any(|t| Path::new(t) == canon);
+    }
+    let dev = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+    dev(&canon) != canon.parent().and_then(dev)
 }
 
 /// Block until the FUSE mount at `mp` is live (or panic after 10 s).
 fn wait_for_mount(mp: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match mountpoint_present(mp) {
-            Some(true) => return,
-            None => {
-                // Non-Linux (no /proc/mounts, e.g. macOS): best-effort fixed
-                // wait, then proceed. The real-mount E2E is verified on Linux;
-                // this branch is unverified.
-                sleep(Duration::from_millis(750));
-                return;
-            }
-            Some(false) => {}
-        }
+    while !mountpoint_present(mp) {
         assert!(
             Instant::now() <= deadline,
             "FUSE mount at {mp:?} did not come up within 10s"
@@ -94,20 +88,14 @@ fn wait_for_mount(mp: &Path) {
 /// fully released before the container is reopened.
 fn wait_for_unmount(mp: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match mountpoint_present(mp) {
-            Some(false) | None => {
-                sleep(Duration::from_millis(300));
-                return;
-            }
-            Some(true) => {}
-        }
+    while mountpoint_present(mp) {
         assert!(
             Instant::now() <= deadline,
             "FUSE mount at {mp:?} did not unmount within 10s"
         );
         sleep(Duration::from_millis(50));
     }
+    sleep(Duration::from_millis(300));
 }
 
 /// Retry `p.is_dir()` briefly to ride out the 1 s attribute TTL.
@@ -125,7 +113,10 @@ fn eventually_is_dir(p: &Path) -> bool {
 fn e2e_mount_real_filesystem_roundtrip() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let container = tmp.path().join("test.sfs");
-    let mountpoint = tmp.path().join("mnt");
+    let dir = std::env::var_os("SFS_TEST_MOUNT_DIR");
+    let other = dir.map(|dir| tempfile::tempdir_in(dir).expect("tempdir for the mount"));
+    let mountpoint = other.as_ref().unwrap_or(&tmp).path().join("mnt");
+    let spawn = |adapter| spawn_mount_unix(adapter, &mountpoint, false);
     fs::create_dir(&mountpoint).expect("create mountpoint");
 
     // ── mount a fresh container, exercise real filesystem ops ────────────────
@@ -133,7 +124,7 @@ fn e2e_mount_real_filesystem_roundtrip() {
         // Not uid 0: the test also has to pass for a user other than root.
         let (uid, gid) = mount_owner();
         let adapter = FsAdapter::create(&container, uid, gid).expect("create container");
-        let session = spawn_mount_unix(adapter, &mountpoint, false).expect("mount fresh container");
+        let session = spawn(adapter).expect("mount fresh container");
         wait_for_mount(&mountpoint);
 
         // mkdir
@@ -229,7 +220,7 @@ fn e2e_mount_real_filesystem_roundtrip() {
     {
         let (uid, gid) = mount_owner();
         let adapter = FsAdapter::open(&container, uid, gid).expect("reopen container");
-        let session = spawn_mount_unix(adapter, &mountpoint, false).expect("remount container");
+        let session = spawn(adapter).expect("remount container");
         wait_for_mount(&mountpoint);
 
         let names = list_names(&mountpoint);

@@ -21,7 +21,7 @@
 //!
 //! | Feature  | Enables                            | Build requirement          |
 //! |----------|------------------------------------|----------------------------|
-//! | `fuse`   | `fuser`-based UNIX binding         | libfuse3-dev / macFUSE 4   |
+//! | `fuse`   | `fuser`-based UNIX binding         | none                       |
 //! | `winfsp` | `winfsp`-based Windows binding     | WinFsp 2.x installed       |
 //!
 //! **Default features enable neither binding.** The OS-agnostic adapter logic
@@ -61,8 +61,7 @@ pub mod keying;
 // `fuser::Filesystem` implementation that delegates to `FsAdapter`.
 //
 // Compiled only on Unix hosts **and** when the `fuse` Cargo feature is
-// enabled. Requires libfuse3-dev (Linux) or macFUSE 4.x (macOS) at build
-// time.
+// enabled.
 #[cfg(all(unix, feature = "fuse"))]
 pub mod fuse_unix;
 

@@ -116,6 +116,14 @@ part_everyday() { # cipher
   check "attributes of the root after a new mount" cmp "$W/root.1" "$W/root.2"
   chmod 755 "$M"; [ "$(id -u)" = 0 ] && chown 0:0 "$M"
 
+  # Told to end while a file is open: the program waits for the file, and commits
+  # what was written last.
+  (exec 7> "$M/late" && echo one >&7 && : > "$W/open" && sleep 8 && echo two >&7) & n=$!
+  until [ -e "$W/open" ]; do sleep 0.1; done; rm "$W/open"
+  check "unmount while a file is open" down "$M"; wait $n
+  up "$C" "$M" || return
+  cat "$M/late" > "$W/out"; expect "what was written to it after that" "$W/out" "one two "; rm "$M/late"
+
   # The disk may have no ACLs (overlayfs, some containers).
   for n in "$T" /dev/shm /var/tmp; do
     n=$(mktemp -d "$n/acl.XXXXXX"); python3 "$HERE/acl.py" "$n" > "$W/acl.1" 2> "$W/acl.err"; r=$?; rm -rf "$n"; [ $r = 0 ] && break

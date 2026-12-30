@@ -172,6 +172,8 @@ reader write. Every container should move to this version.
 - `evict`, `defrag`, `seal_to_fit`, `rotate_root_key`, `enable_wal` and the changes of
   the Writer-Set are refused inside a write batch or transaction.
 - `sfs-mount`: `FsAdapter::create` takes a path; `FsAdapter::new_placeholder` is gone.
+- `sfs-mount`: `spawn_mount_unix` returns a `MountSession` of its own instead of
+  `fuser::BackgroundSession`; its `unmount` waits for the last commit.
 
 ### Added
 - **`Engine::gc` and `sfs gc [--removed-after <days>] [--forget-removed <days>]
@@ -233,6 +235,9 @@ reader write. Every container should move to this version.
   whole certificate chain. Handlers run on threads of their own.
 - `sfs-ls`, `sfs-log`, `sfs-stat` and `sfs-info` report what does not read on stderr and
   exit with 1; before, they left it out.
+- **The FUSE mount uses fuser 0.23** (before: 0.17). A build with `--features fuse` needs
+  neither libfuse nor `pkg-config`. On macOS the mount goes through FSKit and needs
+  macOS 27 and macFUSE 5.5; fuser 0.17 cannot mount with macFUSE 5.3 or later.
 
 ### Fixed — data that was lost or changed
 - **A failed operation leaves nothing behind.** After an error (no space, a failed flush, a
@@ -338,6 +343,9 @@ Found by a test with real programs on a FUSE mount; all of these were in rc.2.
   kernel driver does. A file can be emptied, or overwritten in what gaps there are.
 - **A mount works for users other than root**, a new entry belongs to its creator, and the
   root directory keeps its attributes.
+- **`sfs-mount` that is told to end while a file is open** waits until it is closed and
+  commits what was written last. As root it ended at once with an error and left a dead
+  mount behind, on which every access failed.
 - Hard links are counted; symlinks are listed as such; `df` shows what the container can
   grow by.
 - Large files are written in pieces of 64 MiB instead of being held in memory. The last

@@ -12,10 +12,10 @@ description  = "FUSE/macFUSE/WinFsp mount adapter for sfs containers"
 # Feature flags
 #
 # Default features enable NEITHER FUSE binding so the crate builds on any host
-# without libfuse / macFUSE / WinFsp installed. Each OS-specific binding is
+# without WinFsp installed. Each OS-specific binding is
 # behind an explicit opt-in feature:
 #
-#   cargo build --features fuse        (unix + libfuse3 present)
+#   cargo build --features fuse        (unix; nothing to install)
 #   cargo build --features winfsp      (windows + WinFsp installed)
 #
 # The OS-agnostic adapter logic (inode, attr, wbcache, FsAdapter) has no FUSE
@@ -32,8 +32,8 @@ default = []
 # ≥256-MiB sfs-mount D-state wedge (fixed by the core fsync-coalescing change).
 commit_profile = ["sfs-core/commit_profile"]
 
-# Enable the fuser-based FUSE binding (Linux + macFUSE). Requires libfuse3-dev
-# (Linux) or macFUSE (macOS) to be installed on the build host.  Also pulls in
+# Enable the fuser-based FUSE binding (Linux + macFUSE). Needs nothing on the
+# build host.  Also pulls in
 # `ctrlc` so the `sfs-mount` binary unmounts cleanly on Ctrl-C / SIGTERM.
 fuse = ["dep:fuser", "dep:ctrlc", "dep:nix"]
 
@@ -56,9 +56,9 @@ parking_lot = "0.12"
 fs4 = { version = "1.0", default-features = false }
 
 # Optional FUSE binding — compiled only when the `fuse` feature is enabled.
-# fuser 0.17.0; MIT licence; wraps libfuse (Linux) / macFUSE (macOS).
-# Build requirement: libfuse3-dev on Linux, macFUSE 4.x on macOS.
-fuser = { version = "0.17", optional = true }
+# fuser 0.23; MIT licence. Speaks to /dev/fuse itself (Linux; fusermount3 mounts
+# for a user other than root) or to macFUSE 5.5 through FSKit (macOS 27).
+fuser = { version = "0.23", optional = true }
 
 # Optional signal handler for the `sfs-mount` binary — only compiled when a
 # mount binding feature is on.  ctrlc 3.x; MIT OR Apache-2.0; cross-platform
@@ -68,7 +68,7 @@ ctrlc = { version = "3", optional = true, features = ["termination"] }
 # The user and group of the mounting process, who own the mount root.  MIT; the
 # version `fuser` itself uses.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.30", optional = true, default-features = false, features = ["user"] }
+nix = { version = "0.32", optional = true, default-features = false, features = ["user"] }
 
 # ── Windows-only deps ─────────────────────────────────────────────────────────
 # Optional Windows binding — compiled only on Windows when the `winfsp` feature
