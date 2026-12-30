@@ -177,8 +177,8 @@ jobs:
 
             ### Release-candidate scope
             Tested with real mounts: the kernel driver (also under KASAN and
-            lockdep), FUSE on Linux (x86_64 and arm64), WinFsp, and the wasm build
-            in Chrome and Firefox. **Not tested** so far: a mount with macFUSE.
+            lockdep), FUSE on Linux (x86_64 and arm64), macFUSE 5.5 on macOS 27
+            (arm64), WinFsp, and the wasm build in Chrome and Firefox.
             There has been no independent audit (see `docs/SECURITY-MODEL.md`).
           files: |
             dist/**/*.tar.gz

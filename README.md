@@ -43,8 +43,8 @@ engine/NoSQL/sync/SaaS = **beta**; mount, kernel, and WASM = **experimental**.
 The mount supports files, directories, symlinks, hard links, nanosecond times,
 statfs, write batching, as well as `user.*`, `security.*`, `trusted.*`, and
 POSIX-ACL xattrs. Before rc.3 the kernel driver (also under KASAN), FUSE on Linux
-(x86_64, arm64), WinFsp and the wasm build in Chrome and Firefox ran on real
-systems. **Not tested: a mount with macFUSE** (it builds).
+(x86_64, arm64), macFUSE 5.5 on macOS 27 (arm64), WinFsp and the wasm build in
+Chrome and Firefox ran on real systems.
 
 ### What is built
 
@@ -124,7 +124,7 @@ this repository `.cargo/config.toml` sets the variable for all systems.
 
 ### Open
 
-An external security audit, direct connections between peers behind NAT, and a
-test with macFUSE. The peer-to-peer transport and the **kernel FS driver** are
-experimental; the driver is not part of the Linux kernel tree.
+An external security audit, and direct connections between peers behind NAT. The
+peer-to-peer transport and the **kernel FS driver** are experimental; the driver is
+not part of the Linux kernel tree.
 The **SQL surface (D-23) is dropped** — no fit at the FS layer.

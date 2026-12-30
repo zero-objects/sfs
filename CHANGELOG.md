@@ -7,7 +7,7 @@ All notable changes to this project are documented here. The format follows
 Published crates carry the `zero-sfs-*` prefix for unambiguous registry naming;
 binary and library names remain `sfs-*` / `sfs_*` where documented.
 
-## [1.0.0-rc.3] — 2026-12-29
+## [1.0.0-rc.3] — 2026-12-30
 
 Third Release Candidate: container format v14, a server that relays instead of
 storing, sync of names, directories and commits, a kernel driver for the new
@@ -237,7 +237,8 @@ reader write. Every container should move to this version.
   exit with 1; before, they left it out.
 - **The FUSE mount uses fuser 0.23** (before: 0.17). A build with `--features fuse` needs
   neither libfuse nor `pkg-config`. On macOS the mount goes through FSKit and needs
-  macOS 27 and macFUSE 5.5; fuser 0.17 cannot mount with macFUSE 5.3 or later.
+  macOS 27 and macFUSE 5.5; fuser 0.17 cannot mount with macFUSE 5.3 or later. Tested
+  on macOS with `crates/sfs-mount/tests/practice/macos.sh`.
 
 ### Fixed — data that was lost or changed
 - **A failed operation leaves nothing behind.** After an error (no space, a failed flush, a

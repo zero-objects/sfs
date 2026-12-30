@@ -127,8 +127,10 @@ Signing key (OPTIONAL — only for WriterSet/Signed multi-user containers):
 Unmount with Ctrl-C, or from another shell with `fusermount3 -u <mountpoint>`
 (macOS: `umount <mountpoint>`).
 
-macOS needs macOS 27 and macFUSE 5.5, with the file system extensions of macFUSE
-enabled in System Settings > General > Login Items & Extensions.";
+On macOS this needs macOS 27 and macFUSE 5.5, with the file system extensions of
+macFUSE enabled in System Settings > General > Login Items & Extensions (by
+category).  <mountpoint> has to belong to you; macOS refuses one on a volume that
+ignores ownership, as external disks often do.";
 
 /// Parse an argument vector (excluding argv[0]) into a [`Parsed`] outcome.
 ///

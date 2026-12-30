@@ -80,7 +80,7 @@ jobs:
       #
       # Real mounts run on dedicated test systems (Linux, macOS with macFUSE,
       # Windows with WinFsp 2.x), not in standard GH-Actions CI (manual gates).
-      # The one for Linux: crates/sfs-mount/tests/practice/run.sh.
+      # crates/sfs-mount/tests/practice: run.sh for Linux, macos.sh for macOS.
       - name: Build sfs-mount --features fuse (Linux, macOS)
         if: runner.os != 'Windows'
         run: cargo build -p zero-sfs-mount --features fuse

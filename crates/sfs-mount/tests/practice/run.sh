@@ -24,7 +24,7 @@ mkdir -p "$2" && WORK=$(cd "$2" && pwd) || exit 2
 shift 2
 export PATH=$BIN:$PATH GIT_PROGRESS_DELAY=100000
 SRC_TAR=${SRC_TAR:-$WORK/src.tar}
-[ -e "$SRC_TAR" ] || git -C "$HERE" archive --format=tar -o "$SRC_TAR" "HEAD:$(git -C "$HERE" rev-parse --show-cdup)" || exit 2
+[ -e "$SRC_TAR" ] || git -C "$(git -C "$HERE" rev-parse --show-toplevel)" archive --format=tar -o "$SRC_TAR" HEAD || exit 2
 export SRC_TAR
 
 if [ $# != 1 ]; then
