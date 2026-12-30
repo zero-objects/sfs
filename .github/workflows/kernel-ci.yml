@@ -114,19 +114,26 @@ jobs:
           ls -l kernel/sfs.ko
 
   # One job for each kind of container: all of them in one take longer than the six
-  # hours a job may have.
+  # hours a job may have. A signed one takes over an hour for each seed, so its
+  # seeds are in four jobs.
   fuzz-soak:
-    name: fuzz soak (nightly, ${{ matrix.kind }})
+    name: fuzz soak (nightly, ${{ matrix.kind }}, seeds ${{ matrix.seeds }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        kind: [none, xts, gcm, merged, resolved, signed-gcm]
+        kind: [none, xts, gcm, merged, resolved]
+        seeds: ["1 2 3 4 5 6 7 8"]
+        include:
+          - { kind: signed-gcm, seeds: "1 2" }
+          - { kind: signed-gcm, seeds: "3 4" }
+          - { kind: signed-gcm, seeds: "5 6" }
+          - { kind: signed-gcm, seeds: "7 8" }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.93.0
       - name: Install libssl-dev
         run: sudo apt-get update -qq && sudo apt-get install -y libssl-dev
-      - name: 20000 operations, 8 seeds
-        run: make -C kernel/tools clean fuzz-soak FUZZ_KINDS=${{ matrix.kind }}
+      - name: 20000 operations for each seed
+        run: make -C kernel/tools clean fuzz-soak FUZZ_KINDS=${{ matrix.kind }} SOAK_SEEDS="${{ matrix.seeds }}"
