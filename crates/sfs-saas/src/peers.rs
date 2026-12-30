@@ -8,7 +8,7 @@
 //! through the relay.  It blocks, like the rest of the client.
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -96,6 +96,8 @@ struct Shared {
     questions: Option<Questions>,
     /// This replica takes something from another one ([`BUSY`]).
     busy: AtomicBool,
+    /// Streams of other replicas that are served now.
+    asking: AtomicUsize,
     note: watch::Sender<[u8; STANDING_LEN]>,
     link: watch::Sender<Link>,
     /// Try to meet directly; tests switch it off.
@@ -153,6 +155,7 @@ impl Peers {
             tls,
             questions,
             busy: AtomicBool::new(false),
+            asking: AtomicUsize::new(0),
             note: watch::Sender::new(note_of(standing)),
             link: watch::Sender::new(Link::Down(None)),
             direct: AtomicBool::new(true),
@@ -180,6 +183,11 @@ impl Peers {
     pub(crate) fn tell(&self, standing: &Standing) {
         let note = note_of(standing);
         self.shared.note.send_if_modified(|told| std::mem::replace(told, note) != note);
+    }
+
+    /// Whether another replica is connected and may ask (again).
+    pub(crate) fn asked(&self) -> bool {
+        self.shared.asking.load(Ordering::SeqCst) > 0
     }
 
     /// Answer the others with [`BUSY`] while `true`.
@@ -418,6 +426,7 @@ impl Shared {
 
     async fn serve(self: Arc<Self>, mut stream: impl Stream) {
         let Some(questions) = &self.questions else { return };
+        let _asking = Asking::new(&self.asking);
         while let Ok(Some(bytes)) = read_frame(&mut stream, MAX_QUESTION, QUESTION, IDLE).await {
             let answer = if self.busy.load(Ordering::SeqCst) {
                 BUSY.to_vec()
@@ -511,6 +520,22 @@ async fn relay_answer(recv: &mut quinn::RecvStream) -> Result<Vec<u8>, String> {
         Some([mediation::TOO_MANY, ..]) => Err("the relay: too many requests or replicas of this account".into()),
         Some([mediation::ABSENT, ..]) => Err("the replica is not there any more".into()),
         _ => Err("malformed answer of the relay".into()),
+    }
+}
+
+/// Counts a stream of another replica while it is served.
+struct Asking<'a>(&'a AtomicUsize);
+
+impl<'a> Asking<'a> {
+    fn new(count: &'a AtomicUsize) -> Asking<'a> {
+        count.fetch_add(1, Ordering::SeqCst);
+        Asking(count)
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

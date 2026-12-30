@@ -6,7 +6,7 @@
 //! - a single round behind an evicted ring takes what it lacks from a following
 //!   replica;
 //! - a single round stays until a following replica has what it sent without its
-//!   blocks;
+//!   blocks, also when that one is slow;
 //! - after a restart of the relay two following replicas agree again, and the ring
 //!   goes on between them.
 
@@ -15,7 +15,7 @@
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use sfs_core::Engine;
@@ -25,7 +25,7 @@ use sfs_saas::net::NetTransport;
 use sfs_saas::rounds::{self, Account, RoundOptions, SyncRoundResult, Waker, Wakes};
 use sfs_saas::server::{self, CombinedHandle};
 use sfs_saas::srp;
-use sfs_sync::RingClient;
+use sfs_sync::{EngineAccess, RingClient};
 use tempfile::TempDir;
 
 const KEY: [u8; 32] = [0x5A; 32];
@@ -111,6 +111,24 @@ fn replica(dir: &Path, name: &str, alias: u16) -> (Engine, RingClient) {
     (engine, RingClient::open(&dir.join(format!("{name}.ring"))).expect("ring state"))
 }
 
+/// An engine that takes `pause` for each step.
+struct Slow<'a> {
+    engine: &'a Mutex<Engine>,
+    pause: Duration,
+}
+
+impl EngineAccess for Slow<'_> {
+    type Guard<'a>
+        = MutexGuard<'a, Engine>
+    where
+        Self: 'a;
+
+    fn engine(&mut self) -> MutexGuard<'_, Engine> {
+        std::thread::sleep(self.pause);
+        self.engine.lock().unwrap()
+    }
+}
+
 /// A replica that runs `rounds::follow` on a thread of its own.
 struct Follower {
     engine: Arc<Mutex<Engine>>,
@@ -120,13 +138,18 @@ struct Follower {
 
 impl Follower {
     fn start(dir: &Path, name: &'static str, alias: u16, relay: &Relay, direct_limit: u64) -> Follower {
+        Follower::slow(dir, name, alias, relay, direct_limit, Duration::ZERO)
+    }
+
+    /// One that takes `pause` for each step with its engine.
+    fn slow(dir: &Path, name: &'static str, alias: u16, relay: &Relay, direct_limit: u64, pause: Duration) -> Follower {
         let (engine, mut ring) = replica(dir, name, alias);
         let engine = Arc::new(Mutex::new(engine));
         let (wakes, account, shared) = (Wakes::new(), relay.account(), Arc::clone(&engine));
         let waker = wakes.waker();
         let thread = std::thread::spawn(move || {
             let opts = RoundOptions { wait_secs: 30, direct_limit };
-            let mut engine = &*shared;
+            let mut engine = Slow { engine: &shared, pause };
             rounds::follow(&mut engine, &mut ring, &account, None, &wakes, &opts, &mut |round| {
                 match round {
                     Ok(r) if r.is_quiet() => {}
@@ -230,6 +253,25 @@ fn a_single_round_stays_for_a_replica_that_needs_it() {
     let result = round(&mut engine, &mut ring, &relay);
     println!("the next round: {:?}", began.elapsed());
     assert!(!result.helped && began.elapsed() < Duration::from_secs(5), "{result:?}");
+}
+
+/// The same with an A that takes longer between two questions than B looks whether
+/// anybody still lacks something.
+#[test]
+fn a_single_round_stays_for_a_slow_replica() {
+    let relay = Relay::start(RingConfig::default());
+    let dir = TempDir::new().unwrap();
+    let a = Follower::slow(dir.path(), "a", 1, &relay, 1024, Duration::from_millis(700));
+    let (mut engine, mut ring) = replica(dir.path(), "b", 2);
+    let big = data(5, 1_000_000);
+    write(&mut engine, "/big", &big);
+    let account = relay.account();
+    let login = account.login().expect("login");
+    let opts = RoundOptions { wait_secs: 0, direct_limit: 1024 };
+    let result = rounds::sync_once(&mut engine, &mut ring, &account.target(&login), &opts).expect("a round");
+    assert!(result.helped, "{result:?}");
+    // B is gone.
+    a.gets("/big", &big);
 }
 
 /// The ring holds 16 entries, A posts 40: B's single round takes the rest from A,

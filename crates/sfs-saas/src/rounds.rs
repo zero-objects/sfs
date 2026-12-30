@@ -77,8 +77,8 @@ const MAX_FAILED: usize = 4;
 /// Longest stay of a single round for replicas that lack something: longer than
 /// one off the ring waits between two rounds ([`RETRY`]).
 const STAY: Duration = Duration::from_secs(15);
-/// The same when nobody has said so (yet), and when nobody has asked for that
-/// long any more.
+/// The same when nobody has said so (yet), and after the last question of one
+/// that is gone.
 const STAY_UNASKED: Duration = Duration::from_secs(5);
 /// Longest wait for a replica to read the ring as far as this one has.
 const LEVEL: Duration = Duration::from_secs(2);
@@ -720,14 +720,17 @@ fn stay<E: EngineAccess>(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        let patience = if lacks && !result.helped { STAY } else { STAY_UNASKED };
-        let done = !lacks && (result.helped || !soon);
-        if done || quiet.elapsed() >= patience || peers.trouble().is_some() {
-            return;
-        }
         match lacking(result) {
             Some((still, _)) => lacks = still,
             None => return,
+        }
+        // One that is connected takes its time between two questions, and the
+        // relay may not know of its need.
+        let asked = peers.asked();
+        let patience = if asked || (lacks && !result.helped) { STAY } else { STAY_UNASKED };
+        let done = !lacks && !asked && (result.helped || !soon);
+        if done || quiet.elapsed() >= patience || peers.trouble().is_some() {
+            return;
         }
     }
 }
@@ -1110,6 +1113,8 @@ impl<E: EngineAccess> Rounds<'_, E> {
         self.again = None;
         match near {
             Some(Ok(peers)) if helps => {
+                // A single round of another replica stays for who lacks something.
+                peers.tell(&self.ring_state.standing());
                 let pause = f7_with_replicas(self.engine, self.ring_state, peers, &there, true, result)?;
                 self.again = pause.map(|pause| (Instant::now() + pause, there));
                 // A busy one is asked again at once.

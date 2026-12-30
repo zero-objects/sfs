@@ -316,7 +316,8 @@ A replica that runs all the time (`sfs-sync run --follow`, `sfsd --relay`) is
 there for the others while the account's reading client is off.  A single round
 asks, and at its end it stays for up to 15 s when a replica that is there needs
 F7, or 5 s after it posted a change without its blocks; meanwhile it reads the
-list of replicas four times a second.  Nothing is stored at the relay.
+list of replicas four times a second.  While one is connected to it, it stays for
+up to 15 s after that one's last question.  Nothing is stored at the relay.
 
 ### Relay and client
 
