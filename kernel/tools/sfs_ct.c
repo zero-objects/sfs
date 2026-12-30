@@ -129,6 +129,8 @@ static int track(struct ct *c, u64 old_size)
 	return 0;
 }
 
+/* A mount would get the old bytes here and not know it. An error is not enough
+ * to find that: a scan takes it for a damaged block, and goes on. */
 static int read_as(struct ct *c, u64 addr, u8 *buf, u64 len, int cached)
 {
 	u64 b;
@@ -142,7 +144,7 @@ static int read_as(struct ct *c, u64 addr, u8 *buf, u64 len, int cached)
 			fprintf(stderr, "block %llu is read around the cache, "
 				"which holds newer bytes\n",
 				(unsigned long long)b);
-			return -EIO;
+			abort();
 		}
 	return pread(c->fd, buf, len, (off_t)addr) == (ssize_t)len ? 0 : -EIO;
 }
@@ -366,9 +368,13 @@ static int open_space(struct ct *c)
 		.flush = io_flush,
 	};
 	struct sfs_space space = space_of(c);
+	int err;
 
-	int err = sfs_space_open(&space, &io, c->body, c->size, &c->fa,
-				 &c->undone, &c->space_listed);
+	/* As sfs_open_space() of the driver: what a commit left in the cache
+	 * goes out first, the tail is read around it. */
+	io_flush(c);
+	err = sfs_space_open(&space, &io, c->body, c->size, &c->fa,
+			     &c->undone, &c->space_listed);
 
 	c->list_there = !err && c->space_listed != SFS_LIST_NONE;
 	c->complete = !err && c->space_listed == SFS_LIST_ALL;

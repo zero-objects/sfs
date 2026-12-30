@@ -14,6 +14,7 @@
 #   GOLDEN=<dir>         where the fixtures go (default: golden/ there)
 #   BINS=<dir>           programs of the Rust engine (sfs-mkgolden, sfs-fsck, ...)
 #   BINS_READY=1         they are built; do not call cargo
+#   FUZZ_KINDS=<kinds>   only these containers for fuzz and fuzz-soak
 #   SAN=1                with AddressSanitizer and UndefinedBehaviorSanitizer
 
 KDIR := ..
@@ -163,7 +164,7 @@ roundtrip: $(TOOLS) golden
 
 # $(call fuzz_run,<operations>,<seeds>,<MiB of room>)
 define fuzz_run
-	@set -e; for v in none xts gcm merged resolved signed-gcm; do for s in $(2); do \
+	@set -e; for v in $(FUZZ_KINDS); do for s in $(2); do \
 		img=$(GOLDEN)/f-$$v-$$s.sfs; key=; \
 		[ $$v = signed-gcm ] && key="--sign-seed $(SIGNED)"; \
 		echo "== fuzz $$v seed $$s"; \
@@ -178,6 +179,7 @@ define fuzz_run
 	@echo "== fuzz: PASS =="
 endef
 
+FUZZ_KINDS ?= none xts gcm merged resolved signed-gcm
 FUZZ_OPS ?= 800
 FUZZ_SEEDS ?= 1 2
 SOAK_OPS ?= 20000
